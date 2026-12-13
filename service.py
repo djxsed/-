@@ -27,7 +27,7 @@ class Config:
     forum: int
     staff: int
     qa: int
-    model: str = "gpt-5.4-mini"
+    model: str = "gpt-6-luna"
     port: int = 10000
 
     @classmethod
