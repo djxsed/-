@@ -195,7 +195,7 @@ class Flow(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.t = 0.0
         self.ai = AI(
-            None, "dummy", "gpt-5.4-mini", Rules("일반규정", "공개설정"), clock=lambda: self.t
+            None, "dummy", "gpt-6-luna", Rules("일반규정", "공개설정"), clock=lambda: self.t
         )
         self.ai._request = AsyncMock(return_value=response(PASS))
         self.s = Service(CFG, self.ai, clock=lambda: self.t)
