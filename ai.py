@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import time
 from collections import OrderedDict
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from dataclasses import dataclass
 
 import aiohttp
 
-from rules import TIERS, Rules, user_json
+from rules import TIERS, Rules, backstory_evidence, form_lines, user_json
 
 log = logging.getLogger("academy")
 URL = "https://api.openai.com/v1/responses"
@@ -156,8 +157,11 @@ semantic_issues에는 실제 비수치 규칙 위반과 기본 정보 누락만 
 수치의 누락·상한·합계·개수·쿨타임·지속시간·스탯 증가량·소환수 수치 및 스탯은 Python이 검사하므로 semantic_issues에 넣지 않음
 기술 이름 및 효과 누락, 종족·소속·과거사 등 비수치 규칙은 기존 기준으로 검사
 정상 항목, 한마디, 본문 등급, 양식 안내, 선택 항목, 형식 문제는 기록 금지
+적용된 규칙을 충족했거나 수정할 필요가 없다면 그 항목 전체를 생략
+로봇은 기계로 분류해 소속 규칙을 적용. 과거사 링크와 뒤에 이어 쓴 과거사도 기재로 인정
 비수치 위반이 없으면 semantic_issues는 빈 배열
 stats에는 신청서의 기본 스탯 5개를 그대로 추출하고 각성으로 증가한 값은 포함하지 않음
+속도=이동속도. 별도 기본표가 없으면 각성표의 변경 전 수치와 변동 없는 단독 수치를 기본값으로 사용
 skills에는 실제로 기재된 각 기술과 소환수의 기술을 하나씩 추출
 소환수의 동일 공유 기술이 하나의 기술로 기재된 경우 한 번만 기록
 기술 없음으로 명시했거나 실제 기술이 없으면 빈 배열
@@ -165,7 +169,10 @@ name은 기술명, kind는 일반 normal, 각성 awakening, 생물 소환 summon
 power는 표기 위력, actual_power는 별도로 명시된 실제 위력
 special은 비공격형 특수 기술일 경우 true
 cooldown과 duration은 지문 수, increase는 명시된 각성 종합 스탯 증가량
-개별 스탯 증가량만 명시됐다면 increases에 각각의 증가량을 추출하고 increase는 null
+각성 전후 표는 하나의 awakening 기술의 효과다. 각 행을 기술이나 위력으로 분리하지 않음
+개별 변화만 명시됐다면 increases에는 각 행의 변경 후−변경 전 차이만 부호까지 넣고 increase는 null
+감소는 음수, 변경 없는 단독 수치는 0. 예를 들어 힘 5→6, 냉철 5->4, 체력 2는 [1,-1,0]
+스탯 변화로 효과가 명시된 각성기는 별도 위력이 없으면 power와 actual_power를 null로 둠
 개별 증가량이 없으면 increases는 빈 배열
 summons는 동일한 스탯을 가진 소환수별 묶음이며 count는 동시 소환 수, stats는 개체당 완전히 기재된 스탯 수치 목록, total은 별도로 기재된 개체당 종합 스탯
 소환 기술이 아니면 summons는 빈 배열
@@ -174,11 +181,58 @@ summons는 동일한 스탯을 가진 소환수별 묶음이며 count는 동시 
 해당되지 않거나 명시되지 않은 숫자는 null, 누락된 소환수 스탯 목록은 빈 배열
 기술 위력과 쿨타임, 표기 위력과 실제 위력을 서로 바꾸지 않음
 규칙표의 숫자를 신청서의 숫자로 옮기지 않음
-수치를 임의로 보완하거나 계산 결과로 바꾸지 말고 실제 기재된 값만 추출
+increases의 차이 외에는 수치를 임의로 보완하거나 계산하지 말고 실제 기재된 값만 추출
 """
 
 
-def issue_rows(rows) -> list[tuple[str, str, str]]:
+def _key(text: str) -> str:
+    return re.sub(r"[\W_]+", "", text).casefold()
+
+
+# 단어 하나가 아니라 문장의 결론을 확인한다. '허용 범위 초과', '필수 정보가
+# 확인되지 않음', '정상 범위가 아님' 등 실제 위반을 정상으로 바꾸지 않는다.
+_NO_ACTION = re.compile(
+    r"(?:수정|보완|변경|정정|시정|조치|추가|고칠|고치|수정요청|개선|재작성|재검사)"
+    r"(?:할|해야할|해야하는|하실|하실필요가|이|가|은|는|할부분|할사항|사항|요구|을|를)?"
+    r"(?:이|가|은|는)?(?:불필요|필요(?:가|는)?없|필요(?:하지|치)않|"
+    r"(?:할)?필요성이없|없|하지않아도(?:됨|됩니다|돼요))"
+    r"(?:음|습니다|어요|다|함|합니다|해요|입니다)?$"
+)
+_COMPLIANT = re.compile(
+    r"(?:문제(?:점)?|위반(?:사항|요소)?|금지(?:사항|요소)?|이상)(?:이|가|은|는)?"
+    r"(?:없(?:음|습니다|어요|다)|(?:확인|발견|해당)되지않(?:음|습니다|아요|았다|았습니다))$"
+    r"|(?:허용범위(?:내|이내|안)?|허용대상|(?<!비)정상(?:범위|처리)?|통과가능|수정불필요)"
+    r"(?:입니다|이에요|임|이다|에해당합니다)?$"
+    r"|(?:기준|조건|요건)(?:을|를)?충족(?:함|합니다|해요|됩니다|됨|했습니다)?$"
+    r"|(?<!불)허용(?:됩니다|돼요|됨|가능합니다)$"
+)
+_KEEP_AS_IS = {
+    "없음", "해당없음", "필요없음", "불필요", "없습니다", "유지", "그대로유지",
+    "현행유지", "현재대로유지", "그대로두세요", "그대로두셔도됩니다", "통과", "na", "none",
+    "불필요합니다", "불필요함", "필요없습니다", "필요하지않습니다", "그대로두어도됩니다",
+}
+_STORY_MISSING = re.compile(
+    r"후술|링크|외부문서|누락|미기재|미작성|미제출|공란|비어|빠져|빠졌|"
+    r"(?:내용|서술|본문|과거사|설명|기재|정보|문장)(?:이|가|은|는|도)?없|"
+    r"(?:기재|서술|작성|확인|제시|제공|보이|읽|파악|볼|찾|열람|접근).{0,12}(?:않|없|어렵|불가|못|안되|안됨)|"
+    r"분량|구체성|구체적|상세|불충분|부족|짧|한줄|한문장|적혀있지|적지않"
+)
+
+
+def _story_omission(field: str, reason: str) -> bool:
+    if not re.search(r"과거사|배경스토리|백스토리", field + reason):
+        return False
+    # 실제 적힌 내용에 대한 금지 설정 판정이나 복수 항목의 위반은 유지한다.
+    if re.search(r"국가급|먼치킨|신적존재|세계관(?:을|과|상)?(?:명백히)?(?:위반|충돌|모순)(?!여부)", reason):
+        return False
+    if re.search(r"이름|성별|키와|몸무게|나이|종족|소속|학년|성격|기술", field):
+        return False
+    return bool(_STORY_MISSING.search(reason))
+
+
+def issue_rows(
+    rows, *, backstory: str | None = None, awakenings: tuple[str, ...] = ()
+) -> list[tuple[str, str, str]]:
     if not isinstance(rows, list):
         raise ValueError("invalid issues")
 
@@ -196,9 +250,18 @@ def issue_rows(rows) -> list[tuple[str, str, str]]:
         ):
             raise ValueError("empty issue")
 
-        result.append(
-            tuple(v.strip() for v in fields)
-        )
+        field, reason, change = (_key(v) for v in fields)
+        if change in _KEEP_AS_IS or _NO_ACTION.search(change) or _COMPLIANT.fullmatch(change):
+            continue
+        if _COMPLIANT.search(reason) or _NO_ACTION.search(reason):
+            continue
+        if backstory and _story_omission(field, reason):
+            continue
+        # 추출된 각성기의 수치 판정은 아래에서 원문과 대조한 Python 결과만 사용한다.
+        if awakenings and ("각성" in field + reason or field in awakenings) and not re.search(r"기술명|이름", reason):
+            if re.search(r"스탯(?:의)?(?:증감|증가|증분|변화|변동|합계|총합)|증가량|쿨타임|지속시간|위력", reason):
+                continue
+        result.append(tuple(v.strip() for v in fields))
 
     return result
 
@@ -216,9 +279,95 @@ def number(value):
     return value
 
 
+_VALUE = r"\d+(?:\.\d+)?"
+_STAT = re.compile(
+    r"(?<![가-힣a-zA-Z])(?P<stat>체\s*력|지\s*능|(?:이\s*동\s*)?속\s*도|힘|냉\s*철)"
+    r"\s*[:=]?\s*(?P<first>[+\-−]?\s*" + _VALUE + r")"
+    r"(?:\s*(?:[-=]+\s*>|[→⇒⟶➜➔➝➞⟹⇢➡↦]|에서)\ufe0f?\s*"
+    r"(?P<last>[+\-−]?\s*" + _VALUE + r"))?"
+)
+
+
+def _stat_blocks(application: str):
+    """먼저 전후 수치를 짝짓는다. 화살표 중간에 댓글 경계가 있어도 한 행으로 읽는다."""
+    text = "\n".join(form_lines(application))
+    end = 0
+    header = ""
+    rows = {}
+    for match in _STAT.finditer(text):
+        name = _key(match["stat"])
+        if name == "속도":
+            name = "이동속도"
+        between = text[end:match.start()]
+        # 괄호 안 증감 설명은 같은 표에 속한다.
+        separator = re.sub(r"증가|감소|상승|하락|유지|동일|변동\s*없음", "", between)
+        if rows and (name in rows or re.search(r"[가-힣a-zA-Z]", separator)):
+            yield header, rows
+            rows = {}
+        if not rows:
+            header = _key(between)
+        rows[name] = (match["first"], match["last"])
+        end = match.end()
+    if rows:
+        yield header, rows
+
+
+def _awakening_changes(application: str, skills: list, stats: dict) -> dict:
+    """확실히 대응되는 전후 표만 사용하고, 여러 기술 간의 수치를 섞지 않는다."""
+    targets = [i for i, skill in enumerate(skills) if skill["kind"] == "awakening"]
+    if not targets or not application:
+        return {}
+    tables = {}
+    standalone = set()
+    names = [(_key(skill["name"]), i) for i, skill in enumerate(skills)]
+    for header, rows in _stat_blocks(application):
+        if not any(last is not None for _, last in rows.values()):
+            standalone.update(rows)
+            continue
+        # 소환수, 과거사나 다른 기술에 들어 있는 숫자 표는 각성기에 합산하지 않는다.
+        last_section = max(header.rfind(k) for k in ("과거사", "관계", "외모", "소환수", "특징"))
+        found = [(header.rfind(key), i) for key, i in names if key and key in header]
+        position, index = max(found, default=(-1, None))
+        marker = header.rfind("각성")
+        if last_section >= 0 and last_section > max(position, marker):
+            continue
+        if index is None or (index not in targets and marker > position):
+            index = targets[0] if len(targets) == 1 else None
+        if index not in targets:
+            continue
+        # 같은 기술에 여러 개의 전후 표가 있는 경우 임의로 한 표를 선택하지 않는다.
+        tables[index] = rows if index not in tables else None
+    return {
+        i: _net_change(table, stats, standalone)
+        for i, table in tables.items() if table
+    }
+
+
+def _read_stat(value: str):
+    value = re.sub(r"\s+", "", value).replace("−", "-")
+    return number(float(value) if "." in value else int(value))
+
+
+def _net_change(table: dict, stats: dict, standalone: set[str]):
+    """감소도 부호 그대로 합산한다. '체력 2'는 +2가 아니라 변화가 없는 값이다."""
+    total = 0
+    for name, (first, last) in table.items():
+        before = _read_stat(first)
+        if last is None and first.startswith(("+", "-", "−")):
+            total += before
+            continue
+        after = _read_stat(last) if last is not None else before
+        # 별도 기본값이 있으면 변경 후 수치와 우연히 같아도 덮어쓰지 않는다.
+        if stats[name] is None or (name not in standalone and stats[name] == after):
+            stats[name] = before
+        total += after - before
+    return total
+
+
 def numeric_issues(
     tier: str,
     data: dict,
+    application: str = "",
 ) -> list[tuple[str, str, str]]:
 
     total_max, stat_max, power_max, skill_max = LIMITS[tier]
@@ -234,6 +383,11 @@ def numeric_issues(
         name: number(data["stats"][name])
         for name in STAT_NAMES
     }
+
+    skills = data["skills"]
+    if not isinstance(skills, list):
+        raise ValueError("invalid skills")
+    changes = _awakening_changes(application, skills, stats)
 
     for name, value in stats.items():
         if value is None:
@@ -265,11 +419,6 @@ def numeric_issues(
 
     # 기술 개수 검사
 
-    skills = data["skills"]
-
-    if not isinstance(skills, list):
-        raise ValueError("invalid skills")
-
     if len(skills) > skill_max:
         add(
             "기술 개수",
@@ -297,7 +446,7 @@ def numeric_issues(
 
     # 개별 기술 검사
 
-    for skill in skills:
+    for index, skill in enumerate(skills):
         name = skill["name"].strip() or "사용 기술"
 
         kind = skill["kind"]
@@ -307,7 +456,10 @@ def numeric_issues(
         increase = number(skill["increase"])
         duration = number(skill["duration"])
 
-        if increase is None and skill.get("increases"):
+        if index in changes:
+            # 원문에 전후 수치가 있으면 모델이 합산했거나 양수만 추출한 값을 쓰지 않는다.
+            increase = changes[index]
+        elif increase is None and skill.get("increases"):
             increase = sum(
                 number(v)
                 for v in skill["increases"]
@@ -315,7 +467,8 @@ def numeric_issues(
 
         # 위력 기재 확인
 
-        if power is None:
+        stat_awakening = kind == "awakening" and increase is not None
+        if power is None and not stat_awakening:
             add(
                 name,
                 "표기 위력이 확인되지 않아요",
@@ -325,7 +478,8 @@ def numeric_issues(
         # 비공격형 특수 기술의 실제 위력 확인
 
         if (
-            skill["special"]
+            not stat_awakening
+            and skill["special"]
             and power == 1
             and actual is None
         ):
@@ -378,7 +532,7 @@ def numeric_issues(
                 add(
                     name,
                     "각성 종합 스탯 증가량 미기재",
-                    "종합 스탯 증가량을 적어 주세요",
+                    "스탯별 변경 전후 수치나 종합 스탯 증가량을 적어 주세요",
                 )
 
             elif increase > max(AWAKEN_COOLDOWNS):
@@ -504,6 +658,9 @@ def validated(
     kind: str,
     response: dict,
     tier: str | None = None,
+    *,
+    application: str = "",
+    backstory: str | None = None,
 ) -> Verdict | str:
 
     """완료된 응답만 검사하며 최종 판정은 실제 위반 목록을 기준으로 결정한다."""
@@ -545,9 +702,12 @@ def validated(
     # Python 수치 검사 및 AI 비수치 검사 통합
 
     if tier is not None:
+        awakenings = tuple(
+            _key(skill["name"]) for skill in data["skills"] if skill["kind"] == "awakening"
+        )
         rows = (
-            issue_rows(data["semantic_issues"])
-            + numeric_issues(tier, data)
+            issue_rows(data["semantic_issues"], backstory=backstory, awakenings=awakenings)
+            + numeric_issues(tier, data, application)
         )
 
         # 중복 사유 제거 및 최대 6건 제한
@@ -574,10 +734,8 @@ def validated(
     ):
         raise ValueError("contradictory verdict")
 
-    return Verdict(
-        passed,
-        tuple(issue_rows(rows))[:6],
-    )
+    issues = tuple(dict.fromkeys(issue_rows(rows, backstory=backstory)))[:6]
+    return Verdict(not issues, issues)
 
 
 class AI:
@@ -609,7 +767,7 @@ class AI:
         self,
         thread_id: int,
         tier: str,
-        body: str,
+        body: str | list[str],
     ) -> Verdict:
 
         if tier not in TIERS[:3]:
@@ -617,7 +775,9 @@ class AI:
                 "오리진은 운영진이 직접 검토해요."
             )
 
-        if not body.strip():
+        messages = [body] if isinstance(body, str) else body
+        application = "\n\n".join(messages)
+        if not application.strip():
             raise Notice(
                 "캐릭터 신청서 본문을 확인할 수 없어요."
             )
@@ -625,14 +785,14 @@ class AI:
         # 수치 및 자유 양식의 문맥 손실을 방지하기 위해
         # 신청서 본문을 압축하지 않고 그대로 전달한다.
 
-        data = user_json(
-            selected_tier=tier,
-            application=body,
-        )
+        data = {"selected_tier": tier, "application": application}
+        story = backstory_evidence(messages)
+        if story:
+            data["backstory"] = story
 
         return await self._run(
             "review",
-            digest(str(thread_id), body),
+            str(thread_id),
             data,
             tier=tier,
         )
@@ -651,14 +811,14 @@ class AI:
         return await self._run(
             "qa",
             str(user_id),
-            user_json(question=question.strip()),
+            {"question": question.strip()},
         )
 
     async def _run(
         self,
         kind: str,
         scope: str,
-        data: str,
+        data: dict[str, str],
         *,
         tier: str | None = None,
     ) -> Verdict | str:
@@ -689,10 +849,11 @@ class AI:
             prefix,
         )
 
+        content = user_json(**data)
         key = digest(
             fingerprint,
             scope,
-            data,
+            content,
         )
 
         now = self.clock()
@@ -738,7 +899,7 @@ class AI:
                 },
                 {
                     "role": "user",
-                    "content": data,
+                    "content": content,
                 },
             ],
             "text": {
@@ -767,6 +928,8 @@ class AI:
                 kind,
                 raw,
                 numeric_tier,
+                application=data.get("application", ""),
+                backstory=data.get("backstory"),
             )
 
         except (

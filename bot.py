@@ -80,7 +80,7 @@ class LevelView(discord.ui.View):
         )
         await interaction.response.edit_message(content=status, view=None)
         try:
-            result = await self.service.review(interaction, tier)
+            result = await self.service.review(interaction, tier, publish=True)
         except (Notice, discord.HTTPException, OSError) as exc:
             result = error_text(exc)
         await interaction.edit_original_response(
@@ -110,7 +110,7 @@ class AcademyBot(discord.Client):
         self.connected = False
         self.tree = app_commands.CommandTree(self)
         self.tree.command(
-            name="검사", description="이 신청서의 검사 등급을 선택합니다", guild=self.server
+            name="검사", description="검사 등급을 선택합니다. 자동 검사 결과는 이 게시글에 공개됩니다", guild=self.server
         )(self.inspect_post)
         self.tree.command(
             name="질문",
@@ -208,6 +208,7 @@ class AcademyBot(discord.Client):
         note = (
             "**어느 등급으로 검사할까요?**\n"
             "하위·중위·상위는 본문과 **원글 작성자의 댓글**을 순서대로 합쳐 OpenAI에 보내요.\n"
+            "**통과 결과와 수정 요청은 이 게시글에 공개돼요.**\n"
             "뒷부분 대화를 빼려면 캐신 마지막에 `[캐신끝]`을 한 줄로 적어 주세요.\n"
             "오리진은 관리실에 링크만 보내요. 2분 안에 등급을 선택해 주세요."
         )

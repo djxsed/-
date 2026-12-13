@@ -235,8 +235,8 @@ def author_comment(message, author_id: int) -> bool:
     )
 
 
-async def read_application(thread, first) -> tuple[str, Revision]:
-    """첫 글과 작성자의 댓글을 작성 순서대로 읽는다. 중간에 읽기가 실패하면 판정하지 않는다."""
+async def read_application(thread, first) -> tuple[list[str], Revision]:
+    """후술한 내용과 다른 항목을 구분할 수 있도록 원글과 작성자 댓글의 경계를 보존한다."""
     async def messages():
         yield first
         async for reply in thread.history(limit=None, after=first, oldest_first=True):
@@ -260,7 +260,7 @@ async def read_application(thread, first) -> tuple[str, Revision]:
             end_id = message.id
             break
 
-    return "\n\n".join(parts), Revision(digest(*versions), frozenset(ids), end_id)
+    return parts, Revision(digest(*versions), frozenset(ids), end_id)
 
 
 class Service:
@@ -320,7 +320,7 @@ class Service:
         if self.passed.get(thread.id) is previous:
             await self.unmark(latest, bot_user)
 
-    async def review(self, interaction, tier: str) -> str:
+    async def review(self, interaction, tier: str, *, publish: bool = False) -> str:
         thread = self.eligible(interaction)
 
         if tier not in TIERS:
@@ -345,11 +345,11 @@ class Service:
                     "이 신청서의 작성자만 검사할 수 있어요."
                 )
 
-            body, snapshot = await read_application(thread, first)
+            parts, snapshot = await read_application(thread, first)
             if tier == "오리진":
                 return await self.origin(interaction, first, snapshot)
 
-            if not body.strip():
+            if not parts:
                 raise Notice(
                     "본문과 작성자 댓글에서 신청서 텍스트를 찾지 못했어요. "
                     "글 내용과 봇의 Message Content Intent 설정을 확인해 주세요."
@@ -358,7 +358,7 @@ class Service:
             verdict = await self.ai.review(
                 thread.id,
                 tier,
-                body,
+                parts,
             )
 
             # 모순된 판정은 불통과 처리하지 않는다.
@@ -405,11 +405,23 @@ class Service:
                 # X 이모티콘은 추가하지 않는다.
                 await self.unmark(latest, bot_user)
 
-            return review_text(
+            result = review_text(
                 tier,
                 verdict,
                 not self.ai.rules.review,
             )
+            if not publish:
+                return result
+
+            # 등급 선택 메시지는 비공개이므로, 확정된 판정만 같은 스레드에 새로 게시한다.
+            try:
+                await thread.send(result, allowed_mentions=NO_PINGS, suppress_embeds=True)
+            except discord.Forbidden:
+                raise Notice(
+                    "이 게시글에 결과를 공개하지 못했어요. 운영진이 봇의 "
+                    "‘스레드에서 메시지 보내기’ 권한을 확인해 주세요.\n\n" + result
+                ) from None
+            return f"{tier} 캐릭터 검사 결과를 이 게시글에 공개했어요."
 
     async def origin(self, interaction, first, snapshot: Revision) -> str:
         staff = interaction.guild.get_channel(

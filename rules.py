@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -89,6 +91,12 @@ AML 및 무소속은 학년과 반, 담당 과목 불필요
 정보가 다른 위치에 기재되어 있어도 인정
 과거사는 의미가 통하는 한 구절이나 한 문장만 있어도 충분
 과거사의 분량, 구체성, 서사적 완성도, 세계관과의 직접적인 연결을 요구하지 않음
+과거사에 후술·댓글 참조가 있거나 빈칸이어도 뒤의 같은 제목과 이어지는 문단까지 확인
+들여쓰기, 번호 목록, 인용, 백틱과 코드 블록 안의 글도 본문으로 인정
+과거사에 한해 링크 하나로도 기재 충족. 링크를 열거나 내용을 추측하거나 본문 재작성을 요구하지 않음
+backstory가 text 또는 link이면 과거사 기재가 확인된 것. 실제 서술에 명백한 금지 설정이 있으면 그 위반만 검사
+다른 항목의 링크나 후술이라는 표시만 있는 경우에는 과거사 기재로 간주하지 않음
+과거사 이외의 필수 정보는 링크만으로 기재를 인정하지 않음
 
 (수치 검사)
 종합 스탯은 체력+지능+이동속도+힘+냉철
@@ -113,6 +121,8 @@ AML 및 무소속은 학년과 반, 담당 과목 불필요
 최소 쿨타임은 해당 기술의 실제 위력에 맞는 기준만 적용
 다른 위력의 쿨타임 기준을 잘못 적용하지 않음
 각성기와 소환수 등 별도 규정이 있는 기술은 해당 규정을 적용
+각성기에서 스탯별 변경 전후 수치 자체가 효과 설명이다. 별도의 합계나 증가 문장을 요구하지 않음
+속도는 이동속도와 같은 스탯이다. 변경 전 수치는 기본값, 단독 수치는 유지, 감소는 음수로 해석
 
 (수치 판정 예시)
 다음은 수치 비교 방법의 예시이며 실제 제한은 운영자 기준을 따름
@@ -212,6 +222,76 @@ _LABELS = {
     re.sub(r"\s+", "", label): n
     for n, label in enumerate(FIELDS, 1)
 }
+
+
+def form_lines(text: str):
+    """항목 탐지용 사본만 정리한다. 심사와 버전 비교에는 마크다운을 포함한 원문을 쓴다."""
+    text = unicodedata.normalize("NFKC", html.unescape(text))
+    for raw in text.splitlines():
+        line = re.sub(r"[\u200b-\u200d\ufeff]", "", raw).strip()
+        if re.fullmatch(r"(?:\x60{3,}|~{3,})[a-zA-Z0-9_+-]*", line):
+            continue
+        line = line.replace("|", " ").translate(_DECORATION)
+        line = re.sub(r"^(?:[\s#>•·▪●◆▷]+|-#|[-–]\s+|\d{1,3}[.)](?!\d))+", "", line)
+        if line.strip():
+            yield line.strip()
+
+
+_STORY = re.compile(
+    r"^[\[【(〈]?\s*(?:과\s*거(?:\s*사)?|배경\s*스토리|백\s*스토리)"
+    r"(?:\s*[:=\]】)〉\-]|\s+|$)\s*[:=]?\s*"
+)
+_NEXT_FIELD = re.compile(
+    r"^[\[【(〈]?(?:이름|성별|종족|나이|소속|학년|담당과목|키(?:/몸무게)?|몸무게|성격|"
+    r"외모|특징|관계(?:도)?|기타|스탯|체력|지능|(?:이동)?속도|힘|냉철|(?:사용)?기술(?:/마법/요력)?|"
+    r"마법|요력|스킬|각성기|소환수|설명)(?:[:=\]】)〉\-]|\d|$)"
+)
+_LINK = re.compile(r"(?:https?://|www\.)[^\s<>\[\]()]+", re.I)
+_PENDING = re.compile(
+    r"(?:후술|추후|하단|아래|다음|뒷글|댓글창?|답글|링크|별도|나중에|에|로|에서|"
+    r"작성|기재|서술|첨부|참조|참고|확인|예정|중|함|합니다|하겠습니다|할예정|해주세요|입니다)+"
+)
+_CHAT = re.compile(
+    r"(?:(?:재?검사|캐검|확인)(?:요청|부탁|해|해주)?(?:합니다|드립니다|드려요|주세요|세요)?|"
+    r"안녕하세요|감사합니다|수정했습니다|수정완료|수고하세요|네|넵|ㅇㅇ|[ㅋㅎ]+)"
+)
+
+
+def backstory_evidence(messages: list[str]) -> str | None:
+    """확실한 기재만 표시한다. 자유 양식의 누락 판정과 설정 검토는 원문을 보고 한다."""
+    in_story = pending = False
+    for message in messages:
+        # '과거사: 후술' 뒤에 관계 등 다른 항목이 있어도 다음 댓글에서 이어 쓸 수 있다.
+        in_story = in_story or pending
+        for line in form_lines(message):
+            if line in ("[댓글창]", "[댓글]", "[답글]"):
+                continue
+            match = _STORY.match(line)
+            if match:
+                in_story = True
+                line = line[match.end():]
+            if not in_story:
+                continue
+            # 같은 줄에 적힌 다음 항목의 링크도 과거사로 세지 않는다.
+            line = re.split(r"[\s,;/]+(?=(?:외모|특징|관계(?:도)?|기타|기술|성격|소속)\s*:)", line, 1)[0]
+            line = re.sub(r"^(?:링크|주소|URL)\s*:\s*", "", line, flags=re.I)
+            if _NEXT_FIELD.match(re.sub(r"\s+", "", line)) or re.match(
+                r"^[^:/\n]{1,20}:(?!//)", line
+            ):
+                in_story = False
+                continue
+            if _LINK.search(line):
+                return "link"
+            value = re.sub(r"[\W_]+", "", line)
+            if not value or _CHAT.fullmatch(value) or value in {
+                "없음", "없습니다", "미정", "미작성", "미기재", "생략", "X", "x"
+            }:
+                continue
+            if _PENDING.fullmatch(value):
+                pending = True
+                continue
+            return "text"
+    return None
 
 
 def _lines(body: str):
