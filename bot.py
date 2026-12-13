@@ -13,7 +13,7 @@ from discord import app_commands
 
 from ai import AI, Notice
 from rules import TIERS, Rules
-from service import NO_PINGS, Config, Service
+from service import NO_PINGS, Config, Service, author_comment
 
 log = logging.getLogger("academy")
 
@@ -23,7 +23,7 @@ def error_text(exc: Exception) -> str:
         return str(exc)
     log.warning("요청 처리 실패 (%s, 코드 %s)", type(exc).__name__, getattr(exc, "code", "-"))
     if isinstance(exc, discord.Forbidden):
-        return "디스코드 채널 권한이 부족해요. 운영진이 글 읽기, 반응 추가, 관리실 메시지 전송 권한을 확인해 주세요."
+        return "디스코드 채널 권한이 부족해요. 운영진이 채널 보기, 메시지 기록 보기, 반응 추가, 관리실 전송 권한을 확인해 주세요."
     if isinstance(exc, discord.NotFound):
         return "게시글 또는 첫 메시지를 찾을 수 없어요. 글이 삭제되었는지 확인해 주세요."
     return "요청을 완료하지 못했어요. 다시 시도하거나 운영진에게 알려 주세요."
@@ -76,7 +76,7 @@ class LevelView(discord.ui.View):
         status = (
             "관리실로 전달하고 있어요…"
             if tier == "오리진"
-            else f"{tier} 신청서의 최신 본문을 검사하고 있어요…"
+            else f"{tier} 신청서의 본문과 작성자 댓글을 함께 검사하고 있어요…"
         )
         await interaction.response.edit_message(content=status, view=None)
         try:
@@ -142,19 +142,62 @@ class AcademyBot(discord.Client):
     async def on_resumed(self):
         self.connected = True
 
-    async def on_raw_message_edit(self, payload):
-        if (
-            payload.guild_id != self.service.cfg.guild
-            or payload.channel_id != payload.message_id
-            or "content" not in payload.data
-        ):
-            return
-        thread = self.get_channel(payload.channel_id)
+    async def check_post_change(self, thread):
+        try:
+            await self.service.edited(thread, self.user)
+        except discord.HTTPException as exc:
+            log.warning("수정된 글의 반응 확인 실패 (%s)", exc.code)
+
+    def forum_thread(self, guild_id, channel_id):
+        if guild_id != self.service.cfg.guild:
+            return None
+        thread = self.get_channel(channel_id)
         if isinstance(thread, discord.Thread) and thread.parent_id == self.service.cfg.forum:
-            try:
-                await self.service.edited(thread, self.user)
-            except discord.HTTPException as exc:
-                log.warning("수정된 글의 반응 확인 실패 (%s)", exc.code)
+            return thread
+        return None
+
+    async def on_message(self, message):
+        # 새 댓글은 이미 통과한 글에서만 확인한다. 자동으로 AI를 호출하지 않는다.
+        approved = self.service.passed.get(message.channel.id)
+        if not approved or approved.end_id is not None or not message.guild:
+            return
+        thread = self.forum_thread(message.guild.id, message.channel.id)
+        if thread and message.id != thread.id and author_comment(message, thread.owner_id):
+            await self.check_post_change(thread)
+
+    async def on_raw_message_edit(self, payload):
+        if "content" not in payload.data:
+            return
+        thread = self.forum_thread(payload.guild_id, payload.channel_id)
+        if not thread:
+            return
+        if payload.message_id != thread.id:
+            approved = self.service.passed.get(thread.id)
+            if not approved or (approved.end_id is not None and payload.message_id > approved.end_id):
+                return
+            author_id = payload.data.get("author", {}).get("id")
+            if author_id is not None and str(author_id) != str(thread.owner_id):
+                return
+        await self.check_post_change(thread)
+
+    async def check_post_deletion(self, payload, deleted):
+        if payload.guild_id != self.service.cfg.guild:
+            return
+        approved = self.service.passed.get(payload.channel_id)
+        if not approved or approved.message_ids.isdisjoint(deleted):
+            return
+        if payload.channel_id in deleted:
+            self.service.passed.pop(payload.channel_id, None)
+            return
+        thread = self.forum_thread(payload.guild_id, payload.channel_id)
+        if thread:
+            await self.check_post_change(thread)
+
+    async def on_raw_message_delete(self, payload):
+        await self.check_post_deletion(payload, {payload.message_id})
+
+    async def on_raw_bulk_message_delete(self, payload):
+        await self.check_post_deletion(payload, payload.message_ids)
 
     async def inspect_post(self, interaction: discord.Interaction):
         try:
@@ -163,8 +206,10 @@ class AcademyBot(discord.Client):
         except Notice as exc:
             return await private(interaction, str(exc))
         note = (
-            "**어느 등급으로 검사할까요?**\n하위·중위·상위는 첫 메시지의 텍스트를 OpenAI로 보내 검사해요. "
-            "오리진은 관리실에 링크를 보냅니다.\n2분 안에 하나를 선택해 주세요."
+            "**어느 등급으로 검사할까요?**\n"
+            "하위·중위·상위는 본문과 **원글 작성자의 댓글**을 순서대로 합쳐 OpenAI에 보내요.\n"
+            "뒷부분 대화를 빼려면 캐신 마지막에 `[캐신끝]`을 한 줄로 적어 주세요.\n"
+            "오리진은 관리실에 링크만 보내요. 2분 안에 등급을 선택해 주세요."
         )
         if not self.service.ai.rules.review:
             note += "\n**캐검 기준 미등록** · 기본 양식만 확인하고 통과하면 ✅를 달아요."
