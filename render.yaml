@@ -1,0 +1,23 @@
+# Render의 New → Blueprint로 이 저장소를 연결하세요.
+# 실제 값은 Render가 배포 화면에서 요청합니다. 이 파일에는 쓰지 마세요.
+services:
+  - type: web
+    name: academy-check-bot
+    runtime: python
+    plan: free
+    buildCommand: python -m pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /healthz
+    envVars:
+      - key: DISCORD_TOKEN
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: GUILD_ID
+        sync: false
+      - key: FORUM_CHANNEL_ID
+        sync: false
+      - key: STAFF_CHANNEL_ID
+        sync: false
+      - key: QA_CHANNEL_ID
+        sync: false
