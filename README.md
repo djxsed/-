@@ -4,26 +4,30 @@
 
 | 사용자 선택 | 이용자 지갑 | 운영자 쪽 준비 |
 | --- | --- | --- |
-| 무료 · Qwen 3.8 27B | 0캐시 | Cerebras 키와 사용 가능한 크레딧 |
+| 무료 · Gemma 4 31B | 0캐시 | OpenRouter API 키 |
 | 유료 · GPT 네 종류 | 실제 토큰 원가 × 1.1 | OpenAI API 키, API 결제 설정, Supabase |
 | 오리진 수동 검토 | 0캐시 | 관리실과 전송 권한 |
 | 선택 사항 · 운영자 지원 GPT 1종 | 검사와 질문은 0캐시, NPC는 유료 | `SPONSOR_MODEL` 설정 |
 
-**무료의 범위**　Qwen을 골라도 운영자의 Cerebras 사용량은 늘어납니다. 2026년 12월 14일 확인한 [공식 안내](https://inference-docs.cerebras.ai/console/account-billing) 기준으로 신규 계정은 결제 수단 인증 후 5달러의 체험 크레딧을 받으며 30일 후 만료됩니다. 콘솔에서 실제 잔액과 만료일, Limits를 확인하세요. 체험만 쓸 경우 유료 크레딧이 섞이지 않은 계정을 사용하고 자동 충전은 꺼 두세요. 유료 잔액이 있는 키는 그 잔액을 쓸 수 있습니다. 유료 GPT로 자동 전환하는 코드는 없습니다.
+**무료 모델의 한도**　[Google Gemma 4 31B 무료 경로](https://openrouter.ai/google/gemma-4-31b-it:free)만 사용합니다. 2026년 12월 14일 [공식 한도표](https://openrouter.ai/docs/api/reference/limits) 기준, 미충전 계정의 기본 한도는 분당 20회, 하루 50회입니다. 한 계정을 쓰는 모든 사람의 검사, 질문, 역극 요청을 합산합니다. 한도나 공급자 문제로 호출이 실패해도 GPT로 자동 전환하지 않고 사용자 지갑을 건드리지 않습니다. 무료 요청은 OpenRouter와 모델 제공사로 전송됩니다. 실제 개인정보와 비밀을 지문이나 프롬프트에 쓰지 마세요.
 
 ## 1. 기존 봇에 적용하기
 
-1. 현재 GitHub 저장소에서 **Code → Download ZIP**으로 원본을 보관하세요. 이미 올린 파일이 이번 첨부본보다 최신이라면 먼저 프롬프트와 설정을 비교하세요. 자동 배포가 켜져 있다면 조용한 시간에 업데이트하세요. 진행 중인 장면은 `/종료`로 정리합니다.
-2. 이 ZIP을 PC에서 풉니다. [GitHub](https://github.com/)의 기존 비공개 저장소에서 **Add file → Upload files**를 누르고 압축을 푼 **안쪽 파일과 폴더 전체**를 함께 끌어다 놓습니다. 첫 화면에 `bot.py`, `ai.py`, `service.py`, `rules.py`, `requirements.txt`, `roleplay/`, `prompts/`가 나란히 보여야 합니다. 예전 ZIP은 실행에 쓰이지 않습니다. 키·비밀번호·계좌정보를 올리지 마세요.
-3. 질문을 열려면 [prompts/qa-example.txt](prompts/qa-example.txt) 내용을 [prompts/qa.txt](prompts/qa.txt)에 복사하거나 직접 작성합니다. 기존 파일은 표시 문구만 남아 있어 기본적으로 `/질문`이 준비 중입니다. [prompts/review.txt](prompts/review.txt)는 첨부한 심사 기준 원문을 유지했습니다. `review.txt0`은 참고용 사본이며 읽지 않습니다. [prompts/npc.txt](prompts/npc.txt)는 공개 세계관을 별도로 담습니다.
-4. **Commit changes**로 저장하세요. 기존 [Render](https://dashboard.render.com/) 서비스의 **Environment → Edit → Add variable**에서 아래 값을 설정하고 **Save, rebuild, and deploy**를 누릅니다. 자동 배포를 끈 경우 **Manual Deploy → Deploy latest commit**으로 최신 커밋을 선택합니다.
-5. 로그에서 `명령어 등록 완료`와 `디스코드 연결 완료`를 찾으세요. 지갑 잠김 상태에서도 Qwen 키가 있으면 무료 기능을 사용할 수 있습니다. 운영 전 반드시 4절과 7절을 확인하세요.
+1. 사용 중인 GitHub 저장소에서 **Code → Download ZIP**으로 백업합니다. 배포하면 진행 중인 역극과 기억 노트가 초기화되므로 먼저 `/종료`로 마무리하세요.
+2. [OpenRouter API Keys](https://openrouter.ai/settings/keys)에서 **Create**로 봇 전용 키를 만드세요. 키는 한 번만 표시됩니다. 키를 채팅이나 GitHub에 올리지 마세요.
+3. [Render](https://dashboard.render.com/)에서 기존 봇을 선택한 후 **Environment → Edit → Add variable**을 누르세요. **Key**에는 `OPENROUTER_API_KEY`, **Value**에는 새 키 전체를 붙여 넣습니다. 공백과 따옴표 없이 입력한 뒤 **Save only**로 저장하세요. 기존 OpenAI 키, 포럼 ID, Supabase 주소, 보호 코드는 그대로 둡니다. 모델명은 이미 코드에 들어 있습니다.
+4. 패치 ZIP을 풀어 **안에 있는 파일과 폴더**를 기존 GitHub 저장소 첫 화면의 **Add file → Upload files**에 한 번에 끌어 놓으세요. `service.py`와 `render.yaml`은 `bot.py` 옆에, `roleplay`와 `tests` 안의 파일은 원래 폴더에 들어가야 합니다. 기존 폴더와 파일을 지우지 마세요. 이 패치에는 변경된 파일만 들어 있습니다.
+5. **Commit changes**를 누릅니다. Render 자동 배포가 꺼져 있다면 **Manual Deploy → Deploy latest commit**을 누르세요. 로그에서 **무료 켜짐**과 **디스코드 연결 완료**를 확인합니다.
+6. `/요금`에 **Gemma 4 31B · 0 캐시**가 뜨면 학교 포럼의 글에서 `/역극`을 실행합니다. 무료 버튼으로 시작해 인사 한 줄을 보내고, 답을 받은 뒤 `/종료`로 끝냅니다. Supabase 지갑을 사용 중이라면 `/캐시` 내역과 [OpenRouter Activity](https://openrouter.ai/activity)에서 요금도 확인하세요.
+7. 정상 작동을 확인한 뒤 기존 `CEREBRAS_API_KEY`는 Render에서 삭제해도 됩니다. 이번 버전에서는 읽지 않습니다. 키를 제거해도 기존 서비스 쪽의 결제 설정은 바뀌지 않으므로 사용하지 않는 키나 자동 충전 설정은 해당 공급자 계정에서 따로 정리하세요.
+
+검사 규칙과 프롬프트, 지갑, GPT 단가에는 변경이 없습니다. `prompts/qa.txt`에 기준표가 없으면 `/질문`은 준비 중으로 표시됩니다. 처음 질문 기능을 열려면 `prompts/qa-example.txt`의 내용을 복사해 넣거나 직접 작성하세요. 기존 Supabase 프로젝트에는 SQL을 다시 실행할 필요가 없습니다.
 
 ### 처음부터 만드는 경우
 
 [Discord Developer Portal](https://discord.com/developers/applications)에서 **New Application → Bot**을 열어 토큰을 발급하고 **Message Content Intent**를 켜고 저장합니다. 이미 봇이 있다면 토큰을 다시 만들 필요가 없습니다. **Installation**에서 Guild Install에 `bot`, `applications.commands` 범위를 설정하고 설치 링크로 서버에 추가합니다. 채널에서 봇에게 **채널 보기, 메시지 기록 보기, 메시지 보내기, 스레드에서 메시지 보내기, 반응 추가** 권한을 주세요. 관리실은 서버 운영진과 봇만 볼 수 있게 만드세요. 사용자에게는 애플리케이션 명령어 사용 권한이 필요합니다.
 
-GitHub에서 **New repository → Private**으로 생성하고 위 파일을 올립니다. Render에서 **New → Web Service → Git Provider**로 저장소를 연결해 Python을 선택합니다. Root Directory는 비워 둡니다. 기존 서비스도 아래 설정을 사용합니다.
+신규 설치에는 전체 봇 소스가 필요합니다. 기존 전체 ZIP을 풀고 이번 패치의 파일을 같은 경로에 덮어쓰세요. GitHub에서 **New repository → Private**으로 생성하고 합친 파일을 올립니다. Render에서 **New → Web Service → Git Provider**로 저장소를 연결해 Python을 선택합니다. Root Directory는 비워 둡니다. 기존 서비스도 아래 설정을 사용합니다.
 
 | Render 항목 | 값 |
 | --- | --- |
@@ -44,7 +48,7 @@ Discord **사용자 설정 → 고급 → 개발자 모드**를 켭니다. 서�
 | `STAFF_CHANNEL_ID` | 관리실 일반 텍스트 채널 ID |
 | `QA_CHANNEL_ID` | 질의응답방 일반 텍스트 채널 ID |
 | `NPC_FORUM_IDS` | 아래 예시의 ID를 도시, 학교, AML 포럼 ID로 교체합니다. 생략하면 NPC를 시작할 수 없습니다. |
-| `CEREBRAS_API_KEY` | [Cerebras Cloud](https://cloud.cerebras.ai/)의 API Keys에서 만든 키. `qwen-3.8-27b`를 사용합니다. |
+| `OPENROUTER_API_KEY` | [OpenRouter](https://openrouter.ai/settings/keys)의 API Keys에서 만든 키. `google/gemma-4-31b-it:free`를 사용합니다. |
 | `OPENAI_API_KEY` | [OpenAI API 키](https://platform.openai.com/api-keys). GPT를 쓸 때만 필요합니다. 프로젝트의 모델 접근과 [API 결제 설정](https://platform.openai.com/settings/organization/billing/overview)을 확인하세요. |
 | `DATABASE_URL` | 다음 절에서 복사하는 Supabase Session pooler의 PostgreSQL 연결 주소 |
 | `SUPABASE_DB_PASSWORD` | 주소에 비밀번호 자리 표시자가 남아 있다면 프로젝트 DB 비밀번호를 별도 입력합니다. |
@@ -55,7 +59,7 @@ Discord **사용자 설정 → 고급 → 개발자 모드**를 켭니다. 서�
 111111111111111111:도시,222222222222222222:학교,333333333333333333:AML
 ```
 
-숫자는 예시입니다. 한 곳이면 `222222222222222222:학교`처럼 한 쌍을 넣으세요. 추가 장소도 쉼표로 연결합니다. 기존 `OPENAI_MODEL`은 읽지 않습니다. 무료로 먼저 확인하려면 Discord 관련 값, `NPC_FORUM_IDS`, `CEREBRAS_API_KEY`만 넣을 수 있습니다. 키를 둘 다 생략하면 실행되지 않습니다. 사용하지 않는 선택 항목은 비워 두세요.
+숫자는 예시입니다. 한 곳이면 `222222222222222222:학교`처럼 한 쌍을 넣으세요. 추가 장소도 쉼표로 연결합니다. 기존 `OPENAI_MODEL`은 읽지 않습니다. 무료로 먼저 확인하려면 Discord 관련 값, `NPC_FORUM_IDS`, `OPENROUTER_API_KEY`만 넣을 수 있습니다. 키를 둘 다 생략하면 실행되지 않습니다. 사용하지 않는 선택 항목은 비워 두세요.
 
 ## 3. Supabase에서 지갑 만들기
 
@@ -77,11 +81,11 @@ postgresql://postgres.프로젝트ID:[YOUR-PASSWORD]@풀러호스트:5432/postgr
 
 | 위치와 명령 | 확인할 결과 |
 | --- | --- |
-| 입학 포럼 본인 글에서 `/검사` | 하위·중위·상위 → 무료 Qwen → 0캐시 검사. 결과는 글에 공개됩니다. 통과 시 첫 메시지에 ✅가 붙습니다. |
+| 입학 포럼 본인 글에서 `/검사` | 하위·중위·상위 → 무료 Gemma → 0캐시 검사. 결과는 글에 공개됩니다. 통과 시 첫 메시지에 ✅가 붙습니다. |
 | 같은 글의 본문이나 작성자 댓글 수정 후 재검사 | 최신 버전을 읽습니다. 불통과 시 위반과 수정안만 안내합니다. X 반응을 달지 않습니다. |
 | `/검사` → 오리진 | 관리실에서 링크를 확인하세요. 모델 호출과 결제는 없습니다. |
 | 질의응답방 `/질문` → 내용 입력 | 질문 기준 파일이 준비되면 모델을 선택할 수 있습니다. 질문과 답변이 공개됩니다. |
-| 학교 포럼 개별 글에서 `/역극` | 이름과 설정을 넣고 무료 Qwen → 중 → 역극 시작을 누른 뒤 일반 채팅으로 첫 지문을 씁니다. |
+| 학교 포럼 개별 글에서 `/역극` | 이름과 설정을 넣고 무료 Gemma → 중 → 역극 시작을 누른 뒤 일반 채팅으로 첫 지문을 씁니다. |
 | `/기억`, `/종료` | 기억 확인 후 종료합니다. 새 지문을 보내도 답하지 않아야 합니다. |
 | `/요금`, `/캐시` | GPT 단가와 본인의 잔액을 확인합니다. 무료 사용으로 잔액이 줄지 않아야 합니다. |
 | GPT 사용 후 `/캐시`, 재배포 후 다시 `/캐시` | 처리 중인 요청이 끝난 상태에서 잔액과 내역이 동일해야 합니다. |
@@ -152,7 +156,7 @@ postgresql://postgres.프로젝트ID:[YOUR-PASSWORD]@풀러호스트:5432/postgr
 - 개인 지갑 캐시와 AI의 프롬프트 캐시는 다릅니다. API의 전체 입력에서 이미 읽거나 쓴 토큰을 뺀 수에 일반 입력 단가를 적용합니다. 읽기·30분 쓰기·12시간 쓰기는 각각 해당 단가로 계산하고 추론이 포함된 출력 토큰은 한 번만 계산합니다. 캐시 적중은 보장되지 않습니다. 12시간 쓰기를 따로 요청하지 않습니다. [공식 단가](https://developers.openai.com/api/docs/pricing)와 [캐싱 안내](https://developers.openai.com/api/docs/guides/prompt-caching)를 참조하세요.
 - 각 요청의 예상 입력과 최대 출력에 맞춘 금액을 잠시 확보하고, 검증된 결과를 Discord로 전송할 때 실제 사용량만 0.000001캐시 단위로 올림 정산합니다. 오래 남은 예약은 5분이 지난 후 다음 지갑 조회 때 해제됩니다. 잔액 부족, 잘못된 응답, 전송 오류로 완료하지 못한 호출도 운영자 API에 비용이 생길 수 있습니다. Discord 전송과 DB 커밋 사이에 연결이 끊기면 내역을 대조하세요.
 - `NPC_MODELS`는 운영용 GPT 허용 목록입니다. 생략하면 위 네 종류가 나타납니다. 일부만 열려면 `gpt-6-luna,gpt-6.2-sol`처럼 입력하세요. `/검사`, `/질문`, `/역극`에 함께 적용됩니다.
-- 가산분을 검사·질문의 운영비로 쓰려면 **선택 사항**으로 `SPONSOR_MODEL`에 `gpt-6-luna`를 설정합니다. 해당 모델의 검사와 질문에만 ‘지원’ 표시가 뜨고 운영자가 원가를 부담합니다. 역극은 계속 유료입니다. `/운영비`는 가산분과 지원 요청 원가, 차액을 보여 줍니다. 자동 이체나 초과 사용 차단은 없습니다. 차액이 음수일 수 있습니다. Qwen 운영비, 결제 수수료, 환차손, 세금과 실패한 요청은 별도입니다. 기본값은 Qwen 무료, GPT 개인 결제입니다.
+- 가산분을 검사·질문의 운영비로 쓰려면 **선택 사항**으로 `SPONSOR_MODEL`에 `gpt-6-luna`를 설정합니다. 해당 모델의 검사와 질문에만 ‘지원’ 표시가 뜨고 운영자가 원가를 부담합니다. 역극은 계속 유료입니다. `/운영비`는 가산분과 지원 요청 원가, 차액을 보여 줍니다. 자동 이체나 초과 사용 차단은 없습니다. 차액이 음수일 수 있습니다. 결제 수수료, 환차손, 세금과 실패한 요청은 별도입니다. 기본값은 Gemma 무료, GPT 개인 결제입니다.
 
 ## 7. 업데이트·점검·복구
 
@@ -179,7 +183,9 @@ pg_restore -W --exit-on-error --no-owner --single-transaction -d "host=TEST_HOST
 | --- | --- |
 | 명령어가 안 보임 | 올바른 GUILD_ID와 Discord 설치 서버, applications.commands, 채널 명령 권한, 최신 배포 로그 |
 | 지문이 무시됨 | 지정한 상위 포럼과 개별 글, Message Content Intent, 시작 안내 이후인지, 시작자 본인인지, // 제외 표기 |
-| Qwen HTTP 402 또는 429 | Cerebras의 잔여 체험 크레딧, 만료일과 조직 Limits. 10분 쿨다운과 별개입니다. |
+| Gemma HTTP 401 | Render의 OPENROUTER_API_KEY에 키 전체가 들어 있는지, 키가 만료되거나 폐기되지 않았는지 확인합니다. |
+| Gemma HTTP 402·403·404 | OpenRouter 계정 상태, 데이터 처리 정책 및 무료 경로 제공 여부를 확인하세요. 데이터 사용 조건에 동의할 수 없으면 해당 기능을 사용하지 마세요. |
+| Gemma HTTP 429·502·503 | 계정 전체 무료 요청 한도 또는 제공사의 일시적인 혼잡일 수 있습니다. 잠시 후 다시 시도하세요. 봇의 10분 제한과 별개입니다. |
 | GPT HTTP 401·403·429 | OpenAI API 프로젝트의 결제, 키, 접근권한과 한도. 쓸 수 없는 모델은 NPC_MODELS에서 제외합니다. |
 | Supabase 연결 실패 | 프로젝트 일시 정지, Session pooler의 전체 URI, DB 암호, 포트 5432, 잠금 코드와 서버 ID. 수정 후 재배포하세요. |
 | 입금 후 미반영 | 재송금하지 말고 주문번호를 운영진에게 알리세요. 직접입금 승인, 토스 테스트 모드, 웹훅 또는 결제동기화를 확인하세요. |

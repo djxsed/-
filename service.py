@@ -29,7 +29,7 @@ class Config:
     qa: int
     model: str = "gpt-6-luna"
     port: int = 10000
-    cerebras_key: str = field(default="", repr=False)
+    openrouter_key: str = field(default="", repr=False)
 
     @classmethod
     def load(cls, env=None):
@@ -66,14 +66,14 @@ class Config:
             raise ValueError("PORT를 지우고 Render 기본값을 사용하세요.")
 
         paid = env.get("OPENAI_API_KEY","").strip()
-        free = env.get("CEREBRAS_API_KEY","").strip()
+        free = env.get("OPENROUTER_API_KEY","").strip()
         if not paid and not free:
-            raise ValueError("CEREBRAS_API_KEY 또는 OPENAI_API_KEY를 등록하세요.")
+            raise ValueError("OPENROUTER_API_KEY 또는 OPENAI_API_KEY를 등록하세요.")
         return cls(
             need("DISCORD_TOKEN"),
             paid,
             *ids,
-            cerebras_key=free,
+            openrouter_key=free,
             port=int(port),
         )
 
