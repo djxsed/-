@@ -823,6 +823,7 @@ class AI:
         thread_id: int,
         tier: str,
         body: str | list[str],
+        *, bill=None,
     ) -> Verdict:
 
         if tier not in TIERS[:3]:
@@ -849,13 +850,14 @@ class AI:
             "review",
             str(thread_id),
             data,
-            tier=tier,
+            tier=tier, bill=bill,
         )
 
     async def answer(
         self,
         user_id: int,
         question: str,
+        *, bill=None,
     ) -> str:
 
         if not self.rules.qa:
@@ -866,7 +868,7 @@ class AI:
         return await self._run(
             "qa",
             str(user_id),
-            {"question": question.strip()},
+            {"question": question.strip()}, bill=bill,
         )
 
     async def _run(
@@ -876,6 +878,7 @@ class AI:
         data: dict[str, str],
         *,
         tier: str | None = None,
+        bill=None,
     ) -> Verdict | str:
 
         prefix = self.rules.instructions(kind)
@@ -943,6 +946,8 @@ class AI:
 
         payload = {
             "model": self.model,
+            "service_tier": "default",
+            "reasoning": {"effort":"low"},
             "store": False,
             "prompt_cache_key": (
                 f"academy-{kind}-{fingerprint[:32]}"
@@ -977,7 +982,11 @@ class AI:
         self.pending += 1
 
         try:
+            if bill is not None:
+                await bill.before(payload)
             raw = await self._request(payload)
+            if raw.get("service_tier") not in (None,"default","standard"):
+                raise ValueError("unexpected service tier")
 
             result = validated(
                 kind,
@@ -998,7 +1007,7 @@ class AI:
         ) as exc:
 
             log.warning(
-                "OpenAI 응답 처리 실패 (%s)",
+                "AI 응답 처리 실패 (%s)",
                 type(exc).__name__,
             )
 
@@ -1013,9 +1022,12 @@ class AI:
         # API 사용량 기록
 
         usage = raw.get("usage") or {}
+        if bill is not None:
+            await bill.record(usage)
 
         log.info(
-            "%s · 입력 %s, 캐시 입력 %s, 출력 %s 토큰",
+            "%s · %s · 입력 %s, 캐시 입력 %s, 출력 %s 토큰",
+            self.model,
             kind,
             usage.get("input_tokens"),
             (
@@ -1037,13 +1049,15 @@ class AI:
             )
         ):
 
-            self.cache[key] = (
-                self.clock() + 3600,
-                result,
-            )
-
-            while len(self.cache) > 512:
-                self.cache.popitem(last=False)
+            def save():
+                self.cache[key] = (self.clock()+3600, result)
+                self.cache.move_to_end(key)
+                while len(self.cache) > 512:
+                    self.cache.popitem(last=False)
+            if bill is None:
+                save()
+            else:
+                bill.cache_write = save
 
         return result
 

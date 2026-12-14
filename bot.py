@@ -12,6 +12,8 @@ from aiohttp import web
 from discord import app_commands
 
 from ai import AI, Notice
+from roleplay.commands import Roleplay
+from roleplay.settings import Options
 from rules import TIERS, Rules
 from service import NO_PINGS, Config, Service, author_comment
 
@@ -50,7 +52,8 @@ class LevelButton(discord.ui.Button):
 
 
 class LevelView(discord.ui.View):
-    def __init__(self, service: Service, command: discord.Interaction):
+    def __init__(self, service: Service, command: discord.Interaction, rp: Roleplay):
+        self.rp = rp
         super().__init__(timeout=120)
         self.service, self.command = service, command
         self.used = False
@@ -73,12 +76,12 @@ class LevelView(discord.ui.View):
             return
         self.used = True
         self.stop()
-        status = (
-            "관리실로 전달하고 있어요…"
-            if tier == "오리진"
-            else f"{tier} 신청서의 본문과 작성자 댓글을 함께 검사하고 있어요…"
-        )
-        await interaction.response.edit_message(content=status, view=None)
+        if tier != "오리진":
+            try:
+                return await self.rp.select_school(interaction, tier=tier)
+            except Notice as exc:
+                return await interaction.response.edit_message(content=str(exc), view=None)
+        await interaction.response.edit_message(content="관리실로 전달하고 있어요…", view=None)
         try:
             result = await self.service.review(interaction, tier, publish=True)
         except (Notice, discord.HTTPException, OSError) as exc:
@@ -101,7 +104,7 @@ class LevelView(discord.ui.View):
 
 
 class AcademyBot(discord.Client):
-    def __init__(self, service: Service):
+    def __init__(self, service: Service, rp: Roleplay):
         intents = discord.Intents.none()
         intents.guilds = intents.guild_messages = intents.message_content = True
         super().__init__(intents=intents, allowed_mentions=NO_PINGS, max_messages=None)
@@ -110,18 +113,36 @@ class AcademyBot(discord.Client):
         self.connected = False
         self.tree = app_commands.CommandTree(self)
         self.tree.command(
-            name="검사", description="검사 등급을 선택합니다. 자동 검사 결과는 이 게시글에 공개됩니다", guild=self.server
+            name="검사",
+            description="검사 등급을 선택합니다. 자동 검사 결과는 이 게시글에 공개됩니다",
+            guild=self.server,
         )(self.inspect_post)
         self.tree.command(
             name="질문",
             description="세계관에 대해 질문합니다. 답변은 질의응답방에 공개됩니다",
             guild=self.server,
         )(self.ask)
+        self.rp = rp
+        rp.install(self.tree, self.server)
         self.tree.error(self.report_error)
+
+    async def on_thread_delete(self, thread):
+        if scene := self.rp.engine.scenes.get(thread.id):
+            await self.rp.engine.end(scene)
+
+    async def on_thread_update(self, before, after):
+        if after.archived or after.locked:
+            await self.on_thread_delete(after)
 
     async def setup_hook(self):
         await self.tree.sync(guild=self.server)
-        log.info("서버에 /검사, /질문 등록 완료")
+        log.info(
+            "명령어 등록 완료 · 무료 %s · 지갑 %s · GPT %d종 · NPC 포럼 %d개",
+            "켜짐" if self.rp.free else "꺼짐",
+            "연결" if self.rp.db else "잠김",
+            len(self.rp.clients) - int(bool(self.rp.free)),
+            len(self.rp.opts.forums),
+        )
 
     async def on_ready(self):
         self.connected = True
@@ -135,6 +156,10 @@ class AcademyBot(discord.Client):
             channel = self.get_channel(cid)
             if not isinstance(channel, expected) or channel.guild.id != cfg.guild:
                 log.warning("%s 값, 채널 유형, 봇의 채널 보기 권한을 확인하세요.", name)
+
+        for forum_id in self.rp.opts.forums:
+            if not isinstance(self.get_channel(forum_id), discord.ForumChannel):
+                log.warning("NPC 포럼 ID %s 또는 채널 보기 권한을 확인하세요.", forum_id)
 
     async def on_disconnect(self):
         self.connected = False
@@ -157,6 +182,8 @@ class AcademyBot(discord.Client):
         return None
 
     async def on_message(self, message):
+        if message.guild and message.guild.id == self.server.id:
+            await self.rp.engine.message(message)
         # 새 댓글은 이미 통과한 글에서만 확인한다. 자동으로 AI를 호출하지 않는다.
         approved = self.service.passed.get(message.channel.id)
         if not approved or approved.end_id is not None or not message.guild:
@@ -173,7 +200,9 @@ class AcademyBot(discord.Client):
             return
         if payload.message_id != thread.id:
             approved = self.service.passed.get(thread.id)
-            if not approved or (approved.end_id is not None and payload.message_id > approved.end_id):
+            if not approved or (
+                approved.end_id is not None and payload.message_id > approved.end_id
+            ):
                 return
             author_id = payload.data.get("author", {}).get("id")
             if author_id is not None and str(author_id) != str(thread.owner_id):
@@ -207,7 +236,7 @@ class AcademyBot(discord.Client):
             return await private(interaction, str(exc))
         note = (
             "**어느 등급으로 검사할까요?**\n"
-            "하위·중위·상위는 본문과 **원글 작성자의 댓글**을 순서대로 합쳐 OpenAI에 보내요.\n"
+            "하위·중위·상위는 본문과 **원글 작성자의 댓글**을 순서대로 합쳐 다음 화면에서 고른 모델에 보내요.\n"
             "**통과 결과와 수정 요청은 이 게시글에 공개돼요.**\n"
             "뒷부분 대화를 빼려면 캐신 마지막에 `[캐신끝]`을 한 줄로 적어 주세요.\n"
             "오리진은 관리실에 링크만 보내요. 2분 안에 등급을 선택해 주세요."
@@ -215,11 +244,11 @@ class AcademyBot(discord.Client):
         if not self.service.ai.rules.review:
             note += "\n**캐검 기준 미등록** · 기본 양식만 확인하고 통과하면 ✅를 달아요."
         await interaction.response.send_message(
-            note, view=LevelView(self.service, interaction), ephemeral=True
+            note, view=LevelView(self.service, interaction, self.rp), ephemeral=True
         )
 
     @app_commands.rename(question="내용")
-    @app_commands.describe(question="공개할 질문을 입력해 주세요. 질문은 OpenAI에 전송됩니다")
+    @app_commands.describe(question="공개할 질문을 입력해 주세요. 질문은 선택한 모델에 전송돼요")
     async def ask(
         self, interaction: discord.Interaction, question: app_commands.Range[str, 1, 1000]
     ):
@@ -235,15 +264,14 @@ class AcademyBot(discord.Client):
             self.service.quota.check(interaction.user.id, "qa")
         except Notice as exc:
             return await private(interaction, str(exc))
-        await interaction.response.defer(thinking=True)
-        try:
-            text = await self.service.ask(interaction, question)
-        except (Notice, discord.HTTPException, OSError) as exc:
-            text = error_text(exc)
-        await interaction.edit_original_response(content=text, allowed_mentions=NO_PINGS)
+        await self.rp.select_school(interaction, question=question)
 
     async def report_error(self, interaction, error):
-        await private(interaction, error_text(getattr(error, "original", error)))
+        message = error_text(getattr(error, "original", error))
+        if interaction.response.type == discord.InteractionResponseType.deferred_channel_message:
+            await interaction.edit_original_response(content=message, allowed_mentions=NO_PINGS)
+        else:
+            await private(interaction, message)
 
 
 def make_web(bot):
@@ -262,6 +290,8 @@ def make_web(bot):
     app.router.add_get("/", ready)
     app.router.add_get("/healthz", ready)
     app.router.add_get("/livez", live)
+    if getattr(bot, "rp", None) and bot.rp.pay:
+        bot.rp.pay.mount(app)
     return app
 
 
@@ -274,7 +304,11 @@ async def main():
         log.warning("질문 기준이 비어 있어 /질문은 준비 중으로 응답합니다.")
     async with aiohttp.ClientSession() as session:
         service = Service(cfg, AI(session, cfg.api_key, cfg.model, rules))
-        async with AcademyBot(service) as bot:
+        opts = Options.startup(cfg)
+        rp = await Roleplay.open(service, opts)
+        if cfg.api_key and not rp.db:
+            log.warning("지갑 잠김 · 유료 GPT를 쓰려면 Supabase DATABASE_URL을 확인하세요.")
+        async with AcademyBot(service, rp) as bot:
             runner = web.AppRunner(make_web(bot), access_log=None)
             await runner.setup()
             try:
@@ -282,6 +316,7 @@ async def main():
                 await bot.start(cfg.token)
             finally:
                 await runner.cleanup()
+                await rp.close()
 
 
 if __name__ == "__main__":

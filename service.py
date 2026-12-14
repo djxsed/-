@@ -29,6 +29,7 @@ class Config:
     qa: int
     model: str = "gpt-6-luna"
     port: int = 10000
+    cerebras_key: str = field(default="", repr=False)
 
     @classmethod
     def load(cls, env=None):
@@ -64,11 +65,15 @@ class Config:
         if not port.isdigit() or not 0 < int(port) < 65536:
             raise ValueError("PORT를 지우고 Render 기본값을 사용하세요.")
 
+        paid = env.get("OPENAI_API_KEY","").strip()
+        free = env.get("CEREBRAS_API_KEY","").strip()
+        if not paid and not free:
+            raise ValueError("CEREBRAS_API_KEY 또는 OPENAI_API_KEY를 등록하세요.")
         return cls(
             need("DISCORD_TOKEN"),
-            need("OPENAI_API_KEY"),
+            paid,
             *ids,
-            model=env.get("OPENAI_MODEL", "").strip() or "gpt-5.4-mini",
+            cerebras_key=free,
             port=int(port),
         )
 
@@ -320,7 +325,7 @@ class Service:
         if self.passed.get(thread.id) is previous:
             await self.unmark(latest, bot_user)
 
-    async def review(self, interaction, tier: str, *, publish: bool = False) -> str:
+    async def review(self, interaction, tier: str, *, publish: bool = False, ai=None, bill=None) -> str:
         thread = self.eligible(interaction)
 
         if tier not in TIERS:
@@ -355,10 +360,11 @@ class Service:
                     "글 내용과 봇의 Message Content Intent 설정을 확인해 주세요."
                 )
 
-            verdict = await self.ai.review(
+            verdict = await (ai or self.ai).review(
                 thread.id,
                 tier,
                 parts,
+                bill=bill,
             )
 
             # 모순된 판정은 불통과 처리하지 않는다.
@@ -377,8 +383,9 @@ class Service:
                 await self.unmark(latest, bot_user)
                 return changed
 
+            had_check = marked(latest)
             if verdict.passed:
-                if not marked(latest):
+                if not had_check:
                     await latest.add_reaction(CHECK)
 
                 self.passed[thread.id] = snapshot
@@ -413,14 +420,22 @@ class Service:
             if not publish:
                 return result
 
-            # 등급 선택 메시지는 비공개이므로, 확정된 판정만 같은 스레드에 새로 게시한다.
+            async def announce():
+                try:
+                    await thread.send(result, allowed_mentions=NO_PINGS, suppress_embeds=True)
+                except discord.Forbidden:
+                    raise Notice("검사 결과를 공개하지 못했어요. 봇의 ‘스레드에서 메시지 보내기’ 권한을 확인해 주세요.") from None
             try:
-                await thread.send(result, allowed_mentions=NO_PINGS, suppress_embeds=True)
-            except discord.Forbidden:
-                raise Notice(
-                    "이 게시글에 결과를 공개하지 못했어요. 운영진이 봇의 "
-                    "‘스레드에서 메시지 보내기’ 권한을 확인해 주세요.\n\n" + result
-                ) from None
+                if bill is not None:
+                    await bill.deliver(announce)
+                else:
+                    await announce()
+            except BaseException:
+                if verdict.passed and self.passed.get(thread.id) is snapshot:
+                    self.passed.pop(thread.id,None)
+                    if not had_check:
+                        await latest.remove_reaction(CHECK,bot_user)
+                raise
             return f"{tier} 캐릭터 검사 결과를 이 게시글에 공개했어요."
 
     async def origin(self, interaction, first, snapshot: Revision) -> str:
@@ -480,7 +495,7 @@ class Service:
             "운영진이 직접 검토할 때까지 기다려 주세요."
         )
 
-    async def ask(self, interaction, question: str) -> str:
+    async def ask(self, interaction, question: str, *, ai=None, bill=None, publish=False) -> str:
         if (
             interaction.guild_id != self.cfg.guild
             or interaction.channel_id != self.cfg.qa
@@ -498,12 +513,24 @@ class Service:
             interaction.user.id,
             "qa",
         ):
-            answer = await self.ai.answer(
+            answer = await (ai or self.ai).answer(
                 interaction.user.id,
                 question,
+                bill=bill,
             )
 
-            return (
+            result = (
                 f"**질문**  {plain(question, 405)}\n\n"
                 f"**답변**  {plain(answer, 1050)}"
             )
+            if not publish:
+                return result
+
+            async def announce():
+                await interaction.channel.send(result, allowed_mentions=NO_PINGS, suppress_embeds=True)
+
+            if bill is not None:
+                await bill.deliver(announce)
+            else:
+                await announce()
+            return "질문과 답변을 질의응답방에 공개했어요."

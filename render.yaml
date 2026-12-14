@@ -11,7 +11,9 @@ services:
     envVars:
       - key: DISCORD_TOKEN
         sync: false
-      - key: OPENAI_API_KEY
+      - key: CEREBRAS_API_KEY
+        sync: false
+      - key: NPC_FORUM_IDS
         sync: false
       - key: GUILD_ID
         sync: false
