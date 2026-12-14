@@ -31,11 +31,13 @@ def error_text(exc: Exception) -> str:
     return "요청을 완료하지 못했어요. 다시 시도하거나 운영진에게 알려 주세요."
 
 
-async def private(interaction, message):
+async def respond(interaction, message, *, personal=False):
     if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=True, allowed_mentions=NO_PINGS)
+        await interaction.followup.send(message, ephemeral=personal, allowed_mentions=NO_PINGS)
     else:
-        await interaction.response.send_message(message, ephemeral=True, allowed_mentions=NO_PINGS)
+        await interaction.response.send_message(
+            message, ephemeral=personal, allowed_mentions=NO_PINGS
+        )
 
 
 class LevelButton(discord.ui.Button):
@@ -66,13 +68,13 @@ class LevelView(discord.ui.View):
             or interaction.channel_id != self.command.channel_id
             or interaction.guild_id != self.command.guild_id
         ):
-            await private(interaction, "검사를 신청한 사용자만 이 버튼을 쓸 수 있어요.")
+            await respond(interaction, "검사를 신청한 사용자만 이 버튼을 쓸 수 있어요.")
             return False
         return True
 
     async def choose(self, interaction, tier):
         if self.used:
-            await private(interaction, "이미 선택한 요청이에요. 새 검사는 `/검사`로 시작해 주세요.")
+            await respond(interaction, "이미 선택한 요청이에요. 새 검사는 `/검사`로 시작해 주세요.")
             return
         self.used = True
         self.stop()
@@ -100,7 +102,7 @@ class LevelView(discord.ui.View):
                 pass
 
     async def on_error(self, interaction, error, item):
-        await private(interaction, error_text(error))
+        await respond(interaction, error_text(error))
 
 
 class AcademyBot(discord.Client):
@@ -146,7 +148,7 @@ class AcademyBot(discord.Client):
 
     async def on_ready(self):
         self.connected = True
-        log.info("디스코드 연결 완료")
+        log.info("디스코드 연결 완료 · 단체 역극 및 웹훅 지원 · /무료진단 사용 가능")
         cfg = self.service.cfg
         for name, cid, expected in (
             ("FORUM_CHANNEL_ID", cfg.forum, discord.ForumChannel),
@@ -183,6 +185,14 @@ class AcademyBot(discord.Client):
 
     async def on_message(self, message):
         if message.guild and message.guild.id == self.server.id:
+            # 자기 메시지, 자신이 게시한 앱·웹훅 응답을 다시 역극에 넣지 않는다.
+            me = self.user.id if self.user else None
+            if me and me in (
+                message.author.id,
+                message.webhook_id,
+                getattr(message, "application_id", None),
+            ):
+                return
             await self.rp.engine.message(message)
         # 새 댓글은 이미 통과한 글에서만 확인한다. 자동으로 AI를 호출하지 않는다.
         approved = self.service.passed.get(message.channel.id)
@@ -212,6 +222,7 @@ class AcademyBot(discord.Client):
     async def check_post_deletion(self, payload, deleted):
         if payload.guild_id != self.service.cfg.guild:
             return
+        self.rp.engine.deleted(payload.channel_id, deleted)
         approved = self.service.passed.get(payload.channel_id)
         if not approved or approved.message_ids.isdisjoint(deleted):
             return
@@ -233,7 +244,7 @@ class AcademyBot(discord.Client):
             self.service.eligible(interaction)
             self.service.quota.check(interaction.user.id, "review")
         except Notice as exc:
-            return await private(interaction, str(exc))
+            return await respond(interaction, str(exc))
         note = (
             "**어느 등급으로 검사할까요?**\n"
             "하위·중위·상위는 본문과 **원글 작성자의 댓글**을 순서대로 합쳐 다음 화면에서 고른 모델에 보내요.\n"
@@ -244,7 +255,7 @@ class AcademyBot(discord.Client):
         if not self.service.ai.rules.review:
             note += "\n**캐검 기준 미등록** · 기본 양식만 확인하고 통과하면 ✅를 달아요."
         await interaction.response.send_message(
-            note, view=LevelView(self.service, interaction, self.rp), ephemeral=True
+            note, view=LevelView(self.service, interaction, self.rp), ephemeral=False
         )
 
     @app_commands.rename(question="내용")
@@ -253,17 +264,17 @@ class AcademyBot(discord.Client):
         self, interaction: discord.Interaction, question: app_commands.Range[str, 1, 1000]
     ):
         if interaction.channel_id != self.service.cfg.qa or interaction.guild_id != self.server.id:
-            return await private(interaction, "질의응답방에서 `/질문`을 사용해 주세요.")
+            return await respond(interaction, "질의응답방에서 `/질문`을 사용해 주세요.")
         if not self.service.ai.rules.qa:
-            return await private(
+            return await respond(
                 interaction, "질문 기준표가 아직 준비 중이에요. 운영진에게 문의해 주세요."
             )
         if not question.strip():
-            return await private(interaction, "질문 내용을 입력해 주세요.")
+            return await respond(interaction, "질문 내용을 입력해 주세요.")
         try:
             self.service.quota.check(interaction.user.id, "qa")
         except Notice as exc:
-            return await private(interaction, str(exc))
+            return await respond(interaction, str(exc))
         await self.rp.select_school(interaction, question=question)
 
     async def report_error(self, interaction, error):
@@ -271,7 +282,9 @@ class AcademyBot(discord.Client):
         if interaction.response.type == discord.InteractionResponseType.deferred_channel_message:
             await interaction.edit_original_response(content=message, allowed_mentions=NO_PINGS)
         else:
-            await private(interaction, message)
+            name = getattr(getattr(interaction, "command", None), "name", None)
+            public = {"검사", "질문", "역극", "종료", "기억", "요금", "무료진단"}
+            await respond(interaction, message, personal=name not in public)
 
 
 def make_web(bot):
