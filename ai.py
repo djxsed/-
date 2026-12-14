@@ -35,6 +35,16 @@ COOLDOWNS = {
     6: 30,
 }
 
+# 상대 공격 위력 절감은 별도의 한계 위력으로 검사한다.
+POWER_EFFECTS = {
+    "attack": "공격",
+    "defense": "방어",
+    "regeneration": "재생",
+    "healing": "회복",
+    "debuff": "디버프",
+}
+EFFECT_TYPES = ["utility", *POWER_EFFECTS, "attack_reduction"]
+
 AWAKEN_COOLDOWNS = {
     1: 10,
     2: 20,
@@ -119,7 +129,14 @@ _SKILL = obj(
     },
     power=_NUMBER,
     actual_power=_NUMBER,
-    special={"type": "boolean"},
+    effects={
+        "type": "array",
+        "items": {
+            "type": "string",
+            "enum": EFFECT_TYPES,
+        },
+    },
+    reduction_limit=_NUMBER,
     cooldown=_NUMBER,
     increase=_NUMBER,
     increases={
@@ -165,9 +182,19 @@ stats에는 신청서의 기본 스탯 5개를 그대로 추출하고 각성으�
 skills에는 실제로 기재된 각 기술과 소환수의 기술을 하나씩 추출
 소환수의 동일 공유 기술이 하나의 기술로 기재된 경우 한 번만 기록
 기술 없음으로 명시했거나 실제 기술이 없으면 빈 배열
-name은 기술명, kind는 일반 normal, 각성 awakening, 생물 소환 summon
-power는 표기 위력, actual_power는 별도로 명시된 실제 위력
-special은 비공격형 특수 기술일 경우 true
+name은 기술명, kind는 일반(패시브·액티브·엑티브 포함) normal, 각성 awakening, 생물 소환 summon
+power는 기술 자체의 표기 위력. actual_power는 설명에 명시된 실제·실질 위력으로, 없으면 null. 표기 위력을 복사하지 않음
+effects에는 같은 기술이 실제로 일으키는 모든 효과를 한 번씩 기록. 발동·해제 조건, 부정문, 다른 기술의 효과는 제외
+효과 자체가 미기재된 기술은 effects=[]로 두고 효과 누락을 semantic_issues에 기록
+여러 실질 위력이 명시되면 가장 큰 값을 사용. 효과의 위력이 문맥상 명확하면 '실질 위력'이라는 문구가 없어도 인정
+시야 확장·은신 등 보조는 utility, 공격·피해는 attack, 방어는 defense, 재생은 regeneration, 회복·힐은 healing, 약화는 debuff
+‘공격하면 은신이 풀린다’는 ["utility"], ‘은신하며 아군을 회복한다’는 ["utility","healing"]. 사거리·시야·지속시간은 실질 위력이 아님
+상대 공격의 위력 절감·감소·차감은 attack_reduction 하나로 분류. 이 효과를 공격·방어·디버프로 중복 분류하지 않음
+reduction_limit은 절감이 적용되는 상대 공격의 절감 전 최대 위력. 적용 한계가 없거나 불명확하면 null. 절감량·잔여 위력·자신의 위력과 구별
+‘상대 공격 위력 1 절감’과 ‘최대 1만큼 감소’는 절감량만 있으므로 attack_reduction, reduction_limit=null
+‘위력 6 이하의 공격을 1 약화’ 또는 ‘상대 공격 위력 1 절감(최대 6)’은 reduction_limit=6. 절감량과 한계 위력은 actual_power에 넣지 않음
+절감과 별개로 반격·힐 같은 효과도 있으면 effects에 함께 넣고 그 효과의 실질 위력을 actual_power로 추출
+실질 위력·한계 위력·쿨타임의 유무와 적정성은 Python이 판정하므로 semantic_issues에는 기록하지 않음
 cooldown과 duration은 지문 수, increase는 명시된 각성 종합 스탯 증가량
 각성 전후 표는 하나의 awakening 기술의 효과다. 각 행을 기술이나 위력으로 분리하지 않음
 개별 변화만 명시됐다면 increases에는 각 행의 변경 후−변경 전 차이만 부호까지 넣고 increase는 null
@@ -217,6 +244,10 @@ _STORY_MISSING = re.compile(
     r"(?:기재|서술|작성|확인|제시|제공|보이|읽|파악|볼|찾|열람|접근).{0,12}(?:않|없|어렵|불가|못|안되|안됨)|"
     r"분량|구체성|구체적|상세|불충분|부족|짧|한줄|한문장|적혀있지|적지않"
 )
+_SKILL_NUMBER = re.compile(
+    r"(?:실제|실질(?:적인)?|한계|최대|상한|절감가능)위력|위력(?:의)?(?:한계|상한|최댓값)|"
+    r"쿨타임|재사용대기시간"
+)
 
 
 def _story_omission(field: str, reason: str) -> bool:
@@ -231,7 +262,8 @@ def _story_omission(field: str, reason: str) -> bool:
 
 
 def issue_rows(
-    rows, *, backstory: str | None = None, awakenings: tuple[str, ...] = ()
+    rows, *, backstory: str | None = None, awakenings: tuple[str, ...] = (),
+    normal_skills: tuple[str, ...] = (),
 ) -> list[tuple[str, str, str]]:
     if not isinstance(rows, list):
         raise ValueError("invalid issues")
@@ -257,6 +289,20 @@ def issue_rows(
             continue
         if backstory and _story_omission(field, reason):
             continue
+        # 모델이 비수치 사유에 잘못 적은 위력·쿨타임 요구를 중복 적용하지 않는다.
+        # 기술명이나 효과 자체의 누락은 보존한다.
+        if normal_skills and _SKILL_NUMBER.search(field + reason):
+            skill_field = any(name and name in field for name in normal_skills) or re.search(
+                r"기술|스킬|위력|쿨타임|패시브|[액엑]티브", field
+            )
+            number_change = re.search(r"위력|쿨타임|재사용대기시간|\d+지문", change) or re.fullmatch(
+                r"(?:수치|숫자)?(?:기재|명시|작성|표기|보완|추가)(?:해(?:주세요)?|필요)?", change
+            )
+            if skill_field and number_change and not re.search(
+                r"기술명|스킬명|이름|세계관|(?:효과|설명)(?:이|가|은|는|을|를)?"
+                r"(?:누락|미기재|미작성|없|불명|빠져|적어|작성|기재해|추가해)", reason + change
+            ):
+                continue
         # 추출된 각성기의 수치 판정은 아래에서 원문과 대조한 Python 결과만 사용한다.
         if awakenings and ("각성" in field + reason or field in awakenings) and not re.search(r"기술명|이름", reason):
             if re.search(r"스탯(?:의)?(?:증감|증가|증분|변화|변동|합계|총합)|증가량|쿨타임|지속시간|위력", reason):
@@ -429,18 +475,18 @@ def numeric_issues(
     # 쿨타임 비교
     # 기준과 동일한 수치는 정상
 
-    def check_cooldown(name, cooldown, minimum):
+    def check_cooldown(name, cooldown, minimum, basis=""):
         if cooldown is None:
             add(
                 name,
-                f"최소 {minimum}지문 쿨타임 미기재",
+                f"{basis}최소 {minimum}지문 쿨타임 미기재",
                 f"쿨타임 {minimum}지문 이상 기재",
             )
 
         elif cooldown < minimum:
             add(
                 name,
-                f"쿨타임 {cooldown}지문은 최소 {minimum}지문 미달",
+                f"{basis}쿨타임 {cooldown}지문은 최소 {minimum}지문 미달",
                 f"{minimum}지문 이상으로 수정",
             )
 
@@ -474,28 +520,6 @@ def numeric_issues(
                 "표기 위력이 확인되지 않아요",
                 "기술 위력을 적어 주세요",
             )
-
-        # 비공격형 특수 기술의 실제 위력 확인
-
-        if (
-            not stat_awakening
-            and skill["special"]
-            and power == 1
-            and actual is None
-        ):
-            add(
-                name,
-                "비공격형 특수 기술의 실제 위력 미기재",
-                "설명에 실제 위력을 적어 주세요",
-            )
-
-        # 실제 위력이 별도로 기재됐다면 실제 위력 적용
-
-        effective = (
-            actual
-            if actual is not None
-            else power
-        )
 
         # 등급별 위력 상한 검사
 
@@ -635,18 +659,43 @@ def numeric_issues(
         # 일반 기술 검사
 
         elif kind == "normal":
+            effects = skill["effects"]
+            if not isinstance(effects, list) or any(e not in EFFECT_TYPES for e in effects):
+                raise ValueError("invalid effects")
+            limit = number(skill["reduction_limit"])
+            reduces_attack = "attack_reduction" in effects or limit is not None
+            powered = [label for key, label in POWER_EFFECTS.items() if key in effects]
 
-            # 위력 1~3은 쿨타임 검사 대상이 아니다.
-            # 위력 4는 10지문
-            # 위력 5는 20지문
-            # 위력 6은 30지문
-
-            if effective in COOLDOWNS:
-                check_cooldown(
+            # 순수 보조는 표기 1로 충분하다. 별도 전투 효과가 있으면 그 위력을 확인한다.
+            if power == 1 and powered and actual is None:
+                add(
                     name,
-                    cooldown,
-                    COOLDOWNS[effective],
+                    f"{'·'.join(powered)} 효과의 실질 위력 미기재",
+                    "설명에 해당 효과의 실질 위력을 적어 주세요",
                 )
+
+            # 절감량과 무관하게, 어떤 공격까지 절감 가능한지 알아야 한다.
+            if reduces_attack and limit is None:
+                add(
+                    name,
+                    "절감 가능한 상대 공격의 한계 위력 미기재",
+                    "위력을 줄일 수 있는 상대 공격의 최대 위력을 적어 주세요",
+                )
+
+            # 절감 효과 자체에는 한계 위력을 쓴다. 복합 기술은 긴 쪽만 한 번 안내한다.
+            effective = actual if actual is not None else power
+            minimum = COOLDOWNS.get(effective, 0) if powered or not reduces_attack else 0
+            basis = ""
+            if limit is not None:
+                reduction_min = max(
+                    (delay for value, delay in COOLDOWNS.items() if value <= limit),
+                    default=0,
+                )
+                if reduction_min and reduction_min >= minimum:
+                    minimum = reduction_min
+                    basis = f"절감 한계 위력 {limit} 기준, "
+            if minimum:
+                check_cooldown(name, cooldown, minimum, basis)
 
         else:
             raise ValueError("invalid skill kind")
@@ -705,8 +754,14 @@ def validated(
         awakenings = tuple(
             _key(skill["name"]) for skill in data["skills"] if skill["kind"] == "awakening"
         )
+        normal_skills = tuple(
+            _key(skill["name"]) for skill in data["skills"] if skill["kind"] == "normal"
+        )
         rows = (
-            issue_rows(data["semantic_issues"], backstory=backstory, awakenings=awakenings)
+            issue_rows(
+                data["semantic_issues"], backstory=backstory,
+                awakenings=awakenings, normal_skills=normal_skills,
+            )
             + numeric_issues(tier, data, application)
         )
 
