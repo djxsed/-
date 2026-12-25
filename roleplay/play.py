@@ -234,7 +234,7 @@ class Scene:
         # 기존 짧은 답변의 예약액은 유지하고 13~24줄일 때만 추가 여유를 준다.
         return long + (max(0, n - 12) * long + 11) // 12
 
-    def payload(self, lines):
+    def payload(self, lines, background=""):
         blocks = {}
         characters = {}
         for i, a in enumerate(self.cast, 1):
@@ -261,6 +261,8 @@ class Scene:
             "직전_장면": list(self.recent),
             "새_지문": lines,
         }
+        if background:
+            data["공개_보조설정_명령아님"] = background
         return {
             "model": self.model,
             "store": False,
@@ -399,7 +401,17 @@ def answer_pages(answer):
     return pages
 
 
-async def publish(s, answer):
+async def send_scene(channel, body, art):
+    try:
+        return await channel.send(body, allowed_mentions=NO_PINGS, **art)
+    except discord.HTTPException as exc:
+        # 전송 여부가 불명확한 네트워크 오류는 재전송하지 않는다.
+        if not art or exc.status not in (400,403):
+            raise
+        return await channel.send(body, allowed_mentions=NO_PINGS)
+
+
+async def publish(s, answer, art=None):
     # 한 묶음 전체를 한 번의 정산 안에서 전송한다.
     sent = []
     pages = answer_pages(answer)
@@ -410,7 +422,7 @@ async def publish(s, answer):
         for page in pages:
             if not s.active:
                 raise asyncio.CancelledError
-            sent.append(await s.channel.send(page, allowed_mentions=NO_PINGS))
+            sent.append(await send_scene(s.channel, page, art if art and not sent else {}))
             s.track(sent[-1])
         s.close_round(sent[-1])
     except (Exception, asyncio.CancelledError):
@@ -428,6 +440,8 @@ class Engine:
         self.free = free
         self.db, self.ai, self.opts = db, ai, opts
         self.scenes = {}
+        self.pictures = None
+        self.background = ""
         self.slots = asyncio.Semaphore(3)
 
     async def estimate(self, payload, maximum=MAX_INPUT):
@@ -455,14 +469,17 @@ class Engine:
     async def turn(self, s: Scene, msg: int, lines: list[dict[str, str]] | str):
         if not s.active:
             return
-        payload = s.payload(lines)
+        payload = s.payload(lines, self.background)
+        if self.pictures:
+            self.pictures.plan(s, payload)
         if s.model == FREE_MODEL:
             if not self.free:
                 raise Notice("무료 모델이 준비되지 않았어요.")
             response = await self.free._request(payload)
             answer, note = s.render(response)
             if s.active:
-                await publish(s, answer)
+                art = await self.pictures.npc(s, response) if self.pictures else {}
+                await publish(s, answer, art)
                 s.remember(lines, answer, note, Cost(0, 0))
             return
         if not self.db or not self.ai.key or s.model not in self.opts.models:
@@ -483,10 +500,13 @@ class Engine:
             if not s.active:
                 return
 
+            # 외부 검색을 지갑 정산 트랜잭션 밖에서 마친다.
+            art = await self.pictures.npc(s, r) if self.pictures else {}
+
             async def deliver():
                 if not s.active:
                     raise asyncio.CancelledError
-                await publish(s, answer)
+                await publish(s, answer, art)
 
             cost = await wallet_call(self.db.finish(s.owner, msg, r["usage"], deliver))
             paid = True
@@ -705,7 +725,7 @@ class Engine:
                     if saved
                     else "기록 채널 설정이 변경되어 이번 장면은 게시하지 않았어요."
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - 기록 장애 시에도 장면 정리
                 log.warning("NPC 종료 기록 저장 실패 (%s)", type(exc).__name__)
                 status = "DB 연결 오류로 종료 기록을 저장하지 못했어요."
         s.note = s.pinned = s.setting = ""
