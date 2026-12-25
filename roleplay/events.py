@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
-import os
+import secrets
 from typing import Literal
 
 import discord
 from discord import app_commands as ac
 
 from ai import Notice
-from service import NO_PINGS, plain
+from service import NO_PINGS, plain, review_roles
 
 from .event_ai import (
     DEFAULT_TIMERS,
@@ -24,6 +26,7 @@ from .event_ai import (
     dates,
     field_text,
     image_url,
+    pages,
     ranges,
     valid_name,
 )
@@ -32,7 +35,10 @@ from .event_discord import (
     STANDARD,
     can_ping,
     check_news,
+    check_record_channel,
+    link,
     photo_embed,
+    roster_text,
     schedule,
     search_photos,
 )
@@ -195,25 +201,28 @@ class Editor(discord.ui.Modal):
         else:
             # URL은 노출하지 않고 기존 이름의 프로필을 그대로 이어 간다.
             actors = "\n".join(name + "|" + v["info"] for name, v in e.cast.items())
-            if len(actors) > 4000:
+            if any(
+                len(v.encode("utf-16-le")) > 8000
+                for v in (e.title, e.brief, actors, e.plot, e.extra)
+            ):
                 raise Notice(
-                    "명단이 길어요. `/이벤트 수정` 또는 `/이벤트 프로필`을 사용해 주세요."
+                    "수정 창은 항목당 4,000자까지예요. 긴 내용은 /이벤트 장문, 개별 수정은 `/이벤트 수정` 또는 `/이벤트 프로필`을 사용해 주세요."
                 )
-            for label, value, maximum in [
-                ("제목", e.title, 70),
-                ("모집용 소개", e.brief, 350),
-                ("주연 한 줄에 한 명 · 이름|설명", actors, 4000),
-                ("큰 스토리", e.plot, 3000),
-                ("기타 설정", e.extra, 1800),
+            for label, value in [
+                ("제목", e.title),
+                ("모집용 소개", e.brief),
+                ("주연 한 줄에 한 명 · 이름|설명", actors),
+                ("큰 스토리", e.plot),
+                ("기타 설정", e.extra),
             ]:
                 self.add_item(
                     discord.ui.TextInput(
                         label=label,
                         default=value,
-                        max_length=maximum,
+                        max_length=4000,
                         required=label != "기타 설정",
                         style=discord.TextStyle.paragraph
-                        if maximum > 80
+                        if label != "제목"
                         else discord.TextStyle.short,
                     )
                 )
@@ -253,10 +262,28 @@ class Events(Engine):
         super().__init__(bot)
         self.candidates = {}
         self.art_check = {}
+        self.auto_photos = False
+        self.photo_cache = {}
         group = ac.Group(
             name="이벤트", description="관리실에서 미니·스탠다드 이벤트 운영"
         )
         for name, desc, callback in (
+            (
+                "도움말",
+                "처음이라면 여기서 시작하세요 · 준비부터 모집, 마감, 기록 삭제까지",
+                self.help,
+            ),
+            (
+                "장문",
+                "관리자 · 긴 스토리·세계관·주연 명단 등을 UTF-8 텍스트 파일로 교체",
+                self.long_settings,
+            ),
+            ("찾기", "제목·주연·상태로 이벤트 번호 검색 · 완결과 취소 포함", self.find),
+            (
+                "삭제",
+                "관리자 · 완결 또는 취소한 이벤트의 DB 기록을 확인 후 영구 삭제",
+                self.delete,
+            ),
             (
                 "설정",
                 "서버 관리자 · 기존 관리 역할과 알림 역할, 공지 채널, 기본 포럼 설정",
@@ -303,7 +330,7 @@ class Events(Engine):
             ),
             (
                 "사진검색",
-                "선택 기능 · Pexels에서 장소와 효과 사진 후보를 검토해요",
+                "키 없는 Openverse 검색 또는 직접 올린 사진 검토 · 승인해야 사용돼요",
                 self.photos,
             ),
             (
@@ -312,9 +339,54 @@ class Events(Engine):
                 self.photo_manage,
             ),
         ):
-            group.command(name=name, description=desc)(callback)
+            cmd = group.command(name=name, description=desc)(callback)
+            if cmd.get_parameter("번호"):
+                cmd.autocomplete("번호")(self.event_numbers)
         bot.tree.add_command(group, guild=bot.server)
         bot.add_dynamic_items(Control)
+        for name, desc, handler in (
+            (
+                "역극조회",
+                "역극 번호·캐릭터명으로 회차와 명단 찾기 · 생략하면 최근 기록",
+                self.lookup,
+            ),
+            (
+                "기록설정",
+                "관리실 · 회차와 일반 역극이 끝나면 요약을 올릴 텍스트 채널 설정",
+                self.records,
+            ),
+            (
+                "기록재시도",
+                "관리실 · 권한을 고친 뒤 미전송 요약만 다시 게시",
+                self.retry_record,
+            ),
+            (
+                "검사역할",
+                "관리실 · 캐릭터 검사 통과 시 원글 작성자에게 부여할 역할 3개 확인·지정",
+                self.review_roles,
+            ),
+        ):
+            bot.tree.command(name=name, description=desc, guild=bot.server)(handler)
+
+    async def event_numbers(self, i: discord.Interaction, current):
+        # 자동완성으로도 관리실 밖에 초안 제목을 노출하지 않는다.
+        try:
+            async with asyncio.timeout(2):
+                deleting = i.command.name == "삭제"
+                await self.guard(i, admin=deleting)
+                rows = await self.db.choices(str(current or ""), deleting)
+                return [
+                    ac.Choice(
+                        name=clip(
+                            f"#{r['eid']} · {NAMES[r['state']]} · {plain(r['title'], 65)}",
+                            98,
+                        ),
+                        value=r["eid"],
+                    )
+                    for r in rows
+                ]
+        except (Notice, TimeoutError, OSError):
+            return []
 
     async def guard(self, i, *, configure=False, admin=False):
         if i.guild_id != self.api.cfg.guild or i.channel_id != self.api.cfg.staff:
@@ -335,6 +407,8 @@ class Events(Engine):
             ):
                 raise Notice("지정한 이벤트 관리 역할이 있어야 조작할 수 있어요.")
         self.api.policies = cfg.get("policies", {})
+        self.api.photos = cfg.get("photos", {})
+        self.auto_photos = cfg.get("auto_photos", False)
         return cfg, rev
 
     async def ok(self, i, text):
@@ -358,10 +432,14 @@ class Events(Engine):
             f"**{NAMES[e.state]}** · {e.episode}화 · {price(e.model)}",
             when,
             f"<#{e.forum}> · <#{e.news}> · 알림 <@&{e.notify}> · {plain(e.place, 64)}",
-            f"**주연** {clip(cast, 250)}\n**유동성** {e.freedom} · **접수(분)** {e.timers} · 최대 {e.cap}곳",
+            f"**주연** {clip(cast, 250)}\n**유동성** {e.freedom} · **접수(분)** {clip(e.timers, 110)} · 최대 {e.cap}곳",
             f"**모집 소개** {clean(e.brief, 220)}",
             f"**장소 사진** {e.picture}",
         ]
+        if e.writing or e.output_tokens:
+            parts.append(
+                f"**지문** {clean(e.writing, 150) or '장면에 맞게'} · 출력 토큰 {e.output_tokens or '기본'}"
+            )
         if e.state == "waiting":
             parts.append(f"**저장한 요약** {clean(e.last, 470)}")
         elif e.state == "draft":
@@ -413,7 +491,7 @@ class Events(Engine):
         if (
             e.state == "draft"
             and e.picture in PLACES
-            and os.getenv("PEXELS_API_KEY")
+            and self.auto_photos
             and not any(x["tag"] == e.picture for x in self.api.photos.values())
             and now() >= self.art_check.get(e.picture, 0)
         ):
@@ -447,31 +525,51 @@ class Events(Engine):
         공지="기존 공지사항 또는 발표 채널",
         포럼="자동으로 장소를 결정하기 어려울 때 사용할 기본 포럼. 카테고리 제한 없음",
         자동미니="자동 기획 후 관리실 승인 대기",
-        최소일="기본 3일",
-        최대일="기본 7일",
+        최소일="미니 제안 간격 · 1일 이상, 첫 설정 기본 1일",
+        최대일="최소일 이상, 상한 없음 · 첫 설정 기본 7일, 최소일과 같으면 고정 간격",
+        자동사진="새 초안에 승인 사진이 없으면 Openverse 후보 자동 검색 · 기본 꺼짐",
+        포럼해제="기존 기본 포럼을 해제할 때만 켜세요. 생략한 설정은 유지돼요.",
         모델="기본 무료. 유료는 운영자 부담",
         세계관="기본 npc.txt에 추가할 서버 설정 · - 입력 시 삭제",
     )
     async def setup(
         self,
         i: discord.Interaction,
-        관리역할: discord.Role,
-        알림역할: discord.Role,
-        공지: discord.TextChannel,
+        관리역할: discord.Role | None = None,
+        알림역할: discord.Role | None = None,
+        공지: discord.TextChannel | None = None,
         포럼: discord.ForumChannel | None = None,
         관리역할2: discord.Role | None = None,
         관리역할3: discord.Role | None = None,
         관리역할4: discord.Role | None = None,
         자동미니: bool | None = None,
-        최소일: ac.Range[int, 1, 365] | None = None,
-        최대일: ac.Range[int, 1, 365] | None = None,
+        최소일: ac.Range[int, 1, None] | None = None,
+        최대일: ac.Range[int, 1, None] | None = None,
         모델: Model | None = None,
-        세계관: ac.Range[str, 1, 2200] | None = None,
+        세계관: str | None = None,
+        자동사진: bool | None = None,
+        포럼해제: bool = False,
     ):
         cfg, rev = await self.guard(i, configure=True)
+        if not cfg and not (관리역할 and 알림역할 and 공지):
+            raise Notice(
+                "처음에는 관리역할·알림역할·공지 세 칸을 모두 선택해 주세요. 이후에는 바꿀 항목만 적으면 돼요."
+            )
+        알림역할 = 알림역할 or i.guild.get_role(cfg["notify"])
+        공지 = 공지 or i.guild.get_channel(cfg["news"])
+        if not (알림역할 and 공지):
+            raise Notice(
+                "기존 알림 역할 또는 공지 채널이 없어졌어요. 두 항목을 다시 선택해 주세요."
+            )
         selected = [
             r for r in (관리역할, 관리역할2, 관리역할3, 관리역할4) if r is not None
         ]
+        if not selected:
+            selected = [
+                r
+                for rid in cfg.get("managers", [cfg["manager"]])
+                if (r := i.guild.get_role(rid))
+            ]
         if any(
             r.guild.id != i.guild_id
             or i.guild.get_role(r.id) is None
@@ -484,17 +582,28 @@ class Events(Engine):
                 "기존 서버의 일반 관리 역할을 골라 주세요. @everyone, 연동 역할, 알림 역할은 지정할 수 없어요."
             )
         ids = list(dict.fromkeys(r.id for r in selected))
+        if set(ids).intersection(self.bot.service.role_ids) or (
+            not self.bot.service.role_ids
+            and any(r.name in ("캐릭터 보유자", "학생", "요괴") for r in selected)
+        ):
+            raise Notice(
+                "검사 통과 시 부여하는 역할을 이벤트 관리 역할로 사용할 수 없어요."
+            )
         if not any(r.id in ids for r in i.user.roles):
             raise Notice(
                 "관리실 설정이 잠기지 않도록 본인이 이미 가진 관리 역할을 하나 이상 포함해 주세요."
             )
-        low = 최소일 or cfg.get("low", 3)
-        high = 최대일 or cfg.get("high", 7)
-        if low > high or 공지.id == self.api.cfg.staff:
+        low = 최소일 if 최소일 is not None else cfg.get("low", 1)
+        high = 최대일 if 최대일 is not None else max(low, cfg.get("high", 7))
+        if low < 1 or low > high:
             raise Notice(
-                "미니 주기와 공지 채널을 확인해 주세요. 관리실에는 모집 공지를 보낼 수 없어요."
+                "최소일은 1일 이상, 최대일은 최소일 이상으로 정해 주세요. 매일 제안하려면 둘 다 1을 입력해요."
             )
+        if 공지.id == self.api.cfg.staff:
+            raise Notice("관리실과 다른 모집 공지 채널을 지정해 주세요.")
         check_news(i.guild, 공지, 알림역할)
+        if 포럼 and 포럼해제:
+            raise Notice("기본 포럼 변경과 포럼해제 중 하나만 선택해 주세요.")
         if 포럼:
             self.api.forum(포럼.id, main=True)
         await i.response.defer(thinking=True, ephemeral=False)
@@ -502,7 +611,10 @@ class Events(Engine):
             manager=ids[0],
             managers=ids,
             notify=알림역할.id,
-            forum=포럼.id if 포럼 else 0,
+            forum=포럼.id if 포럼 else (0 if 포럼해제 else cfg.get("forum", 0)),
+            auto_photos=자동사진
+            if 자동사진 is not None
+            else cfg.get("auto_photos", False),
             news=공지.id,
             low=low,
             high=high,
@@ -515,27 +627,30 @@ class Events(Engine):
             enabled = 자동미니 if 자동미니 is not None else bool(cfg.get("next", 1))
             cfg["next"] = shuffle_time(cfg) if enabled else 0
         await self.db.configure(cfg, rev)
+        self.bot.service.manager_roles = ids
         msg = (
             "## 이벤트 설정 저장\n"
             + self.describe(cfg)
-            + "\n선택된 관리 역할은 즉시 적용돼요. 다른 기본값은 새 이벤트부터 적용돼요."
+            + "\n관리 역할은 즉시 적용돼요. 다른 기본값은 새 이벤트부터 적용돼요."
+            + "\n다음 단계 · /기록설정으로 요약 채널을 고르고 /이벤트 도움말에서 진행 순서를 확인하세요."
         )
         if not can_ping(공지, i.guild, 알림역할):
             msg += "\n⚠️ 공지 채널의 역할 멘션 불가 · 일반 공지로 게시해요. 권한은 변경하지 않아요."
         await self.ok(i, msg)
 
     def describe(self, cfg):
+        next_at = (
+            f"<t:{cfg['next']}:F>" if cfg["next"] < PAUSED else "달력 표시 범위 밖"
+        )
         timer = (
-            f"{cfg['low']}~{cfg['high']}일 · 다음 <t:{cfg['next']}:F>"
-            if cfg["next"]
-            else "꺼짐"
+            f"{cfg['low']}~{cfg['high']}일 · 다음 {next_at}" if cfg["next"] else "꺼짐"
         )
         staff = " ".join(f"<@&{n}>" for n in cfg.get("managers", [cfg["manager"]]))
         fallback = f"<#{cfg['forum']}>" if cfg.get("forum") else "지정 없음"
         return (
             f"관리 {staff} · 모집 <@&{cfg['notify']}>\n"
             f"서버 전체 포럼 · 기본 {fallback} · 공지 <#{cfg['news']}>\n"
-            f"미니 자동 기획 {timer}\n기본 {price(cfg['model'])} · 승인 사진 {len(cfg.get('photos', {}))}개\n"
+            f"미니 자동 기획 {timer}\n기본 {price(cfg['model'])} · 사진 {len(cfg.get('photos', {}))}개 · 자동 검색 {'켜짐' if cfg.get('auto_photos') else '꺼짐'}\n"
             f"기본 세계관 + {clean(cfg['world'], 170) or '추가 설정 없음'}"
         )
 
@@ -602,13 +717,14 @@ class Events(Engine):
         장소="대표 장소 또는 이동할 장소 이름. 같은 이벤트 안에서 고유하게 입력",
         포럼="어느 카테고리든 같은 서버의 포럼",
         기존글="사용할 기존 포럼 글 링크 또는 글 ID",
+        방식="자동이면 포럼정책 적용 · 기존 글을 지정할 때는 신규 전용 사용 불가",
         생성실패확인="생성 결과를 모를 때 해당 표식의 글이 실제로 없는지 확인한 뒤에만 사용",
     )
     async def bind(
         self,
         i: discord.Interaction,
         번호: Number,
-        장소: ac.Range[str, 1, 60],
+        장소: str,
         포럼: discord.ForumChannel,
         기존글: str | None = None,
         방식: Literal["자동", "기존 우선", "기존 전용", "신규 전용"] = "자동",
@@ -694,9 +810,9 @@ class Events(Engine):
         i: discord.Interaction,
         번호: Number,
         출발지: str,
-        목적지: ac.Range[str, 1, 60],
+        목적지: str,
         주연: str = "",
-        안내: ac.Range[str, 1, 350] = "이동할 수 있는 길이 열렸습니다.",
+        안내: str = "이동할 수 있는 길이 열렸습니다.",
     ):
         await self.guard(i, admin=True)
         await i.response.defer(thinking=True, ephemeral=False)
@@ -724,7 +840,7 @@ class Events(Engine):
                 raise Notice("출발 장소의 주연과 전송 대기 상태를 확인해 주세요.")
             if not place_key(목적지) or place_key(목적지) == place_key(출발지):
                 raise Notice("출발지와 다른 목적지를 지정해 주세요.")
-            if len(e.deferred) >= 20 or any(
+            if any(
                 x["origin"] == origin.thread
                 and place_key(x["move"]["place"]) == place_key(목적지)
                 for x in e.deferred
@@ -753,7 +869,13 @@ class Events(Engine):
     @ac.describe(
         시작="한국 시간 YYYY-MM-DD HH:MM",
         종료="한국 시간 YYYY-MM-DD HH:MM · 다음 날도 가능",
-        등장인물="쉼표로 이름 나열 또는 이름|설명|프로필URL 형식을 세미콜론으로 구분. 주연 최대 12명",
+        지문분량="장면별 분량이나 서술 방식 · 예시 행동은 자세히, 대사는 짧게",
+        출력토큰="모델에 요청할 한 턴의 최대 토큰 수 · 생략하면 기본값, 유료 모델은 비용 주의",
+        제목="모집 공지와 기록에 표시할 사건 이름",
+        장소="대표 장소 · 예시 하람고 정문",
+        유동성="하로 갈수록 설정한 줄거리 유지 · 상으로 갈수록 참여자 선택에 따라 변화",
+        모델="생략하면 서버 기본 모델 · 유료 선택 시 운영자 부담",
+        등장인물="예시 가람, 정호 또는 가람|교사;정호|학생 · 설명 뒤에 |사진주소 추가 가능",
         스토리="운영진만 보는 큰 흐름과 결말 조건",
         소개="스포일러 없는 모집 안내",
         접수시간="휴식, 일반, 대형 순 · 예시 3-7,5-9,10-15 또는 5,8,12",
@@ -766,20 +888,22 @@ class Events(Engine):
     async def standard(
         self,
         i: discord.Interaction,
-        제목: ac.Range[str, 1, 70],
-        소개: ac.Range[str, 1, 350],
+        제목: str,
+        소개: str,
         시작: str,
         종료: str,
-        장소: ac.Range[str, 1, 60],
-        등장인물: ac.Range[str, 1, 3800],
-        스토리: ac.Range[str, 1, 3000],
-        기타: ac.Range[str, 1, 1800] = "",
+        장소: str,
+        등장인물: str,
+        스토리: str,
+        기타: str = "",
         유동성: Freedom = "중",
         모델: Model | None = None,
         포럼: discord.ForumChannel | None = None,
         접수시간: str = DEFAULT_TIMERS,
-        장소수: ac.Range[int, 1, 6] = 4,
+        장소수: ac.Range[int, 1, None] = 4,
         사진: str = "자동",
+        지문분량: str = "",
+        출력토큰: ac.Range[int, 1, None] | None = None,
     ):
         cfg, _ = await self.guard(i, admin=True)
         start, end = clock(시작), clock(종료)
@@ -809,6 +933,8 @@ class Events(Engine):
             start=start,
             end=end,
             cap=장소수,
+            writing=지문분량.strip(),
+            output_tokens=출력토큰 or 0,
             picture=backdrop(장소, 사진),
         )
         self.api.targets(e)
@@ -881,6 +1007,7 @@ class Events(Engine):
         }[action]
         await self.ok(i, f"**이벤트 #{eid}** · {label} · <@{i.user.id}>")
 
+    @ac.describe(번호="생략하면 진행 목록 · 번호 입력 시 상세 정보와 최신 조작 버튼")
     async def status(self, i: discord.Interaction, 번호: Number | None = None):
         cfg, _ = await self.guard(i)
         await i.response.defer(thinking=True, ephemeral=False)
@@ -890,21 +1017,12 @@ class Events(Engine):
             text += "\n\n" + (
                 "\n".join(
                     f"**#{e.eid}** {e.kind} · {NAMES[e.state]} · {plain(e.title, 70)}"
-                    for e in active[:18]
+                    for e in active
                 )
                 or "진행 중인 이벤트가 없어요."
             )
-            text += "\n-# 번호를 지정해 /이벤트 현황을 열면 상세 내용과 최신 버튼이 표시돼요."
-            await self.ok(i, text)
-            for j in range(18, len(active), 15):
-                await i.channel.send(
-                    "\n".join(
-                        f"**#{e.eid}** {NAMES[e.state]} · {plain(e.title, 70)}"
-                        for e in active[j : j + 15]
-                    ),
-                    allowed_mentions=NO_PINGS,
-                )
-            return
+            text += "\n-# /이벤트 현황에 번호를 넣으면 최신 조작 버튼이 열려요. 완결 기록은 /이벤트 찾기에서 확인하세요."
+            return await self.send_pages(i, text)
         e = await self.db.get(번호)
         await self.ok(
             i, f"**#{번호} 상세** · 관리실 공유 · 새 일정은 한국 시간 YYYY-MM-DD HH:MM"
@@ -916,20 +1034,40 @@ class Events(Engine):
         for title, body in (
             ("소개", e.brief),
             ("큰 스토리", e.plot),
+            ("지문 분량", e.writing),
             ("기타", e.extra),
             ("추가 세계관", e.world),
             ("주연", cast),
         ):
-            while body:
+            if not body:
+                continue
+            # 대형 설정은 관리실을 수십 메시지로 채우지 않고 텍스트 파일로 표시한다.
+            if len(body) > 5000 and i.channel.permissions_for(i.guild.me).attach_files:
                 await i.channel.send(
-                    f"**{title}**\n" + clean(body[:880], 1800),
+                    f"**{title}** · {len(body):,}자",
+                    file=discord.File(
+                        io.BytesIO(body.encode("utf-8")),
+                        filename=f"event_{번호}_{title.replace(' ', '_')}.txt",
+                    ),
                     allowed_mentions=NO_PINGS,
                 )
-                body = body[880:]
+            else:
+                for part in pages(clean(body)):
+                    await i.channel.send(
+                        f"**{title}**\n" + part, allowed_mentions=NO_PINGS
+                    )
         await self.show(e, i.channel)
 
     @ac.describe(
-        번호="현황에 나오는 숫자",
+        번호="현황 또는 찾기에서 확인한 역극 번호",
+        지문분량="지문 분량이나 서술 방식 · - 입력 시 초기화",
+        출력토큰="서버 관리자 · 한 턴의 모델 출력 예산, 0 입력 시 기본값 · 유료 비용 주의",
+        제목="모집 공지와 기록에 쓸 제목",
+        소개="모집에 공개할 안내문",
+        스토리="큰 흐름과 결말 조건",
+        유동성="하·중·상·최상 순서로 원래 설정에서 더 자유롭게 진행",
+        장소수="현재 장소 수 이상 · 스탠다드 전용",
+        사진="발행 전 초안의 배경 사진 분류",
         시작="한국 시간 YYYY-MM-DD HH:MM · 진행 중에는 종료만 변경",
         종료="한국 시간 YYYY-MM-DD HH:MM",
         모델="현재 기억·접수 구간 유지. 유료는 운영자 부담",
@@ -945,21 +1083,23 @@ class Events(Engine):
         self,
         i: discord.Interaction,
         번호: Number,
-        제목: ac.Range[str, 1, 70] | None = None,
-        소개: ac.Range[str, 1, 350] | None = None,
+        제목: str | None = None,
+        소개: str | None = None,
         시작: str | None = None,
         종료: str | None = None,
-        등장인물: ac.Range[str, 1, 3800] | None = None,
-        스토리: ac.Range[str, 1, 3000] | None = None,
-        기타: ac.Range[str, 1, 1800] | None = None,
+        등장인물: str | None = None,
+        스토리: str | None = None,
+        기타: str | None = None,
         유동성: Freedom | None = None,
         모델: Model | None = None,
         접수시간: str | None = None,
-        장소: ac.Range[str, 1, 60] | None = None,
-        장소수: ac.Range[int, 1, 6] | None = None,
+        장소: str | None = None,
+        장소수: ac.Range[int, 1, None] | None = None,
         포럼: discord.ForumChannel | None = None,
-        세계관: ac.Range[str, 1, 2200] | None = None,
+        세계관: str | None = None,
         사진: str | None = None,
+        지문분량: str | None = None,
+        출력토큰: ac.Range[int, 0, None] | None = None,
     ):
         opts = {
             k: v
@@ -969,6 +1109,36 @@ class Events(Engine):
         await self.guard(i)
         await i.response.defer(thinking=True, ephemeral=False)
         await self.edit(i, 번호, None, opts)
+
+    @ac.describe(
+        번호="교체할 이벤트 번호",
+        항목="선택한 항목 전체를 파일 내용으로 교체해요",
+        파일="UTF-8 .txt 파일 · 주연 명단은 한 줄에 한 명씩 이름|설명|사진주소",
+    )
+    async def long_settings(
+        self,
+        i: discord.Interaction,
+        번호: Number,
+        항목: Literal["스토리", "기타", "세계관", "등장인물", "지문분량"],
+        파일: discord.Attachment,
+    ):
+        await self.guard(i, admin=True)
+        await i.response.defer(thinking=True, ephemeral=False)
+        if (
+            not 파일.filename.lower().endswith(".txt")
+            or 파일.size > i.guild.filesize_limit
+        ):
+            raise Notice(
+                "서버에 첨부할 수 있는 UTF-8 텍스트 파일(.txt)을 선택해 주세요."
+            )
+        e = await self.db.get(번호)
+        try:
+            value = field_text((await 파일.read()).decode("utf-8-sig"))
+        except UnicodeDecodeError:
+            raise Notice(
+                "메모장에서 다른 이름으로 저장 → 인코딩 UTF-8을 선택해 주세요."
+            ) from None
+        await self.edit(i, 번호, e.version, {항목: value})
 
     async def edit(self, i, eid, rev, opts):
         if not opts:
@@ -984,6 +1154,7 @@ class Events(Engine):
             if (
                 (e.kind == STANDARD and timing)
                 or "포럼" in opts
+                or "출력토큰" in opts
                 or ("장소" in opts and not e.rooms and e.kind == STANDARD)
             ):
                 await self.guard(i, admin=True)
@@ -1015,7 +1186,7 @@ class Events(Engine):
                         "발행 중인 장소 변경은 /이벤트 장소지정을 사용해 주세요."
                     )
                 old = place_key(e.place)
-                name = field_text(opts.get("장소", e.place), 60).replace("\n", " ")
+                name = field_text(opts.get("장소", e.place)).replace("\n", " ")
                 new = place_key(name)
                 if not new or (
                     new != old
@@ -1053,14 +1224,18 @@ class Events(Engine):
                 e.cap = opts["장소수"]
             if "등장인물" in opts:
                 apply_cast(e, cast_of(opts["등장인물"], e.cast))
-            for label, key, n in (
-                ("제목", "title", 70),
-                ("소개", "brief", 350),
-                ("스토리", "plot", 3000),
+            for label, key in (
+                ("제목", "title"),
+                ("소개", "brief"),
+                ("스토리", "plot"),
             ):
                 if label in opts:
-                    v = field_text(opts[label], n)
+                    v = field_text(opts[label])
                     setattr(e, key, v.replace("\n", " ") if key == "title" else v)
+            if "지문분량" in opts:
+                e.writing = "" if opts["지문분량"] == "-" else opts["지문분량"].strip()
+            if "출력토큰" in opts:
+                e.output_tokens = opts["출력토큰"]
             if "기타" in opts:
                 e.extra = "" if opts["기타"] == "-" else opts["기타"]
             if "세계관" in opts:
@@ -1086,6 +1261,7 @@ class Events(Engine):
         )
 
     @ac.describe(
+        번호="이벤트 찾기 또는 현황에 표시된 번호",
         이름="주연 이름",
         사진주소="지속적으로 열리는 HTTPS 이미지 주소. - 입력 시 해제",
         사진파일="직접 올리기 · 공개 이미지 주소와 동시에 지정할 수 없어요",
@@ -1099,7 +1275,7 @@ class Events(Engine):
         이름: str,
         사진주소: str | None = None,
         사진파일: discord.Attachment | None = None,
-        설정: ac.Range[str, 1, 450] | None = None,
+        설정: str | None = None,
         배치: str | None = None,
     ):
         await self.guard(i)
@@ -1163,20 +1339,32 @@ class Events(Engine):
             + ("\n-# 관리실에 저장한 원본 사진을 유지해 주세요." if 사진파일 else ""),
         )
 
+    @ac.describe(
+        번호="종료된 이벤트의 역극 번호", 회차="생략하면 가장 최근에 마감된 회차"
+    )
     async def history(
         self, i: discord.Interaction, 번호: Number, 회차: Number | None = None
     ):
         await self.guard(i)
         await i.response.defer(thinking=True, ephemeral=False)
+        await self.db.get(번호)
         row = await self.db.summary(번호, 회차)
         if not row:
             raise Notice("저장된 회차가 없어요.")
-        await self.ok(i, f"## 이벤트 #{번호} · {row['episode']}화\n" + row["summary"])
+        names = row["names"]
+        legacy = names is None
+        if legacy:
+            names = list((await self.db.get(번호)).cast)
+        body = (
+            f"## 역극 #{번호} · {row['episode']}화\n"
+            + roster_text(names, row["guests"])
+            + ("\n-# 이전 버전 기록이라 현재 등록된 주연을 표시해요." if legacy else "")
+            + "\n\n"
+            + row["summary"]
+        )
         for r in json.loads(row["notes"]):
-            await i.channel.send(
-                clip(f"**{plain(r['장소'], 65)}** · {r['요약'] or '기록 없음'}", 1850),
-                allowed_mentions=NO_PINGS,
-            )
+            body += f"\n\n**{plain(r['장소'], 85)}** · {r['요약'] or '기록 없음'}"
+        await self.send_pages(i, body)
 
     @staticmethod
     def unblock(e):
@@ -1185,6 +1373,7 @@ class Events(Engine):
             r.retry = r.failures = 0
         e.change()
 
+    @ac.describe(번호="실패한 장소나 공지가 있는 역극 번호")
     async def retry(self, i: discord.Interaction, 번호: Number):
         await self.guard(i)
         await i.response.defer(thinking=True, ephemeral=False)
@@ -1195,6 +1384,11 @@ class Events(Engine):
             await save()
         await self.ok(i, f"**이벤트 #{번호}** · 실패한 작업의 재처리를 예약했어요.")
 
+    @ac.describe(
+        번호="오류가 표시된 이벤트의 번호",
+        장소="복구할 수 없는 장소 이름",
+        확인="미처리 지문을 제외하고 마지막 기록으로 마감",
+    )
     async def retire(
         self,
         i: discord.Interaction,
@@ -1218,27 +1412,86 @@ class Events(Engine):
             f"**이벤트 #{번호}** · {plain(장소, 65)}의 미처리 지문을 제외하고 마지막 기록까지 마감했어요.",
         )
 
+    @ac.describe(
+        종류="배경 또는 효과의 분류",
+        검색어="선택 · Openverse에 보낼 구체적인 검색어, 영문 권장",
+        파일="선택 · 검색 없이 직접 등록할 PNG, JPEG, WEBP 사진",
+    )
     @ac.choices(종류=[ac.Choice(name=x, value=x) for x in PHOTOS])
-    async def photos(self, i: discord.Interaction, 종류: str):
-        await self.guard(i)
+    async def photos(
+        self,
+        i: discord.Interaction,
+        종류: str,
+        검색어: str = "",
+        파일: discord.Attachment | None = None,
+    ):
+        cfg, _ = await self.guard(i)
         await i.response.defer(thinking=True, ephemeral=False)
-        rows = await self.find_art(종류)
+        self.api.photos = cfg.get("photos", {})
+        if 파일:
+            if (
+                검색어
+                or 파일.content_type not in ("image/png", "image/jpeg", "image/webp")
+                or not 파일.width
+                or 파일.size > i.guild.filesize_limit
+            ):
+                raise Notice(
+                    "검색어는 비워 두고 서버의 첨부 한도 안에서 PNG·JPEG·WEBP 이미지 한 장을 올려 주세요."
+                )
+            post = await i.channel.send(
+                f"**{종류} 사진 원본** · 사용 중에는 이 글을 삭제하지 마세요.",
+                file=await 파일.to_file(),
+                allowed_mentions=NO_PINGS,
+            )
+            rows = [
+                {
+                    "id": secrets.randbelow(900000000) + 100000000,
+                    "tag": 종류,
+                    "url": image_url(post.attachments[0].url),
+                    "source": "직접 등록",
+                    "artist": "운영진",
+                }
+            ]
+            self.remember_art(rows)
+        else:
+            rows = await self.find_art(종류, 검색어)
         await i.edit_original_response(
-            content="**관리실 검토용** · 인물·캐릭터가 없는 배경이나 효과만 확인 후 /이벤트 사진관리로 승인해 주세요.",
+            content="**사진 후보** · 출처와 이용 조건, 인물 유무를 확인하세요. /이벤트 사진관리에서 승인과 사진 번호를 선택해야 사용돼요.",
             embeds=[photo_embed(x) for x in rows],
             allowed_mentions=NO_PINGS,
         )
 
-    async def find_art(self, tag):
-        rows = await search_photos(self.rp.service.ai.session, tag)
-        if not rows:
-            raise Notice("조건에 맞는 사진이 없어요. 다른 종류를 골라 주세요.")
+    def remember_art(self, rows):
         for row in rows:
-            self.candidates[str(row["id"])] = row
+            # 같은 번호가 다른 사진이나 분류를 덮어쓰는 일을 막는다.
+            while True:
+                key = str(row["id"])
+                old = self.candidates.get(key) or self.api.photos.get(key)
+                if not old or (old["url"], old["tag"]) == (row["url"], row["tag"]):
+                    break
+                row["id"] = secrets.randbelow(900000000) + 100000000
+            self.candidates.pop(key, None)
+            self.candidates[key] = row
         self.candidates = dict(list(self.candidates.items())[-100:])
+
+    async def find_art(self, tag, query=""):
+        key = (tag, query.strip().casefold())
+        until, rows = self.photo_cache.get(key, (0, []))
+        if until <= now():
+            rows = await search_photos(self.rp.service.ai.session, tag, query)
+            self.photo_cache[key] = (now() + 300, rows)
+            self.photo_cache = dict(list(self.photo_cache.items())[-50:])
+        if not rows:
+            raise Notice(
+                "조건에 맞는 사진이 없어요. 검색어를 바꾸거나 파일을 직접 올려 주세요."
+            )
+        self.remember_art(rows)
         return rows
 
-    @ac.describe(사진번호="사진검색의 숫자. 목록을 고르면 생략 가능")
+    @ac.describe(
+        처리="후보 승인·사용 취소 또는 현재 승인 목록 확인",
+        사진번호="사진검색의 숫자. 목록을 고르면 생략 가능",
+    )
     async def photo_manage(
         self,
         i: discord.Interaction,
@@ -1250,7 +1503,7 @@ class Events(Engine):
         photos = cfg.setdefault("photos", {})
         key = str(사진번호)
         if 처리 == "목록":
-            return await self.ok(
+            return await self.send_pages(
                 i,
                 "**승인 사진**\n"
                 + ("\n".join(f"{x['tag']} · {k}" for k, x in photos.items()) or "없음"),
@@ -1263,7 +1516,302 @@ class Events(Engine):
                 raise Notice(
                     "최근 검색한 사진 번호를 입력해 주세요. 재시작했다면 다시 검색해 주세요."
                 )
+            if key in photos and photos[key]["url"] != self.candidates[key]["url"]:
+                raise Notice(
+                    "이미 다른 사진이 쓰는 번호예요. 사진검색으로 다시 확인해 주세요."
+                )
             photos[key] = self.candidates[key]
         await self.db.configure(cfg, rev)
         self.api.photos = photos
         await self.ok(i, f"**{처리}** · 사진 {key} · 승인된 사진 {len(photos)}개")
+
+    async def send_pages(self, i, text, private=False):
+        parts = [p for p in pages(text) if p.strip()]
+        await self.ok(i, parts[0])
+        for part in parts[1:]:
+            if private:
+                await i.followup.send(part, ephemeral=True, allowed_mentions=NO_PINGS)
+            else:
+                await i.channel.send(part, allowed_mentions=NO_PINGS)
+
+    def admin_room(self, i):
+        if (
+            i.guild_id != self.api.cfg.guild
+            or i.channel_id != self.api.cfg.staff
+            or not i.user.guild_permissions.administrator
+        ):
+            raise Notice("서버 관리자가 지정된 관리실에서 실행할 수 있어요.")
+        if not self.db:
+            raise Notice(
+                "서버 설정을 저장할 수 없어요. 기존 DATABASE_URL과 Render 로그를 확인해 주세요."
+            )
+
+    async def help(self, i: discord.Interaction):
+        if i.guild_id != self.api.cfg.guild or i.channel_id != self.api.cfg.staff:
+            raise Notice("지정된 서버의 관리실에서 열어 주세요.")
+        await i.response.send_message(
+            "## 이벤트 운영 순서\n"
+            "**1 · 처음 한 번**  서버 관리자가 `/이벤트 설정`에서 관리역할·알림역할·공지를 골라요. "
+            "`/기록설정`에서 요약 채널, `/검사역할`에서 합격 역할을 확인하세요.\n"
+            "**2 · 기획**  `/이벤트 미니`는 AI가 초안을 써요. `/이벤트 스탠다드`는 관리자가 직접 써요. "
+            "시간은 한국 기준 `2027-01-02 19:30` 형식, 등장인물은 `가람|교사;정호|학생`처럼 입력하세요.\n"
+            "입력창에 다 안 들어가면 `/이벤트 장문`에서 텍스트 파일로 바꾸세요.\n"
+            "**3 · 모집**  `/이벤트 사진검색` → `사진관리`로 인물 없는 사진을 승인해요. "
+            "`/이벤트 현황`에 번호를 넣으면 내용을 검토하고 승인·수정할 수 있어요. "
+            "관리 역할이 필요하고 스탠다드 승인·일정 확정은 서버 관리자만 가능해요.\n"
+            "**4 · 진행**  `/이벤트 이동`으로 경로를 열어요. 문제가 생기면 `포럼정책`과 `장소지정`을 확인하고 `재시도`하세요.\n"
+            "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
+            "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "
+            "참여자는 `/역극조회`로 게시된 기록을 검색해요. `/이벤트 삭제`는 완결·취소한 DB 기록만 지워요.",
+            ephemeral=True,
+            allowed_mentions=NO_PINGS,
+        )
+
+    @ac.describe(
+        검색어="제목이나 주연 이름 일부 · 비우면 전체",
+        상태="선택한 상태만 표시",
+        페이지="8개씩 표시 · 기본 1",
+    )
+    @ac.choices(상태=[ac.Choice(name=label, value=key) for key, label in NAMES.items()])
+    async def find(
+        self,
+        i: discord.Interaction,
+        검색어: str = "",
+        상태: str | None = None,
+        페이지: Number = 1,
+    ):
+        await self.guard(i)
+        await i.response.defer(thinking=True, ephemeral=True)
+        rows = await self.db.search_runs(검색어.strip(), 상태, (페이지 - 1) * 8)
+        lines = [f"## 이벤트 찾기 · {페이지}쪽"]
+        for row in rows[:8]:
+            names = plain(", ".join(row["names"]), 92)
+            lines.append(
+                f"**#{row['eid']} · {plain(row['title'], 55)}**  {row['episode']}화 · {NAMES[row['state']]}\n{names}"
+            )
+        if len(rows) > 8:
+            lines.append(f"다음 목록은 페이지에 {페이지 + 1}을 입력하세요.")
+        if not rows:
+            lines.append("맞는 이벤트가 없어요. 검색어·상태·쪽수를 확인해 주세요.")
+        lines.append("-# /이벤트 현황에 번호를 넣으면 관리 버튼이 열려요.")
+        await self.ok(i, "\n".join(lines))
+
+    @ac.describe(
+        번호="완결·취소한 역극 번호 · 먼저 번호만 입력해 대상을 확인하세요",
+        확인="첫 실행은 비워 두세요. 삭제할 때 안내된 문구를 직접 입력하세요",
+    )
+    async def delete(self, i: discord.Interaction, 번호: Number, 확인: str = ""):
+        await self.guard(i, admin=True)
+        await i.response.defer(thinking=True, ephemeral=True)
+        e = await self.db.get(번호)
+        if e.state not in ("closed", "rejected"):
+            raise Notice(
+                f"#{번호} · {NAMES[e.state]} 상태예요. 다음 화 대기를 포함한 미완결 이벤트는 삭제할 수 없어요."
+            )
+        confirm = f"삭제 {번호}"
+        if 확인.strip() != confirm:
+            return await self.ok(
+                i,
+                f"## 영구 삭제 전 확인\n**#{번호} · {plain(e.title, 90)}** {NAMES[e.state]} · {e.episode}화\n"
+                "이벤트 설정·배역·모든 회차 요약·장소 기록과 미전송 글이 DB에서 사라져요. "
+                "이미 게시한 Discord 글, 공용 사진과 지갑은 유지돼요. 봇에서 되돌릴 수 없어요.\n"
+                f"계속하려면 같은 명령의 확인 칸에 `{confirm}`를 입력하세요.",
+            )
+        removed = await self.db.delete_event(번호)
+        self.track(e)
+        await self.ok(
+            i,
+            f"**#{번호} · {plain(e.title, 80)}** DB 기록과 회차 {removed}건을 삭제했어요. Discord 글은 유지했어요.",
+        )
+
+    @ac.describe(
+        채널="게시할 텍스트 채널 선택 · 비우면 현재 설정 확인",
+        대상="선택한 범위만 변경 · 기본은 두 종류 모두",
+        끄기="선택한 범위의 자동 게시 중단",
+    )
+    async def records(
+        self,
+        i: discord.Interaction,
+        채널: discord.TextChannel | None = None,
+        대상: Literal["전체", "이벤트", "일반 역극"] = "전체",
+        끄기: bool = False,
+    ):
+        self.admin_room(i)
+        await i.response.defer(thinking=True, ephemeral=True)
+        pref = await self.db.preferences()
+        if 채널 and 끄기:
+            raise Notice("기록 채널 지정과 끄기 중 한 가지만 선택해 주세요.")
+        if 채널:
+            check_record_channel(i.guild, 채널)
+        if 채널 or 끄기:
+            target = 0 if 끄기 else 채널.id
+            if 대상 != "일반 역극":
+                pref["event_channel"] = target
+            if 대상 != "이벤트":
+                pref["npc_channel"] = target
+            await self.db.set_channels(pref["event_channel"], pref["npc_channel"])
+
+        def display(cid):
+            return f"<#{cid}>" if cid else "꺼짐"
+
+        await self.ok(
+            i,
+            "## 종료 요약 채널\n"
+            f"**이벤트**  {display(pref['event_channel'])} · 회차 마감 시\n"
+            f"**일반 역극**  {display(pref['npc_channel'])} · 새로 시작한 장면부터\n"
+            "채널을 읽을 수 있는 사람에게 줄거리와 캐릭터 이름이 공개돼요. "
+            "기존 글은 이동하지 않아요. `/역극조회`에서 이름이나 번호로 찾을 수 있어요.",
+        )
+
+    @ac.describe(
+        번호="게시 실패가 안내된 역극 번호", 회차="이벤트의 해당 회차 · 일반 역극은 1"
+    )
+    async def retry_record(
+        self, i: discord.Interaction, 번호: Number, 회차: Number = 1
+    ):
+        self.admin_room(i)
+        await i.response.defer(thinking=True, ephemeral=True)
+        await self.db.retry_post(번호, 회차)
+        await self.ok(
+            i, f"역극 #{번호} · {회차}화 중 보내지 못한 부분의 게시를 다시 예약했어요."
+        )
+
+    @ac.describe(
+        번호="역극의 # 뒤 숫자 · 일반 역극과 이벤트 모두 검색",
+        캐릭터="이름 일부로 출연한 역극 찾기",
+        회차="이벤트의 특정 회차 · 일반 역극은 1",
+        페이지="한 번에 8개 · 기본 1",
+    )
+    async def lookup(
+        self,
+        i: discord.Interaction,
+        번호: Number | None = None,
+        캐릭터: str = "",
+        회차: Number | None = None,
+        페이지: Number = 1,
+    ):
+        if i.guild_id != self.api.cfg.guild:
+            raise Notice("이 서버에서만 기록을 확인할 수 있어요.")
+        await i.response.defer(thinking=True, ephemeral=True)
+        lines = []
+        query = 캐릭터.strip()
+        scene = self.rp.engine.scenes.get(i.channel_id)
+        if scene and not 회차 and 페이지 == 1 and (번호 is None or 번호 == scene.rid):
+            names = [a.name for a in scene.cast]
+            if not query or any(query.casefold() in n.casefold() for n in names):
+                lines.append(
+                    f"**이 글에서 진행 중 · #{scene.rid or scene.start}**\n{roster_text(names, scene.guests)}"
+                )
+        if not self.db:
+            return await self.ok(i, "\n".join(lines) or "기록 DB가 연결되지 않았어요.")
+        if i.channel_id in self.rp.event_threads and 페이지 == 1:
+            active_id = await self.db.owner(i.channel_id)
+            if active_id and (번호 is None or 번호 == active_id):
+                e = await self.db.get(active_id)
+                if e.state in ("live", "scheduled") and (
+                    회차 is None or 회차 == e.episode
+                ):
+                    names = [
+                        n
+                        for r in e.rooms
+                        if r.thread == i.channel_id and r.linked
+                        for n in r.leads
+                    ]
+                    if not query or any(
+                        query.casefold() in n.casefold() for n in names
+                    ):
+                        lines.append(
+                            f"**이 글의 역극 #{e.eid} · {e.episode}화 · {NAMES[e.state]}**\n{roster_text(names, [])}"
+                        )
+        staff = False
+        if i.channel_id == self.api.cfg.staff:
+            cfg, _ = await self.db.config()
+            staff = i.user.guild_permissions.administrator or any(
+                r.id in cfg.get("managers", [cfg.get("manager")]) for r in i.user.roles
+            )
+        allowed = None
+        if not staff:
+            allowed = []
+            for ch in i.guild.text_channels:
+                p = ch.permissions_for(i.user)
+                if p.view_channel and p.read_message_history:
+                    allowed.append(ch.id)
+        rows = await self.db.lookup(번호, 회차, query, allowed, (페이지 - 1) * 8)
+        detail = len(rows) == 1 and (번호 or 회차)
+        for row in rows[:8]:
+            tag = f"#{row['eid']}" + (
+                f" · {row['episode']}화" if row["kind"] != "NPC" else ""
+            )
+            heading = f"**{tag}  {plain(row['title'], 55)}** · {row['kind']}"
+            if row["message"]:
+                heading += (
+                    f"  [요약 열기]({link(i.guild_id, row['channel'], row['message'])})"
+                )
+            elif row["channel"]:
+                heading += " · 게시 대기"
+            else:
+                heading += " · 내부 기록"
+            cast = roster_text(row["names"], row["guests"])
+            if row["legacy"]:
+                heading += " · 구버전 현재 명단"
+            lines.append(heading + "\n" + (cast if detail else clip(cast, 125)))
+            if detail and row["public_text"]:
+                lines.append(row["public_text"])
+        if len(rows) > 8:
+            lines.append(f"다음 목록은 페이지에 {페이지 + 1}을 입력해 주세요.")
+        elif not lines:
+            lines.append(
+                "열람 가능한 기록이 없어요. 이름이나 번호를 확인해 주세요. 진행 중인 이벤트는 관리실의 `/이벤트 찾기`에 나와요."
+            )
+        elif not detail:
+            lines.append(
+                "-# 번호와 회차를 함께 입력하면 당시 명단 전체와 요약을 볼 수 있어요."
+            )
+        await self.send_pages(
+            i, f"## 역극 기록 · {페이지}쪽\n" + "\n\n".join(lines), private=True
+        )
+
+    @ac.describe(
+        보유자="캐릭터 보유자 역할 · 이미 가진 회원에게는 자동 지급 생략",
+        학생="함께 줄 학생 역할",
+        요괴="함께 줄 요괴 역할",
+    )
+    async def review_roles(
+        self,
+        i: discord.Interaction,
+        보유자: discord.Role | None = None,
+        학생: discord.Role | None = None,
+        요괴: discord.Role | None = None,
+    ):
+        if (
+            i.guild_id != self.api.cfg.guild
+            or i.channel_id != self.api.cfg.staff
+            or not i.user.guild_permissions.administrator
+        ):
+            raise Notice("관리실에서 서버 관리자만 실행할 수 있어요.")
+        await i.response.defer(thinking=True, ephemeral=True)
+        selected = (보유자, 학생, 요괴)
+        ids = self.bot.service.role_ids
+        if any(selected):
+            self.admin_room(i)
+            if not all(selected):
+                raise Notice(
+                    "변경하려면 보유자·학생·요괴를 모두 골라 주세요. 현재 상태 확인은 세 칸을 비워 두세요."
+                )
+            ids = [r.id for r in selected]
+        roles = review_roles(i.guild, ids)
+        if self.db:
+            cfg, _ = await self.db.config()
+            if set(cfg.get("managers", [cfg.get("manager")])).intersection(
+                r.id for r in roles
+            ):
+                raise Notice("이벤트를 관리하는 역할은 자동 지급 역할로 쓸 수 없어요.")
+        if any(selected):
+            await self.db.set_roles(ids)
+            self.bot.service.role_ids = ids
+        await self.ok(
+            i,
+            f"## 검사 통과 역할 · {'지정 완료' if any(selected) else '현재 설정'}\n"
+            f"보유자 <@&{roles[0].id}> · 학생 <@&{roles[1].id}> · 요괴 <@&{roles[2].id}>\n"
+            "신청서 작성자에게 보유자 역할이 없을 때만 세 역할 중 빠진 것을 부여해요.",
+        )

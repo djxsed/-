@@ -127,7 +127,8 @@ class Unit(IsolatedAsyncioTestCase):
         self.assertEqual(minutes("3-7,5-9,10-15", "대형", 333), 15)
         self.assertEqual(minutes("3-7,5-9,10-15", "일반", 0), 5)
         self.assertEqual(minutes("4,5,10", "휴식", 8), 4)
-        for value in ("9-3,5,10", "10000,1,1", "0,0,0", "1,2"):
+        self.assertEqual(ranges("10000,1,1")[0], (10000, 10000))
+        for value in ("9-3,5,10", "0,0,0", "1,2"):
             with self.assertRaises(Notice):
                 ranges(value)
         self.assertEqual(weekends(START)[1], clock("2027-01-02 18:00"))
@@ -168,7 +169,21 @@ class Unit(IsolatedAsyncioTestCase):
         rp = rp_for()
         async with AcademyBot(rp.service, rp) as bot:
             group = bot.tree.get_command("이벤트", guild=bot.server).to_dict(bot.tree)
-            self.assertEqual(len(group["options"]), 14)
+            self.assertEqual(len(group["options"]), 18)
+            commands = {c["name"]: c for c in group["options"]}
+            self.assertTrue({"도움말", "찾기", "삭제", "장문"} <= commands.keys())
+            self.assertTrue(commands["현황"]["options"][0]["autocomplete"])
+            self.assertTrue(
+                all(
+                    p["description"] != "…"
+                    for c in commands.values()
+                    for p in c.get("options", [])
+                )
+            )
+            for opt in commands["설정"]["options"]:
+                if opt["name"] in ("최소일", "최대일"):
+                    self.assertEqual(opt["min_value"], 1)
+                    self.assertNotIn("max_value", opt)
             e = new_event(CFG, "스탠다드", **PLOT)
             r = Room(1, "정문", ["가람"], turns=4, after=8)
             e.rooms.append(r)
@@ -192,28 +207,42 @@ class Unit(IsolatedAsyncioTestCase):
 
     async def test_photo_candidates(self):
         a = {
-            "id": 1,
-            "src": {"original": "https://images.pexels.com/photos/1/p.jpg"},
-            "url": "https://www.pexels.com/photo/sky-1/",
-            "photographer": "A",
-            "alt": "Blue sky",
+            "id": "317186d8-abdd-4f7c-945a-1849fd0a77da",
+            "title": "Blue Sky",
+            "creator": "A",
+            "mature": False,
+            "license": "cc0",
+            "foreign_landing_url": "https://example.org/photo",
+            "url": "https://example.org/untrusted.jpeg",
         }
         s = MagicMock()
         res = s.get.return_value.__aenter__.return_value
         res.status = 200
         res.json = AsyncMock(
             return_value={
-                "photos": [
+                "results": [
                     a,
-                    dict(a, alt="a cartoon character"),
-                    dict(a, src={"original": "https://example.org/photos/1/a.jpg"}),
+                    dict(a, title="a cartoon character"),
+                    dict(a, license="by-nc"),
+                    dict(a, mature=True),
+                    dict(a, unstable__sensitivity=["sensitive_text"]),
+                    dict(a, id="/fake"),
+                    dict(a, foreign_landing_url="http://localhost"),
                 ]
             }
         )
-        with patch.dict(os.environ, {"PEXELS_API_KEY": "test"}):
-            found = await search_photos(s, "하늘")
+        found = await search_photos(s, "하늘")
         self.assertEqual(len(found), 1)
-        self.assertIn("w=768&h=768", found[0]["url"])
+        self.assertEqual(found[0]["title"], "Blue Sky")
+        self.assertEqual(
+            found[0]["url"],
+            "https://api.openverse.org/v1/images/" + a["id"] + "/thumb/",
+        )
+        self.assertNotIn("Authorization", s.get.call_args.kwargs["headers"])
+        self.assertEqual(s.get.call_args.kwargs["params"]["mature"], "false")
+        res.status = 429
+        with self.assertRaisesRegex(Notice, "한도"):
+            await search_photos(s, "하늘")
 
 
 @skipUnless(os.getenv("TEST_PG_DSN"), "테스트 전용 DB 필요")
@@ -487,7 +516,8 @@ class Flow(EventCase):
 
     async def test_mini(self):
         cfg, _rev = await self.db.config()
-        self.assertTrue(3 * 86400 <= cfg["next"] - self.t <= 7 * 86400)
+        self.assertEqual(cfg["low"], 1)
+        self.assertTrue(86400 <= cfg["next"] - self.t <= 7 * 86400)
         self.t = cfg["next"]
         await self.en.automatic_mini()
         e = (await self.db.active())[0]
@@ -558,9 +588,9 @@ class Flow(EventCase):
             "url": "https://images.pexels.com/photos/333/p.jpg",
             "page": "https://www.pexels.com/photo/sky-333/",
         }
-        with (
-            patch.dict(os.environ, {"PEXELS_API_KEY": "mock"}),
-            patch("roleplay.events.search_photos", AsyncMock(return_value=[candidate])),
+        await self.en.setup(self.i, 자동사진=True)
+        with patch(
+            "roleplay.events.search_photos", AsyncMock(return_value=[candidate])
         ):
             e = await self.draft()
         self.assertIn("333", self.en.candidates)
@@ -632,3 +662,363 @@ class Flow(EventCase):
         self.assertEqual(e.state, "waiting")
         self.assertIn("옥상", (await self.db.summary(e.eid, 1))["summary"])
         self.assertEqual(len(json.loads((await self.db.summary(e.eid, 1))["notes"])), 2)
+
+
+class Records(EventCase):
+    async def set_records(self):
+        self.board = self.channel(68, discord.TextChannel)
+        self.board.type = discord.ChannelType.text
+        self.board.guild = self.g
+        self.g.text_channels = [self.board]
+        await self.en.records(self.i, self.board)
+
+    async def finish_one(self):
+        await self.set_records()
+        e = await self.begin()
+        self.chans[e.rooms[0].thread].comments = [
+            comment(sf(START + 350), "임무를 완수했다.", proxy=787, bot=True)
+        ]
+        self.t = e.end + 5
+        e = await self.run_one(e.eid)
+        self.assertEqual(e.state, "waiting")
+        return e
+
+    async def test_post_and_lookup_by_name_and_visibility(self):
+        e = await self.finish_one()
+        self.assertIn(-1, await self.db.due())
+        await self.en.post_reports()
+        self.assertNotIn(-1, await self.db.due())
+        self.assertEqual(len(self.board.messages), 1)
+        msg = next(iter(self.board.messages.values()))
+        self.assertIn(f"역극 #{e.eid}", msg.content)
+        for text in ("가람", "정호", "세라", "모두 구조했다"):
+            self.assertIn(text, msg.content)
+        for text in ("임무를 완수했다.", "주말 저녁", "선생", "example.com"):
+            self.assertNotIn(text, msg.content)
+        self.assertFalse(msg.kw["allowed_mentions"].to_dict()["parse"])
+        await self.en.post_reports()
+        self.assertEqual(len(self.board.messages), 1)
+        await self.en.revise(self.i, e.eid, 등장인물="신규")
+        row = await self.db.summary(e.eid, 1)
+        self.assertIn("가람", row["names"])
+        self.assertNotIn("신규", row["names"])
+        self.i.channel_id = 68
+        await self.en.lookup(self.i, 캐릭터="세라")
+        self.assertIn(
+            "요약 열기", self.i.edit_original_response.await_args.kwargs["content"]
+        )
+        self.assertTrue(self.i.response.defer.await_args.kwargs["ephemeral"])
+        self.board.permissions_for.return_value = discord.Permissions.none()
+        await self.en.lookup(self.i, 번호=e.eid)
+        self.assertNotIn(
+            "가람", self.i.edit_original_response.await_args.kwargs["content"]
+        )
+        self.i.channel_id = 3
+        await self.en.lookup(self.i, 번호=e.eid, 회차=1)
+        self.assertIn(
+            "가람", self.i.edit_original_response.await_args.kwargs["content"]
+        )
+        await self.en.find(self.i, 검색어="신규", 상태="waiting")
+        self.assertIn(
+            f"#{e.eid}", self.i.edit_original_response.await_args.kwargs["content"]
+        )
+
+    async def test_terminal_delete_and_wallet_isolation(self):
+        e = await self.finish_one()
+        await self.en.post_reports()
+        with self.assertRaises(Notice):
+            await self.db.delete_event(e.eid)
+        with self.assertRaises(Notice):
+            await self.en.delete(self.i, e.eid, f"삭제 {e.eid}")
+        self.assertTrue(await self.db.owner(e.rooms[0].thread))
+        await self.en.click(self.i, e.eid, e.version, "close")
+        with self.assertRaises(Notice):
+            await self.db.delete_event(e.eid)
+        await self.run_one(e.eid)
+        async with self.db.claim(e.eid):
+            with self.assertRaises(Notice):
+                await self.db.delete_event(e.eid)
+        await self.en.delete(self.i, e.eid)
+        self.assertIn(
+            f"삭제 {e.eid}", self.i.edit_original_response.await_args.kwargs["content"]
+        )
+        await self.en.delete(self.i, e.eid, "삭제 999999")
+        self.assertTrue(await self.db.summary(e.eid, 1))
+        self.i.user.guild_permissions.administrator = False
+        with self.assertRaises(Notice):
+            await self.en.delete(self.i, e.eid, f"삭제 {e.eid}")
+        self.i.user.guild_permissions.administrator = True
+        other = new_event(CFG, "스탠다드", **PLOT)
+        await self.db.create(other)
+        await self.en.delete(self.i, e.eid, f"삭제 {e.eid}")
+        self.assertIsNone(await self.db.summary(e.eid, None))
+        self.assertIsNone(await self.db.owner(e.rooms[0].thread))
+        with self.assertRaises(Notice):
+            await self.db.get(e.eid)
+        self.assertEqual((await self.db.get(other.eid)).state, "draft")
+        self.assertEqual(len(self.board.messages), 1)
+        self.assertEqual((await self.db.preferences())["event_channel"], 68)
+        self.assertEqual(await self.rp.db.balance(123), 0)
+
+    async def test_restart_when_discord_accepted_but_response_lost(self):
+        e = await self.finish_one()
+        real = self.board.send.side_effect
+
+        async def lost(*args, **kwargs):
+            await real(*args, **kwargs)
+            raise OSError("connection")
+
+        self.board.send.side_effect = lost
+        await self.en.post_reports()
+        self.assertEqual(len(self.board.messages), 1)
+        self.assertFalse((await self.db.summary(e.eid, 1))["message"])
+        self.board.send.side_effect = real
+        await self.en.open()
+        self.t += 61
+        await self.en.post_reports()
+        self.assertEqual(len(self.board.messages), 1)
+        self.assertTrue((await self.db.summary(e.eid, 1))["message"])
+        with self.assertRaises(Notice):
+            await self.en.retry_record(self.i, e.eid, 1)
+
+    async def test_long_post_and_failure_recovery(self):
+        await self.set_records()
+        rid, ch = await self.db.begin_npc()
+        await self.db.save_npc(rid, ch, "학교", ["별"] * 50, [], "밤🌃" * 2500 + "끝.")
+        self.board.permissions_for.return_value = discord.Permissions.none()
+        for _ in range(3):
+            await self.en.post_reports()
+            self.t += 62
+        self.assertIsNone(await self.db.next_post())
+        self.assertFalse(self.board.messages)
+        self.board.permissions_for.return_value = discord.Permissions.all()
+        await self.en.retry_record(self.i, rid)
+        await self.en.post_reports()
+        self.assertGreater(len(self.board.messages), 3)
+        self.assertIn("끝.", list(self.board.messages.values())[-1].content)
+        self.assertEqual(
+            sum(m.content.count("🌃") for m in self.board.messages.values()), 2500
+        )
+        with self.assertRaises(Notice):
+            await self.db.delete_event(rid)
+
+    async def test_npc_finish_before_memory_clear_and_channel_opt_out(self):
+        from roleplay.play import actors
+
+        await self.set_records()
+        th = self.thread(self.forum, "늦은 귀가")
+        i = NS(
+            id=100,
+            channel=th,
+            channel_id=th.id,
+            guild_id=self.g.id,
+            guild=self.g,
+            user=NS(id=123),
+            response=AsyncMock(),
+            edit_original_response=AsyncMock(),
+        )
+        await self.rp.begin(
+            i, FREE_MODEL, actors("하린", 1, 1), "비공개 설정", True, "중"
+        )
+        s = self.rp.engine.scenes[th.id]
+        s.pinned = "개인 메모"
+        s.remember(
+            [{"화자": "참여자1(세라)", "지문": "원문"}],
+            "대사",
+            "하린이 세라를 만났다.",
+            NS(debit=0),
+        )
+        await self.rp.end(i)
+        self.assertFalse(s.note)
+        await self.en.post_reports()
+        msg = next(iter(self.board.messages.values()))
+        for text in ("하린", "세라", "만났다", f"#{s.rid}"):
+            self.assertIn(text, msg.content)
+        for text in ("비공개 설정", "원문", "개인 메모"):
+            self.assertNotIn(text, msg.content)
+        await self.rp.begin(i, FREE_MODEL, actors("강", 1, 1), "설정", True, "중")
+        second = self.rp.engine.scenes[th.id]
+        self.assertNotEqual(s.rid, second.rid)
+        await self.en.records(self.i, 대상="일반 역극", 끄기=True)
+        await self.rp.end(i)
+        await self.en.post_reports()
+        self.assertEqual(len(self.board.messages), 1)
+        self.assertIsNone(await self.db.summary(second.rid, 1))
+        self.assertEqual((await self.db.preferences())["event_channel"], 68)
+
+    async def test_partial_settings_and_unbounded_input(self):
+        await self.en.setup(self.i, 최소일=1, 최대일=1)
+        cfg, _ = await self.db.config()
+        self.assertEqual(cfg["next"] - self.t, 86400)
+        self.assertEqual(cfg["forum"], 18)
+        await self.en.setup(self.i, 최소일=500, 최대일=800)
+        cfg, _ = await self.db.config()
+        self.assertTrue(500 * 86400 <= cfg["next"] - self.t <= 800 * 86400)
+        with self.assertRaises(Notice):
+            await self.en.setup(self.i, 최소일=8, 최대일=7)
+        large = "긴 이야기" * 1200
+        names = ";".join(
+            f"주연{i}|" + ("설정" * 300 if i == 0 else "조사") for i in range(18)
+        )
+        await self.en.standard(
+            self.i,
+            "학교",
+            "학교 내부" * 500,
+            "2027-01-01 19:00",
+            "2027-01-01 20:00",
+            "정문",
+            names,
+            large,
+            장소수=18,
+            접수시간="5,200,900",
+        )
+        e = (await self.db.active())[0]
+        self.assertEqual(len(e.cast), 18)
+        self.assertEqual(e.plot, large)
+        await self.en.click(self.i, e.eid, e.version, "accept")
+        e = await self.run_one(e.eid)
+        self.assertEqual(e.state, "scheduled")
+        await self.en.revise(self.i, e.eid, 스토리=large + "추가", 세계관=large)
+        edited = await self.db.get(e.eid)
+        self.assertEqual(edited.plot, large + "추가")
+        self.assertEqual(edited.world, large)
+        body = event_dialogue(
+            e, e.rooms[0], dict(OUTPUT, narration="지문🌟" * 3000), False
+        )
+        messages = body["messages"]
+        self.assertEqual(sum(txt.count("🌟") for who, txt in messages), 3000)
+        self.assertTrue(
+            all(len(txt.encode("utf-16-le")) <= 3640 for _, txt in messages)
+        )
+
+    async def test_manual_photo_and_cache(self):
+        photo = NS(content_type="image/png", width=512, size=1024, to_file=AsyncMock())
+        self.g.filesize_limit = 2000
+        self.staff.send.side_effect = None
+        self.staff.send.return_value = NS(
+            attachments=[
+                NS(url="https://cdn.discordapp.com/attachments/1/2/p.png?ex=23")
+            ]
+        )
+        with patch("roleplay.events.search_photos", AsyncMock()) as get:
+            await self.en.photos(self.i, "학교", 파일=photo)
+            get.assert_not_awaited()
+            key = next(iter(self.en.candidates))
+            self.assertFalse(self.en.api.art(self.forum, "학교"))
+            await self.en.photo_manage(self.i, "인물 없는 사진 승인", int(key))
+            self.assertTrue(self.en.api.art(self.forum, "학교"))
+            self.assertNotIn("?ex", self.en.api.photos[key]["url"])
+            get.return_value = [dict(self.en.api.photos[key], id=124)]
+            await self.en.photos(self.i, "학교", "school")
+            await self.en.photos(self.i, "학교", "school")
+            get.assert_awaited_once()
+
+    async def test_attachment_autocomplete_and_turn_settings(self):
+        e = await self.draft()
+        self.i.command = NS(name="현황")
+        choices = await self.en.event_numbers(self.i, str(e.eid))
+        self.assertEqual(choices[0].value, e.eid)
+        self.assertIn("정문", choices[0].name)
+        self.i.command.name = "삭제"
+        self.assertFalse(await self.en.event_numbers(self.i, ""))
+        self.i.command.name = "현황"
+        self.i.channel_id = 123
+        self.assertFalse(await self.en.event_numbers(self.i, ""))
+        self.i.channel_id = 3
+        body = "복선과 설정\n" * 2500
+        raw = body.encode("utf-8-sig")
+        file = NS(filename="story.txt", size=len(raw), read=AsyncMock(return_value=raw))
+        self.g.filesize_limit = 300000
+        await self.en.long_settings(self.i, e.eid, "스토리", file)
+        await self.en.revise(self.i, e.eid, 지문분량="행동 위주로 30줄", 출력토큰=6500)
+        e = await self.db.get(e.eid)
+        self.assertEqual(e.plot, body.strip())
+        with self.assertRaisesRegex(Notice, "장문"):
+            Editor(e, False)
+        await self.en.status(self.i, e.eid)
+        self.assertTrue(any("file" in m.kw for m in self.staff.messages.values()))
+        room = Room(108, "정문", ["가람"], after=8)
+        await self.en.ai.turn(e, room, [], False, 300)
+        request = self.rp.free._request.await_args.args[0]
+        self.assertEqual(request["max_output_tokens"], 6500)
+        self.assertIn("30줄", request["input"][1]["content"])
+        self.i.user.guild_permissions.administrator = False
+        with self.assertRaises(Notice):
+            await self.en.long_settings(self.i, e.eid, "스토리", file)
+
+    async def test_roles_and_channels_persist_independently(self):
+        await self.set_records()
+        role_list = [
+            NS(
+                id=j,
+                name=str(j),
+                is_default=lambda: False,
+                managed=False,
+                permissions=discord.Permissions.none(),
+                guild=self.g,
+                is_assignable=lambda: True,
+            )
+            for j in (61, 62, 63)
+        ]
+        self.g.me.guild_permissions = discord.Permissions(manage_roles=True)
+        self.g.get_role = {r.id: r for r in [self.role, self.manager, *role_list]}.get
+        await self.en.review_roles(self.i, *role_list)
+        self.bot.service.role_ids = ()
+        await self.en.open()
+        self.assertEqual(self.bot.service.role_ids, [61, 62, 63])
+        pref = await self.db.preferences()
+        self.assertEqual(pref["npc_channel"], 68)
+        self.assertEqual(pref["event_channel"], 68)
+
+    async def test_pre_patch_report_private_until_notified(self):
+        e = await self.draft()
+        await self.set_records()
+        await self.rp.db.pool.execute(
+            """INSERT INTO academy_events.episodes(guild,eid,episode,summary,notes)
+               VALUES ($1,$2,1,'이전 요약','[]')""",
+            self.g.id,
+            e.eid,
+        )
+        await self.en.open()
+        await self.en.post_reports()
+        self.assertFalse(self.board.messages)
+        self.assertFalse(await self.db.lookup(e.eid, 1, "", [68], 0))
+        row = (await self.db.lookup(e.eid, 1, "가람", None, 0))[0]
+        self.assertTrue(row["legacy"])
+        await self.en.history(self.i, e.eid)
+        self.assertIn(
+            "이전 요약", self.i.edit_original_response.await_args.kwargs["content"]
+        )
+
+    async def test_manual_persistence_recheck_and_consume(self):
+        from test_bot import interaction
+
+        from rules import CHECK
+
+        i = interaction()
+        i.guild_id = i.guild.id = self.g.id
+        service = self.bot.service
+        await service.review(i, "오리진", publish=True)
+        self.assertIn(i.channel_id, await self.db.pending_reviews())
+        service.manual.clear()
+        service.persisted.clear()
+        await self.en.open()
+        self.assertIn(i.channel_id, service.manual)
+        self.bot.get_channel = lambda _: i.channel
+        i.channel.permissions_for.return_value = discord.Permissions(
+            manage_threads=True
+        )
+        i.guild.get_channel.return_value.permissions_for.return_value = (
+            discord.Permissions(view_channel=True)
+        )
+        payload = NS(
+            message_id=100,
+            channel_id=100,
+            guild_id=self.g.id,
+            emoji=CHECK,
+            member=NS(id=20, bot=False),
+        )
+        await self.bot.on_raw_reaction_add(payload)
+        await self.bot.on_raw_reaction_add(payload)
+        self.assertFalse(await self.db.pending_reviews())
+        i.guild.fetch_member.return_value.add_roles.assert_awaited_once()

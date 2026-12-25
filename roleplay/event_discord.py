@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import random
 import re
 import secrets
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
+from uuid import UUID
 
 import aiohttp
 import discord
@@ -18,7 +18,7 @@ import discord
 from ai import Notice, digest
 from service import NO_PINGS, plain
 
-from .event_ai import PHOTOS, clean, clip
+from .event_ai import PHOTOS, clean, clip, pages
 from .event_routes import Routing, check_access, key
 from .event_store import Room
 
@@ -84,12 +84,12 @@ def user_pings(ids):
 
 def caption(e):
     return (
-        f"# {plain(e.title, 75)}\n**{e.kind} · {e.episode}화**  {schedule(e)}\n"
-        f"{clean(e.brief, 350)}\n\n"
+        f"# {plain(e.title, 115)}\n**역극 #{e.eid} · {e.kind} · {e.episode}화**  {schedule(e)}\n"
+        f"{clean(e.brief, 980)}\n\n"
         "이 안내의 ✅를 누르면 시작과 다음 일정 알림을 받아요. 반응을 빼면 알림이 꺼져요.\n"
         "신청 없이도 중간 참여할 수 있어요. **접수 시작 공지 다음부터 마감까지** 댓글로 지문을 남겨 주세요.\n"
         "-# 일반 댓글·Tupperbox 지문은 OpenRouter 또는 OpenAI로 전송되고 요약이 저장돼요. "
-        "제외할 글은 // 또는 (( 로 시작해 주세요."
+        "기록 채널 설정 시 회차 줄거리·배역명이 게시돼요. 제외할 글은 // 또는 (( 로 시작해 주세요."
     )
 
 
@@ -155,62 +155,125 @@ async def collect(thread, e, r, cutoff, bot_id):
 
 
 def photo_embed(photo):
+    artist = plain(photo["artist"], 65)
+    source = photo.get("source", "Pexels")  # 기존 승인 사진 유지
+    if source == "Openverse":
+        credit = (
+            f"{plain(photo['title'], 75)} · {artist}\n"
+            f"[원본 · Openverse 검색]({photo['page']}) · "
+            f"[{photo['license']}]({photo['terms']})"
+        )
+    elif source == "직접 등록":
+        credit = "운영진 등록 이미지"
+    else:
+        credit = f"[Photo by {artist} on Pexels]({photo['page']})"
     return discord.Embed(
         title=f"{photo['tag']}  ·  {photo['id']}",
-        description=f"[Photo by {plain(photo['artist'], 65)} on Pexels]({photo['page']})",
+        description=credit,
         colour=0x2D696D,
     ).set_image(url=photo["url"])
 
 
-async def search_photos(session, tag):
-    key = os.getenv("PEXELS_API_KEY", "").strip()
-    if not key:
-        raise Notice(
-            "사진 검색에만 PEXELS_API_KEY가 필요해요. 사진 없이도 이벤트가 진행돼요."
+LICENSES = {
+    "cc0": ("CC0", "https://creativecommons.org/publicdomain/zero/1.0/"),
+    "pdm": ("Public Domain Mark", "https://creativecommons.org/publicdomain/mark/1.0/"),
+}
+PEOPLE = re.compile(
+    r"\b(person|people|man|woman|men|women|girls?|boys?|kids?|children|child|face|model|portrait|crowd|human|character|cosplay|anime|cartoon|statue|painting|illustration|drawing|figure|silhouette|students?|doll|warrior|nude|nsfw)\b",
+    re.I,
+)
+
+
+def openverse_photo(item, tag):
+    if (
+        not isinstance(item, dict)
+        or item.get("mature") is not False
+        or item.get("unstable__sensitivity")
+    ):
+        return
+    try:
+        uid = str(UUID(str(item["id"])))
+        license_name, terms = LICENSES[item["license"]]
+    except (ValueError, TypeError, KeyError):
+        return
+    title = clean(str(item.get("title") or ""), 150)
+    tags = item.get("tags") or []
+    if (
+        not title
+        or not isinstance(tags, list)
+        or PEOPLE.search(
+            " ".join(
+                [title, *(str(t.get("name", "")) for t in tags if isinstance(t, dict))]
+            )
         )
+    ):
+        return
+    # 원본 설명 페이지는 링크로만 표시한다. 썸네일은 Openverse 호스트로 한정한다.
+    page = item.get("foreign_landing_url")
+    if (
+        not isinstance(page, str)
+        or len(page) > 700
+        or re.search(r"[\s<>\[\]()\\]", page)
+    ):
+        return
+    try:
+        url = urlsplit(page)
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username
+            or url.password
+            or url.port not in (None, 443)
+        ):
+            return
+    except ValueError:
+        return
+    return {
+        "tag": tag,
+        "id": 100000000 + int(digest(uid, tag)[:10], 16) % 900000000,
+        "source": "Openverse",
+        "title": title,
+        "artist": clean(str(item.get("creator") or "작자 미상"), 95),
+        "license": license_name,
+        "terms": terms,
+        "page": page,
+        "url": f"https://api.openverse.org/v1/images/{uid}/thumb/",
+    }
+
+
+async def search_photos(session, tag, query=""):
+    if tag not in PHOTOS:
+        raise Notice("목록에서 사진 종류를 선택해 주세요.")
     try:
         async with session.get(
-            "https://api.pexels.com/v1/search",
-            headers={"Authorization": key},
-            params={"query": PHOTOS[tag], "per_page": 24, "locale": "en-US"},
-            timeout=aiohttp.ClientTimeout(total=10),
+            "https://api.openverse.org/v1/images/",
+            headers={
+                "User-Agent": "AcademyDiscordRP/1.1",
+                "Accept": "application/json",
+            },
+            params={
+                "q": query.strip() or PHOTOS[tag],
+                "license": "cc0,pdm",
+                "mature": "false",
+                "page_size": 10,
+            },
+            timeout=aiohttp.ClientTimeout(total=12),
             allow_redirects=False,
         ) as res:
-            if res.status != 200:
-                raise Notice("Pexels API 키와 검색 한도를 확인해 주세요.")
-            data = await res.json(content_type=None)
-        found = []
-        for p in data.get("photos", []):
-            desc = p.get("alt", "").strip()
-            if not desc or re.search(
-                r"\b(person|people|man|woman|men|women|girl|boy|kids?|children|child|face|model|portrait|crowd|human|character|cosplay|anime|cartoon|statue|painting|illustration|drawing|figure|silhouette|student|students|doll|warrior)\b",
-                desc,
-                re.IGNORECASE,
-            ):
-                continue
-            url = urlsplit(p["src"]["original"])
-            if (
-                url.scheme != "https"
-                or url.netloc != "images.pexels.com"
-                or not re.fullmatch(r"/photos/\d+/[\w.-]+", url.path)
-                or not re.fullmatch(
-                    r"https://www\.pexels\.com/photo/[\w-]+/?", p["url"]
+            if res.status == 429:
+                raise Notice(
+                    "Openverse 익명 검색 한도에 도달했어요. 나중에 다시 검색하거나 사진검색의 파일 칸을 이용하세요."
                 )
-            ):
-                continue
-            found.append(
-                {
-                    "tag": tag,
-                    "id": int(p["id"]),
-                    "artist": p["photographer"],
-                    "page": p["url"],
-                    "url": url._replace(
-                        query="auto=compress&cs=tinysrgb&fit=crop&w=768&h=768"
-                    ).geturl(),
-                }
-            )
-        random.shuffle(found)
-        return found[:4]
+            if res.status != 200:
+                raise Notice(
+                    f"Openverse 응답 오류({res.status})예요. 사진검색의 파일 칸으로 직접 올릴 수 있어요."
+                )
+            data = await res.json(content_type=None)
+        found = {}
+        for item in data["results"]:
+            if row := openverse_photo(item, tag):
+                found[row["url"]] = row
+        return random.sample(list(found.values()), min(4, len(found)))
     except (
         aiohttp.ClientError,
         OSError,
@@ -219,7 +282,40 @@ async def search_photos(session, tag):
         TypeError,
         AttributeError,
     ):
-        raise Notice("사진 제공처에서 후보를 가져오지 못했어요.") from None
+        raise Notice(
+            "Openverse에 연결하지 못했어요. 직접 올리거나 사진 없이 진행해 주세요."
+        ) from None
+
+
+def check_record_channel(guild, channel):
+    if not isinstance(channel, discord.TextChannel) or channel.guild.id != guild.id:
+        raise Notice("이 서버의 기록용 텍스트 채널을 선택해 주세요.")
+    p = channel.permissions_for(guild.me)
+    if not (p.view_channel and p.send_messages and p.read_message_history):
+        raise Notice(
+            "기록 채널에서 봇의 채널 보기·메시지 보내기·메시지 기록 보기 권한이 필요해요."
+        )
+
+
+def roster_text(names, guests):
+    cast = " · ".join(f"{i}. {plain(name, 100)}" for i, name in enumerate(names, 1))
+    text = "**캐릭터**  " + (cast or "저장된 명단 없음")
+    if guests:
+        text += "\n**참여 캐릭터**  " + " · ".join(plain(n, 65) for n in guests)
+    return text
+
+
+def report_text(row):
+    num = f"역극 #{row['eid']}"
+    kind = row["kind"]
+    if kind != "NPC":
+        num += f" · {row['episode']}화"
+    return (
+        f"## {num}  |  {plain(row['title'], 140)}\n"
+        f"{kind} · <t:{int(row['saved_at'].timestamp())}:d> 마감\n"
+        f"{roster_text(row['names'], row['guests'])}\n\n"
+        f"**줄거리**\n{clean(row['public_text']) or '기록된 사건이 없어요.'}"
+    )
 
 
 class Forum(Routing):
@@ -292,12 +388,23 @@ class Forum(Routing):
                     discord.utils.utcnow() - timedelta(seconds=10)
                 ),
             }
+            if kind.startswith("report-"):
+                _, ep, page = kind.split("-")
+                rec["marker"] = f"-# /역극조회 · #{e.eid} · {ep}화 · {int(page) + 1}쪽"
             e.receipts[token] = rec
             await save()
         msg = await ch.send(content + "\n" + rec["marker"], **opts)
         rec["id"] = msg.id
         await save()
         return msg.id
+
+    async def long_intro(self, e, ch, kind, value, save, preview):
+        """대표 메시지에는 안내와 미리보기, 긴 소개는 바로 아래에 전부 게재한다."""
+        body = clean(value)
+        if body == clip(body, preview):
+            return
+        for j, page in enumerate(pages("**소개 전문**\n" + body)):
+            await self.once(e, ch, f"{kind}-{j}", page, save, allowed_mentions=NO_PINGS)
 
     async def reserve(self, e, room, save):
         # 같은 프로세스의 /역극 시작을 먼저 막고, DB에서 이벤트 간 점유를 확정한다.
@@ -472,10 +579,13 @@ class Forum(Routing):
             e.role_alerted = ticket.get("ping", False)
             await save()
         post = await self.signup(e)
+        await self.long_intro(
+            e, await self.thread(e, e.rooms[0]), "intro", e.brief, save, 980
+        )
         await post.add_reaction(CHECK)
         if not e.recruitment:
             text = (
-                f"# {plain(e.title, 75)}\n**{e.kind} 모집** · {schedule(e)}\n{clean(e.brief, 350)}\n"
+                f"# {plain(e.title, 115)}\n**역극 #{e.eid} · {e.kind} 모집** · {schedule(e)}\n{clean(e.brief, 980)}\n"
                 f"[장소 열기 · 이 안내 댓글에 ✅로 알림 신청]({post.jump_url})\n"
                 "-# 미신청자도 중간 참여 가능 · 지문은 외부 AI에 전송되며 요약 저장"
             )
@@ -494,6 +604,7 @@ class Forum(Routing):
                 e, news, "recruit", text, save, allowed_mentions=pings
             )
             await save()
+        await self.long_intro(e, news, "intro", e.brief, save, 980)
         e.change("scheduled")
         await save()
 
@@ -507,9 +618,7 @@ class Forum(Routing):
         main = e.rooms[0]
         news = self.guild.get_channel(e.news)
         target = link(self.cfg.guild, main.thread, e.signup)
-        text = (
-            f"## {plain(e.title, 70)} · {e.episode}화 {reason}\n[이벤트 안내]({target})"
-        )
+        text = f"## #{e.eid} {plain(e.title, 100)} · {e.episode}화 {reason}\n[이벤트 안내]({target})"
         if not terminal:
             text += f"\n{schedule(e)}"
         if reason in ("일정 확정", "설정 변경", "일정 변경", "종료", "모집 취소"):
@@ -523,16 +632,24 @@ class Forum(Routing):
                         else f"# {reason} · {plain(e.title, 75)}\n{clean(e.brief, 350)}"
                     )
                     await first.edit(content=body, allowed_mentions=NO_PINGS)
+                    if reason == "설정 변경":
+                        await self.long_intro(
+                            e, ch, f"intro-{e.version}", e.brief, save, 980
+                        )
                 if e.recruitment and isinstance(news, discord.TextChannel):
                     msg = await news.fetch_message(e.recruitment)
                     if self.mine(msg):
                         await msg.edit(
                             content=text
                             + "\n"
-                            + clean(e.brief, 350)
+                            + clean(e.brief, 980)
                             + ("" if terminal else "\n-# 링크한 안내에 ✅로 알림 신청"),
                             allowed_mentions=NO_PINGS,
                         )
+                        if reason == "설정 변경":
+                            await self.long_intro(
+                                e, news, f"intro-{e.version}", e.brief, save, 980
+                            )
             except DELIVERY_ERRORS:
                 await self.warn(
                     f"이벤트 #{e.eid} · 기존 안내를 갱신하지 못했어요. 원래 장소 글은 그대로 유지돼요."
@@ -631,4 +748,4 @@ class Forum(Routing):
                     f"**이벤트 {e.eid} · <#{f.id}>** 웹훅을 쓸 수 없어 봇 메시지로 주연을 구분해요. 권한 변경은 하지 않아요."
                 )
                 r.warned_hook = True
-            await ch.send(f"### {plain(name, 48)}\n" + body, allowed_mentions=NO_PINGS)
+            await ch.send(f"### {plain(name, 100)}\n" + body, allowed_mentions=NO_PINGS)

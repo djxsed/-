@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import re
@@ -17,6 +18,59 @@ from ai import AI, Notice, Verdict, digest
 from rules import CHECK, TIERS
 
 NO_PINGS = discord.AllowedMentions.none()
+log = logging.getLogger("academy")
+REVIEW_ROLES = ("캐릭터 보유자", "학생", "요괴")
+
+
+def review_roles(guild, ids=()):
+    """이름이 중복되거나 관리 권한이 있는 역할은 자동 부여하지 않는다."""
+    roles = []
+    if ids and len(ids) != 3:
+        raise Notice("관리실에서 /검사역할로 역할 세 개를 다시 선택해 주세요.")
+    for idx, name in enumerate(REVIEW_ROLES):
+        matches = (
+            [guild.get_role(ids[idx])]
+            if ids
+            else [r for r in guild.roles if r.name == name]
+        )
+        if len(matches) != 1 or not matches[0]:
+            raise Notice(
+                f"‘{name}’ 역할이 없거나 이름이 겹쳐요. 관리실에서 /검사역할로 지정해 주세요."
+            )
+        role = matches[0]
+        if (
+            role.guild.id != guild.id
+            or role.is_default()
+            or role.managed
+            or not role.is_assignable()
+        ):
+            raise Notice(
+                f"‘{name}’에 봇의 최상위 역할보다 낮은 일반 역할을 지정해 주세요."
+            )
+        if any(
+            getattr(role.permissions, p)
+            for p in (
+                "administrator",
+                "manage_guild",
+                "manage_roles",
+                "manage_channels",
+                "manage_webhooks",
+                "kick_members",
+                "ban_members",
+                "moderate_members",
+                "manage_threads",
+                "manage_messages",
+            )
+        ):
+            raise Notice(
+                "서버·채널·회원 관리 권한이 있는 역할은 자동 부여 대상에 넣을 수 없어요."
+            )
+        roles.append(role)
+    if len({r.id for r in roles}) != 3:
+        raise Notice("보유자·학생·요괴에는 서로 다른 역할을 지정해 주세요.")
+    if not guild.me.guild_permissions.manage_roles:
+        raise Notice("봇 역할의 ‘역할 관리’ 권한을 켜 주세요.")
+    return roles
 
 
 @dataclass(frozen=True)
@@ -281,6 +335,11 @@ class Service:
 
         self.sent: OrderedDict[str, float] = OrderedDict()
         self.passed: OrderedDict[int, Revision] = OrderedDict()
+        self.role_ids = ()
+        self.manager_roles = ()
+        self.manual: OrderedDict[int, str] = OrderedDict()
+        self.review_archive = None
+        self.persisted: set[int] = set()
 
     def eligible(self, interaction):
         thread = interaction.channel
@@ -324,6 +383,63 @@ class Service:
         # 읽는 동안 새로 통과한 버전의 체크는 건드리지 않는다.
         if self.passed.get(thread.id) is previous:
             await self.unmark(latest, bot_user)
+
+    async def clear_manual(self, thread):
+        signature = self.manual.pop(thread, None)
+        if not signature:
+            return False
+        if self.review_archive and thread in self.persisted:
+            self.persisted.discard(thread)
+            try:
+                return bool(await self.review_archive.remove_review(thread, signature))
+            except Exception as exc:
+                log.warning("오리진 대기 해제 실패 (%s)", type(exc).__name__)
+                if thread not in self.manual:
+                    self.manual[thread] = signature
+                    self.persisted.add(thread)
+                return False
+        return True
+
+    async def grant_review_roles(self, guild, first):
+        """서버에서 최신 글 작성자 정보를 확인하고 보유자 역할은 마지막에 준다."""
+        try:
+            if getattr(first.author, "bot", False) or getattr(
+                first, "webhook_id", None
+            ):
+                return
+            roles = review_roles(guild, self.role_ids)
+            if set(self.manager_roles).intersection(r.id for r in roles):
+                raise Notice(
+                    "검사 통과 역할에 이벤트 관리 역할이 포함돼요. /검사역할에서 변경해 주세요."
+                )
+            member = await guild.fetch_member(first.author.id)
+            held = {role.id for role in member.roles}
+            if member.bot or roles[0].id in held:
+                return
+            missing = [r for r in (*roles[1:], roles[0]) if r.id not in held]
+            # 다른 서버 역할을 덮어쓰지 않는다. 중간에 실패해도 재검사로 나머지를 지급할 수 있다.
+            await member.add_roles(
+                *missing, reason=f"캐릭터 검사 통과 · 글 {first.id}", atomic=True
+            )
+            return
+        except Exception as exc:
+            # 판정과 결제까지 끝난 뒤 역할 지급만 실패한 경우 결과는 유지한다.
+            reason = (
+                str(exc)
+                if isinstance(exc, Notice)
+                else f"{type(exc).__name__} · 작성자의 서버 가입 상태와 봇 역할 순서를 확인해 주세요."
+            )
+            log.warning("캐릭터 역할 지급 보류 (%s)", type(exc).__name__)
+        try:
+            staff = guild.get_channel(self.cfg.staff)
+            if staff:
+                await staff.send(
+                    f"**검사 통과 · 역할 확인 필요**  [신청서](<{first.jump_url}>)\n{reason}\n"
+                    "판정은 유지돼요. /검사역할 확인 후 누락된 역할만 수동으로 지급하거나 재검사해 주세요.",
+                    allowed_mentions=NO_PINGS,
+                )
+        except Exception as exc:
+            log.warning("역할 누락 안내 실패 (%s)", type(exc).__name__)
 
     async def review(self, interaction, tier: str, *, publish: bool = False, ai=None, bill=None) -> str:
         thread = self.eligible(interaction)
@@ -417,7 +533,10 @@ class Service:
                 verdict,
                 not self.ai.rules.review,
             )
+            await self.clear_manual(thread.id)
             if not publish:
+                if verdict.passed:
+                    await self.grant_review_roles(interaction.guild, first)
                 return result
 
             async def announce():
@@ -436,6 +555,8 @@ class Service:
                     if not had_check:
                         await latest.remove_reaction(CHECK,bot_user)
                 raise
+            if verdict.passed and self.passed.get(thread.id) is snapshot:
+                await self.grant_review_roles(interaction.guild, first)
             return f"{tier} 캐릭터 검사 결과를 이 게시글에 공개했어요."
 
     async def origin(self, interaction, first, snapshot: Revision) -> str:
@@ -480,11 +601,26 @@ class Service:
             f"[신청서 열기](<{first.jump_url}>)\n"
             "최신 본문과 작성자가 이어 쓴 댓글을 확인해 주세요. "
             "별도 줄에 `[캐신끝]`이 있으면 그 앞까지만 검토해 주세요. "
-            "통과 시 첫 메시지에 ✅를 달아 주세요. "
+            "통과 시 스레드 관리 권한이 있는 운영진이 첫 메시지에 ✅를 달아 주세요. "
+            "신청서가 바뀌면 다시 검사를 요청해 주세요. "
             "보완이 필요하면 작성자에게 알려 주세요.",
             allowed_mentions=NO_PINGS,
         )
 
+        self.manual[first.id] = snapshot.signature
+        self.manual.move_to_end(first.id)
+        if self.review_archive:
+            self.persisted.discard(first.id)
+            try:
+                await self.review_archive.queue_review(first.id, snapshot.signature)
+                self.persisted.add(first.id)
+                if self.manual.get(first.id) != snapshot.signature:
+                    await self.review_archive.remove_review(first.id, snapshot.signature)
+                    self.persisted.discard(first.id)
+            except Exception as exc:
+                log.warning("오리진 대기 저장 실패 (%s) · 이번 실행 중에만 승인 가능", type(exc).__name__)
+        elif len(self.manual) > 2048:
+            self.manual.popitem(last=False)
         self.sent[key] = now + 600
 
         if len(self.sent) > 2048:

@@ -307,6 +307,16 @@ class Roleplay:
                     raise WalletNotice(
                         "잔액이 없어요. /충전 후 다시 시작하거나 무료 모델을 선택해 주세요."
                     )
+            rid, record_channel = (
+                await self.event_archive.begin_npc()
+                if self.event_archive
+                else (i.id, 0)
+            )
+            recording = (
+                f"종료 시 줄거리·캐릭터 이름이 <#{record_channel}>에 게시돼요.\n"
+                if record_channel
+                else ""
+            )
             place = self.opts.forums[ch.parent_id] or ch.parent.name
             provider = "OpenRouter와 모델 제공사" if free else "OpenAI"
             info = cast_summary(cast, batch, distinct)
@@ -316,7 +326,7 @@ class Roleplay:
                 else "시작자의 일반 채팅에만 답해요. 웹훅은 제외돼요."
             )
             posted = await ch.send(
-                f"**NPC 역극 시작**　{info}\n"
+                f"**NPC 역극 시작** · #{rid}\n{info}\n{recording}"
                 f"{scope} 지문은 {provider}로 전송돼요. 제외할 글은 //로 시작하세요.\n"
                 f"시작자 <@{i.user.id}> · /기억 공개 · /역극수정 으로 변경 · /종료 로 끝내세요.",
                 allowed_mentions=NO_PINGS,
@@ -334,6 +344,8 @@ class Roleplay:
                 batch=batch,
                 distinct=distinct,
                 length=length,
+                rid=rid,
+                record_channel=record_channel,
             )
             scene.track(posted)
             for ident in (
@@ -455,9 +467,9 @@ class Roleplay:
     async def end(self, i: discord.Interaction):
         s = self.scene(i, True)
         await i.response.defer(ephemeral=False, thinking=True)
-        await self.engine.end(s)
+        result = await self.engine.end(s, self.event_archive)
         await i.edit_original_response(
-            content=f"**NPC 역극 종료** · {s.turns}회 응답 · 기억을 지웠어요. 이후 지문은 읽지 않아요.",
+            content=f"**NPC 역극 종료 · #{s.rid or s.start}** · {s.turns}회 응답 · 이후 지문은 읽지 않아요.\n{result}".strip(),
             allowed_mentions=NO_PINGS,
         )
         if s.owner == i.user.id and s.spent:

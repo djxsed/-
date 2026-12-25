@@ -69,12 +69,33 @@ def interaction():
     thread.send = AsyncMock()
     staff = Mock(spec=discord.TextChannel)
     staff.send = AsyncMock()
+    member = NS(bot=False, roles=[], add_roles=AsyncMock())
+    guild = NS(
+        id=CFG.guild,
+        get_channel=Mock(return_value=staff),
+        me=NS(guild_permissions=discord.Permissions(manage_roles=True)),
+        fetch_member=AsyncMock(return_value=member),
+    )
+    guild.roles = [
+        NS(
+            name=name,
+            id=idx,
+            guild=guild,
+            is_default=lambda: False,
+            managed=False,
+            permissions=discord.Permissions.none(),
+            is_assignable=lambda: True,
+        )
+        for idx, name in enumerate(("캐릭터 보유자", "학생", "요괴"), 101)
+    ]
+    guild.get_role = {r.id: r for r in guild.roles}.get
+    thread.guild = guild
     return NS(
         user=NS(id=10),
         guild_id=1,
         channel_id=100,
         channel=thread,
-        guild=NS(get_channel=Mock(return_value=staff)),
+        guild=guild,
         client=NS(user=NS(id=7)),
         permissions=NS(manage_threads=False),
         response=NS(
@@ -218,6 +239,76 @@ class Flow(IsolatedAsyncioTestCase):
         self.assertIn("통과", text)
         self.fetch.return_value.add_reaction.assert_awaited_once_with("✅")
         self.assertEqual([c.args for c in self.fetch.await_args_list], [(100,)] * 3)
+
+    async def test_role_grant_to_application_owner_even_for_moderator(self):
+        self.i.user.id = 999
+        self.i.permissions.manage_threads = True
+        g = self.i.guild
+        member = g.fetch_member.return_value
+        holder, student, monster = g.roles
+        member.roles = [student]
+        await self.s.review(self.i, "하위", publish=True)
+        g.fetch_member.assert_awaited_once_with(10)
+        self.assertEqual(member.add_roles.await_args.args, (monster, holder))
+        self.assertTrue(member.add_roles.await_args.kwargs["atomic"])
+        member.roles = [holder]
+        await self.s.review(self.i, "하위", publish=True)
+        member.add_roles.assert_awaited_once()
+
+    async def test_no_role_before_delivery_or_after_changed_or_failed(self):
+        g = self.i.guild
+        member = g.fetch_member.return_value
+        self.ai._request.return_value = response(FAIL)
+        await self.s.review(self.i, "중위", publish=True)
+        self.ai._request.return_value = response(PASS)
+        self.fetch.side_effect = [post(), post(), post(edited="latest")]
+        await self.s.review(self.i, "하위", publish=True)
+        self.fetch.side_effect = None
+        self.i.channel.send.side_effect = OSError("cannot announce")
+        with self.assertRaises(OSError):
+            await self.s.review(self.i, "하위", publish=True)
+        member.add_roles.assert_not_awaited()
+
+    async def test_role_collision_or_privilege_refused_without_losing_pass(self):
+        g = self.i.guild
+        g.roles.append(g.roles[0])
+        await self.s.review(self.i, "중위", publish=True)
+        self.assertIn(self.i.channel.id, self.s.passed)
+        g.roles.pop()
+        g.roles[-1].permissions.administrator = True
+        await self.s.review(self.i, "상위", publish=True)
+        self.assertEqual(g.get_channel.return_value.send.await_count, 2)
+        g.fetch_member.return_value.add_roles.assert_not_awaited()
+
+    async def test_origin_only_on_qualified_manual_approval(self):
+        await self.s.review(self.i, "오리진", publish=True)
+        g = self.i.guild
+        member = g.fetch_member.return_value
+        member.add_roles.assert_not_awaited()
+        async with AcademyBot(self.s, self.rp) as bot:
+            bot.get_channel = lambda _: self.i.channel
+            payload = NS(
+                message_id=100,
+                channel_id=100,
+                guild_id=1,
+                emoji=CHECK,
+                member=NS(id=20, bot=False),
+            )
+            self.i.channel.permissions_for.return_value = discord.Permissions.none()
+            await bot.on_raw_reaction_add(payload)
+            member.add_roles.assert_not_awaited()
+            self.i.channel.permissions_for.return_value = discord.Permissions(
+                manage_threads=True
+            )
+            g.get_channel.return_value.permissions_for.return_value = (
+                discord.Permissions(view_channel=True)
+            )
+            await bot.on_raw_reaction_add(payload)
+            await bot.on_raw_reaction_add(payload)
+            member.add_roles.assert_awaited_once()
+            self.assertEqual(
+                {r.id for r in member.add_roles.await_args.args}, {101, 102, 103}
+            )
 
     async def test_reject_then_pass_edited(self):
         old, new = post("이름: 별\n학년: 2", True), post("이름: 별\n2학년 1반", edited="v2")

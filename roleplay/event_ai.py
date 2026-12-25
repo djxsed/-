@@ -60,8 +60,11 @@ def enum(values):
     return {"type": "string", "enum": list(values)}
 
 
-def many(item, minimum, maximum):
-    return {"type": "array", "items": item, "minItems": minimum, "maxItems": maximum}
+def many(item, minimum=0, maximum=None):
+    schema = {"type": "array", "items": item, "minItems": minimum}
+    if maximum is not None:
+        schema["maxItems"] = maximum
+    return schema
 
 
 def clip(text, n):
@@ -72,7 +75,30 @@ def clip(text, n):
     return data[: (n - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
 
 
-def clean(text, n=1000):
+def pages(text, limit=1820):
+    """긴 지문을 문단 우선으로 나눈다. 구분자나 서로게이트 쌍을 잃지 않는다."""
+    chunk, units = [], 0
+    for line in text.splitlines(keepends=True):
+        size = len(line.encode("utf-16-le")) // 2
+        if units + size > limit and chunk:
+            yield "".join(chunk)
+            chunk, units = [], 0
+        if size > limit:
+            for char in line:
+                width = 1 + (ord(char) > 65535)
+                if units + width > limit:
+                    yield "".join(chunk)
+                    chunk, units = [], 0
+                chunk.append(char)
+                units += width
+        else:
+            chunk.append(line)
+            units += size
+    if chunk:
+        yield "".join(chunk)
+
+
+def clean(text, n=None):
     # 강조 표기는 남기되 외부 링크나 실제 멘션은 코드에서만 추가한다.
     value = re.sub(
         r"(?:https?://|www\.|discord\.gg/)\S+", "", text, flags=re.IGNORECASE
@@ -81,13 +107,14 @@ def clean(text, n=1000):
     value = value.replace("@", "＠").replace("\x00", "").replace("`", "ˋ")
     value = value.replace("\r\n", "\n").replace("\r", "\n")
     value = re.sub(r"[\x01-\x08\x0b-\x1f\u202a-\u202e\u2066-\u2069]", "", value)
-    return clip("\n".join(s.strip() for s in value.splitlines() if s.strip()), n)
+    result = "\n".join(s.strip() for s in value.splitlines() if s.strip())
+    return clip(result, n) if n else result
 
 
-def field_text(value, n):
+def field_text(value):
     value = value.strip()
-    if not value or len(value) > n or "\0" in value:
-        raise Notice(f"빈 항목이 있거나 길이를 초과했어요. 해당 항목은 {n}자까지예요.")
+    if not value or "\0" in value:
+        raise Notice("공백이나 잘못된 문자가 있어요. 내용을 다시 입력해 주세요.")
     return value
 
 
@@ -127,11 +154,14 @@ def ranges(text):
         )
     values = []
     for item in items:
-        if not re.fullmatch(r"\d{1,3}(-\d{1,3})?", item):
+        if not re.fullmatch(r"[0-9]+(-[0-9]+)?", item):
             raise Notice("분 단위로 `3-7,5-9,10-15` 또는 `5,8,12`처럼 입력해 주세요.")
-        parts = [int(x) for x in item.split("-")]
-        if not 1 <= parts[0] <= parts[-1] <= 120:
-            raise Notice("각 시간은 1~120분, 최솟값부터 적어 주세요.")
+        try:
+            parts = [int(x) for x in item.split("-")]
+        except ValueError:
+            raise Notice("시간을 분 단위의 정수로 입력해 주세요.") from None
+        if not 1 <= parts[0] <= parts[-1]:
+            raise Notice("각 시간은 1분 이상, 최솟값부터 적어 주세요.")
         values.append((parts[0], parts[-1]))
     return values
 
@@ -143,11 +173,11 @@ def minutes(timers, pace, suggestion):
 
 def valid_name(text):
     name = text.strip()
-    if not re.fullmatch(r"[가-힣A-Za-z0-9ぁ-ヿ一-龥 .·_-]{1,32}", name) or re.search(
+    if not re.fullmatch(r"[가-힣A-Za-z0-9ぁ-ヿ一-龥 .·_-]{1,80}", name) or re.search(
         "discord|clyde|everyone|here", name, re.IGNORECASE
     ):
         raise Notice(
-            "주연 이름은 1~32자로 한글, 영문, 숫자, 일본어, 한자, 띄어쓰기와 .·_-만 써 주세요."
+            "웹훅으로 표시할 주연 이름은 1~80자로 한글, 영문, 숫자, 일본어, 한자, 띄어쓰기와 .·_-만 써 주세요."
         )
     return name
 
@@ -194,11 +224,9 @@ def cast_of(text, previous=None):
         old = previous.get(name, {})
         info = parts[1] if len(parts) > 1 else old.get("info", "")
         url = parts[2] if len(parts) > 2 else old.get("url", "")
-        if len(info) > 450:
-            raise Notice("주연 한 명의 설정은 450자까지 적어 주세요.")
         actors[name] = {"info": info, "url": image_url(url) if url != "-" else ""}
-    if not 1 <= len(actors) <= 12:
-        raise Notice("주연은 1~12명까지예요. 엑스트라는 기타 설정에 적어 주세요.")
+    if not actors:
+        raise Notice("주연 이름을 적어 주세요. 예시 · 가람, 정호")
     return actors
 
 
@@ -257,8 +285,8 @@ SUMMARY = obj(summary=STR, weekend=INT, reason=STR, complete=BOOL)
 COMPRESS = obj(record=STR)
 TURN = obj(
     narration=STR,
-    roles=many(obj(name=STR, action=STR, speech=STR), 0, 12),
-    extras=many(obj(name=STR, body=STR), 0, 8),
+    roles=many(obj(name=STR, action=STR, speech=STR)),
+    extras=many(obj(name=STR, body=STR)),
     note=STR,
     pace=enum(PACE),
     minutes=INT,
@@ -269,12 +297,10 @@ TURN = obj(
     branches=many(
         obj(
             place=STR,
-            leads=many(STR, 0, 12),
+            leads=many(STR),
             intro=STR,
             picture=enum(["없음", *PLACES]),
         ),
-        0,
-        5,
     ),
 )
 
@@ -282,7 +308,7 @@ DIRECT = """이벤트의 한 장소만 진행한다. 다른 장소의 소식은 
 이번_지문은 같은 접수 구간의 시간순 댓글이다. 화자 표지별로 행동, 위치, 부상과 대상을 구별한다. 같은 이름이라도 표지가 다르면 별개다.
 참여자마다 시도한 행동을 인과적으로 다룬다. 플레이어의 대사·감정·다음 행동이나 승패를 대신 결정하지 않는다. 예정된 반전과 비공개 설정은 제때 드러낸다.
 첫 장면이면 바로 참여할 수 있는 사건과 선택지를 보여 준다. 중간 진입도 가능하게 한다.
-narration은 배경과 상황 위주의 2~5문장이다. roles에는 이 장소에 배정된 주연 중 실제로 행동하는 사람만 이름 그대로, 등장 순서대로 쓴다.
+narration은 배경과 상황을 다룬다. 지문 분량은 운영진의 설정과 장면의 필요에 맞춘다. roles에는 이 장소에 배정된 주연 중 실제로 행동하는 사람만 이름 그대로, 등장 순서대로 쓴다.
 각각 action에 구체적인 움직임과 상대에 대한 반응을, speech에 발화만 적는다. 침묵은 빈 문자열이다. 주연이 배정된 첫 장면에는 최소 한 명의 연기를 포함한다. 주연에 이름표를 붙이지 않는다. 주연의 대사와 행동은 narration이나 extras에 섞지 않는다.
 extras는 엑스트라·잡몹 전용으로 짧게 모은다. 강조는 짧은 **핵심어**에만 사용한다. note는 현재까지 인물별 지식, 직전 선택, 갈등, 소지품과 미해결 고리를 포함한 누적 기록 450자 이내다.
 pace와 minutes는 다음 지문의 예상 난도와 설정 범위에 맞춘다. 휴식은 짧은 대화, 일반은 기술·전투, 대형은 긴 지문이다.
@@ -482,6 +508,8 @@ class Director:
                 else 0,
             }
         )
+        if e.writing:
+            data["운영진_지문분량과_서술방식"] = e.writing
         out = await self.ask(
             e.model,
             e.world,
@@ -489,7 +517,7 @@ class Director:
             DIRECT + (ROUTE_RULES if catalog else ""),
             data,
             routed(TURN, catalog),
-            4800 if len(r.leads) > 4 else 3300,
+            e.output_tokens or (4800 if len(r.leads) > 4 else 3300),
         )
         for move in out["branches"]:
             resolve_code(move, catalog)
@@ -501,7 +529,12 @@ class Director:
         return out
 
     async def summarize(self, e, slots):
-        data = context(e)
+        # 공개 줄거리를 만들 때는 미공개 스토리와 캐릭터 설정을 전송하지 않는다.
+        data = {
+            k: v
+            for k, v in context(e).items()
+            if k in ("제목", "회차", "지난_회차", "각_장소")
+        }
         data.update(
             {
                 "후보": {
@@ -513,10 +546,11 @@ class Director:
         )
         return await self.ask(
             e.model,
-            e.world,
+            "",
             "summary",
-            "각 장소의 실제 기록만으로 이번 회차 요약과 이어질 인물들의 위치·관계·미해결 단서를 800자 이내로 작성한다. "
-            "이전 이야기도 누적해 꼭 필요한 사실을 유지한다. 완결이 자연스러우면 complete=true로 제안한다. "
+            "summary는 서버에 게시할 한국어 줄거리다. 이번 회차에 실제로 드러난 사건과 인물의 선택, 결과, 남은 갈등을 자연스러운 문단으로 쓴다. "
+            "미공개 설정이나 다음 화 계획, 운영 사유, 내부 화자 표지, 이용자 계정 정보는 절대 넣지 않는다. "
+            "이어지는 회차에 꼭 필요한 공개 사실을 유지한다. 완결이 자연스러우면 complete=true로 제안한다. "
             "다음 회차를 한다면 어울리는 다음 주말 후보 번호를 weekend에 정수로 고르고 짧은 이유를 적는다.",
             data,
             SUMMARY,
