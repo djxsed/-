@@ -311,7 +311,7 @@ class Scene:
                 raise ValueError("line count")
             words = "\n".join('"' + line(x) + '"' for x in block["say"])
             moves = "\n".join("-# " + line(x) for x in block["act"])
-            blocks.append(f"[{a.name}]\n" + "\n\n".join(filter(None, (words, moves))))
+            blocks.append(f"### **[{a.name}]**\n" + "\n\n".join(filter(None, (words, moves))))
         answer = "\n\n".join(blocks)
         if not isinstance(data["note"], str):
             raise TypeError("invalid form")
@@ -362,8 +362,8 @@ def answer_pages(answer):
         return [answer]
     pages = []
     current = ""
-    # render()의 본문 각 줄은 따옴표나 -# 로 시작한다. 이름표만 [ 로 시작한다.
-    for block in re.split(r"\n\n(?=\[)", answer):
+    # 본문 각 줄은 따옴표나 -# 로 시작한다. 이름표에서만 페이지를 나눈다.
+    for block in re.split(r"\n\n(?=### \*\*\[|\[)", answer):
         combined = current + "\n\n" + block if current else block
         if fits(combined):
             current = combined

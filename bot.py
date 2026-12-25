@@ -13,6 +13,7 @@ from discord import app_commands
 
 from ai import AI, Notice
 from roleplay.commands import Roleplay
+from roleplay.events import Events
 from roleplay.settings import Options
 from rules import TIERS, Rules
 from service import NO_PINGS, Config, Service, author_comment
@@ -126,6 +127,7 @@ class AcademyBot(discord.Client):
         )(self.ask)
         self.rp = rp
         rp.install(self.tree, self.server)
+        self.events = Events(self)
         self.tree.error(self.report_error)
 
     async def on_thread_delete(self, thread):
@@ -137,6 +139,7 @@ class AcademyBot(discord.Client):
             await self.on_thread_delete(after)
 
     async def setup_hook(self):
+        await self.events.open()
         await self.tree.sync(guild=self.server)
         log.info(
             "명령어 등록 완료 · 무료 %s · 지갑 %s · GPT %d종 · NPC 포럼 %d개",
@@ -148,6 +151,7 @@ class AcademyBot(discord.Client):
 
     async def on_ready(self):
         self.connected = True
+        self.events.ready()
         log.info("디스코드 연결 완료 · 단체 역극 및 웹훅 지원 · /무료진단 사용 가능")
         cfg = self.service.cfg
         for name, cid, expected in (
@@ -328,6 +332,7 @@ async def main():
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
                 await bot.start(cfg.token)
             finally:
+                await bot.events.close()
                 await runner.cleanup()
                 await rp.close()
 
