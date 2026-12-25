@@ -99,6 +99,8 @@ class Event:
     public_text: str = ""
     writing: str = ""
     output_tokens: int = 0
+    # 작성 도중 재시작해도 마지막 저장분을 유지하고 승인 버튼을 숨긴다.
+    composing: bool = False
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)

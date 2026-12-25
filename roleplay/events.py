@@ -52,6 +52,17 @@ from .event_routes import (
 )
 from .event_routes import key as place_key
 from .event_store import now
+from .event_writing import (
+    FIELDS,
+    Part,
+    manuscript,
+    missing,
+    read_text,
+    show_writer,
+    size,
+    text_parts,
+    writable,
+)
 from .providers import FREE_MODEL
 from .rates import MODELS
 
@@ -106,12 +117,11 @@ def price(mid):
 def actions(e):
     items = []
     if e.state == "draft":
-        items.extend(
-            [
-                ("accept", "모집 승인" if e.kind == STANDARD else "미니 승인"),
-                ("reject", "거절"),
-            ]
-        )
+        if not e.composing and not missing(e):
+            items.append(("accept", "모집 승인" if e.kind == STANDARD else "미니 승인"))
+        if e.kind == STANDARD:
+            items.append(("write", "항목별 작성"))
+        items.append(("reject", "거절"))
     elif e.state == "waiting":
         items.extend([("next", f"{e.episode + 1}화 일정 확정"), ("close", "완결 확정")])
     elif e.state in ("scheduled", "posting", "missed"):
@@ -179,6 +189,7 @@ class Editor(discord.ui.Modal):
             timeout=600,
         )
         self.eid, self.rev, self.dater = e.eid, e.version, dater
+        self.keep = set()
         if dater:
             from datetime import datetime
 
@@ -200,13 +211,6 @@ class Editor(discord.ui.Modal):
         else:
             # URL은 노출하지 않고 기존 이름의 프로필을 그대로 이어 간다.
             actors = "\n".join(name + "|" + v["info"] for name, v in e.cast.items())
-            if any(
-                len(v.encode("utf-16-le")) > 8000
-                for v in (e.title, e.brief, actors, e.plot, e.extra)
-            ):
-                raise Notice(
-                    "수정 창은 항목당 4,000자까지예요. 긴 내용은 /이벤트 장문, 개별 수정은 `/이벤트 수정` 또는 `/이벤트 프로필`을 사용해 주세요."
-                )
             for label, value in [
                 ("제목", e.title),
                 ("모집용 소개", e.brief),
@@ -214,12 +218,24 @@ class Editor(discord.ui.Modal):
                 ("큰 스토리", e.plot),
                 ("기타 설정", e.extra),
             ]:
+                keep = len(value.encode("utf-16-le")) > 8000 or (
+                    label.startswith("주연")
+                    and any(
+                        any(c in entry["info"] for c in "\n;；|")
+                        for entry in e.cast.values()
+                    )
+                )
+                if keep:
+                    self.keep.add(len(self.children))
                 self.add_item(
                     discord.ui.TextInput(
-                        label=label,
-                        default=value,
+                        label=label + (" · 비우면 유지" if keep else ""),
+                        default=None if keep else value,
+                        placeholder=f"기존 {len(value):,}자 보존 · 전체 교체 시에만 입력"
+                        if keep
+                        else None,
                         max_length=4000,
-                        required=label != "기타 설정",
+                        required=not keep and label != "기타 설정" and not e.composing,
                         style=discord.TextStyle.paragraph
                         if label != "제목"
                         else discord.TextStyle.short,
@@ -235,9 +251,15 @@ class Editor(discord.ui.Modal):
             if self.dater
             else ["제목", "소개", "등장인물", "스토리", "기타"]
         )
-        await engine.edit(
-            i, self.eid, self.rev, dict(zip(keys, [x.value for x in self.children]))
-        )
+        changes = {
+            key: control.value
+            for idx, (key, control) in enumerate(zip(keys, self.children))
+            if (idx not in self.keep or control.value.strip())
+            and (self.dater or control.value != (control.default or ""))
+        }
+        if not changes:
+            return await engine.ok(i, "변경할 내용이 없어 기존 원고를 유지했어요.")
+        await engine.edit(i, self.eid, self.rev, changes)
 
     async def on_error(self, i, error):
         await fail(i, error)
@@ -273,7 +295,7 @@ class Events(Engine):
             ),
             (
                 "장문",
-                "관리자 · 긴 스토리·세계관·주연 명단 등을 UTF-8 텍스트 파일로 교체",
+                "관리자 · 번호만 고르면 단계별 작성 재개 · 내용 또는 txt 파일로 이어쓰기와 교체",
                 self.long_settings,
             ),
             ("찾기", "제목·주연·상태로 이벤트 번호 검색 · 완결과 취소 포함", self.find),
@@ -304,7 +326,7 @@ class Events(Engine):
             ),
             (
                 "스탠다드",
-                "관리자 · 모집 소개와 시작·종료 일정을 지정하고 검토판을 올려요",
+                "관리자 · 제목만 입력해 초안부터 저장하거나 긴 원고를 txt 파일로 등록",
                 self.standard,
             ),
             (
@@ -415,7 +437,8 @@ class Events(Engine):
         )
 
     async def show(self, e, channel):
-        when = schedule(e)
+        when = "일정 미입력" if e.kind == STANDARD and not e.start else schedule(e)
+        forum_label = f"<#{e.forum}>" if e.forum else "포럼 미지정"
         if e.state == "waiting":
             when = (
                 f"**{e.episode + 1}화 제안** · " + when + "\n" + clean(e.proposal, 220)
@@ -427,13 +450,23 @@ class Events(Engine):
         cast = " · ".join(n + (" 📷" if v["url"] else "") for n, v in e.cast.items())
         parts = [
             f"## {e.kind} #{e.eid} · {plain(e.title, 74)}",
-            f"**{NAMES[e.state]}** · {e.episode}화 · {price(e.model)}",
+            f"**{'작성 중' if e.composing and e.state == 'draft' else NAMES[e.state]}** · {e.episode}화 · {price(e.model)}",
             when,
-            f"<#{e.forum}> · <#{e.news}> · 알림 <@&{e.notify}> · {plain(e.place, 64)}",
+            f"{forum_label} · <#{e.news}> · 알림 <@&{e.notify}> · {plain(e.place, 64) or '장소 미입력'}",
             f"**주연** {clip(cast, 250)}\n**유동성** {e.freedom} · **접수(분)** {clip(e.timers, 110)} · 최대 {e.cap}곳",
             f"**모집 소개** {clean(e.brief, 220)}",
             f"**장소 사진** {e.picture}",
         ]
+        if e.state == "draft" and e.composing:
+            parts.append(
+                "**원고** · "
+                + (
+                    "남은 필수 항목 " + " → ".join(missing(e))
+                    if missing(e)
+                    else "필수 항목 입력 완료"
+                )
+                + f"\n`/이벤트 장문`에서 번호 {e.eid}로 이어 쓰고 **제작 완료**를 눌러 주세요."
+            )
         if e.writing or e.output_tokens:
             parts.append(
                 f"**지문** {clean(e.writing, 150) or '장면에 맞게'} · 출력 토큰 {e.output_tokens or '기본'}"
@@ -488,6 +521,7 @@ class Events(Engine):
             parts.append("**공지 또는 진행 오류** · `/이벤트 재시도`")
         if (
             e.state == "draft"
+            and not e.composing
             and e.picture in PLACES
             and self.auto_photos
             and not any(x["tag"] == e.picture for x in self.api.photos.values())
@@ -531,6 +565,8 @@ class Events(Engine):
         포럼해제="기존 기본 포럼을 해제할 때만 켜세요. 생략한 설정은 유지돼요.",
         모델="기본 무료. 유료는 운영자 부담",
         세계관="기본 npc.txt에 추가할 서버 설정 · - 입력 시 삭제",
+        세계관파일="서버 기본 세계관용 UTF-8 txt 파일 · 세계관 칸과 하나만 사용",
+        세계관추가="기존 기본 세계관 끝에 덧붙여요. 생략하면 교체",
     )
     async def setup(
         self,
@@ -549,6 +585,8 @@ class Events(Engine):
         세계관: str | None = None,
         자동사진: bool | None = None,
         포럼해제: bool = False,
+        세계관파일: discord.Attachment | None = None,
+        세계관추가: bool = False,
     ):
         cfg, rev = await self.guard(i, configure=True)
         if not cfg and not (관리역할 and 알림역할 and 공지):
@@ -607,6 +645,14 @@ class Events(Engine):
         if 포럼:
             self.api.forum(포럼.id, main=True)
         await i.response.defer(thinking=True, ephemeral=False)
+        if 세계관파일:
+            if 세계관 is not None:
+                raise Notice("세계관과 세계관파일 중 하나를 선택하세요.")
+            세계관 = await read_text(세계관파일, i.guild)
+        if 세계관추가:
+            if not 세계관 or 세계관.strip() == "-":
+                raise Notice("추가할 세계관 또는 세계관파일을 선택하세요.")
+            세계관 = "\n".join(filter(None, [cfg.get("world", ""), field_text(세계관)]))
         cfg.update(
             manager=ids[0],
             managers=ids,
@@ -867,8 +913,11 @@ class Events(Engine):
         )
 
     @ac.describe(
-        시작="한국 시간 YYYY-MM-DD HH:MM",
+        시작="한국 시간 YYYY-MM-DD HH:MM · 나중에 정하려면 시작과 종료 모두 생략",
         종료="한국 시간 YYYY-MM-DD HH:MM · 다음 날도 가능",
+        원고="UTF-8 txt · 일반 글은 스토리로, [소개] [등장인물] [스토리] 등의 제목은 각 항목으로",
+        나눠쓰기="필수 항목을 모두 넣어도 단계별 작성을 계속할 때 켜세요",
+        세계관="이 이벤트에만 쓸 세계관 · 생략하면 서버 기본값",
         지문분량="장면별 분량이나 서술 방식 · 예시 행동은 자세히, 대사는 짧게",
         출력토큰="모델에 요청할 한 턴의 최대 토큰 수 · 생략하면 기본값, 유료 모델은 비용 주의",
         제목="모집 공지와 기록에 표시할 사건 이름",
@@ -889,12 +938,12 @@ class Events(Engine):
         self,
         i: discord.Interaction,
         제목: str,
-        소개: str,
-        시작: str,
-        종료: str,
-        장소: str,
-        등장인물: str,
-        스토리: str,
+        소개: str | None = None,
+        시작: str | None = None,
+        종료: str | None = None,
+        장소: str | None = None,
+        등장인물: str | None = None,
+        스토리: str | None = None,
         기타: str = "",
         유동성: Freedom = "중",
         모델: Model | None = None,
@@ -904,44 +953,101 @@ class Events(Engine):
         사진: str = "자동",
         지문분량: str = "",
         출력토큰: ac.Range[int, 1, None] | None = None,
+        원고: discord.Attachment | None = None,
+        나눠쓰기: bool = False,
+        세계관: str | None = None,
     ):
         cfg, _ = await self.guard(i, admin=True)
-        start, end = clock(시작), clock(종료)
-        dates(start, end, now())
+        await i.response.defer(thinking=True, ephemeral=True)
+        fields = {
+            "소개": 소개,
+            "시작": 시작,
+            "종료": 종료,
+            "장소": 장소,
+            "등장인물": 등장인물,
+            "스토리": 스토리,
+            "기타": 기타,
+            "지문분량": 지문분량,
+            "세계관": 세계관,
+        }
+        if 원고:
+            for key, value in manuscript(await read_text(원고, i.guild)).items():
+                if fields.get(key):
+                    raise Notice(
+                        f"{key} 항목이 입력칸과 파일에 모두 있어요. 한쪽만 남겨 주세요."
+                    )
+                fields[key] = value
+        if bool(fields["시작"]) != bool(fields["종료"]):
+            raise Notice(
+                "시작·종료를 함께 적거나 둘 다 생략하고 나중에 일정 버튼으로 정해 주세요."
+            )
+        start = end = 0
+        if fields["시작"]:
+            start, end = clock(fields["시작"]), clock(fields["종료"])
+            dates(start, end, now())
         ranges(접수시간)
-        if not place_key(장소):
+        place = fields["장소"] or ""
+        if place and not place_key(place):
             raise Notice("장소 이름에 문자나 숫자를 포함해 주세요.")
-        await i.response.defer(thinking=True, ephemeral=False)
-        fid = (
-            포럼.id
-            if 포럼
-            else await self.api.primary_forum(장소, cfg.get("forum", 0), cfg["notify"])
+        fid = 포럼.id if 포럼 else cfg.get("forum", 0)
+        if place and not 포럼:
+            fid = await self.api.primary_forum(place, fid, cfg["notify"])
+        composing = 나눠쓰기 or not all(
+            (start, place, fields["소개"], fields["스토리"], fields["등장인물"])
         )
         e = new_event(
             cfg,
             STANDARD,
             title=제목,
-            brief=소개,
-            plot=스토리,
-            cast=cast_of(등장인물),
-            place=장소,
+            brief=fields["소개"] or "",
+            plot=fields["스토리"] or "",
+            cast=cast_of(fields["등장인물"]) if fields["등장인물"] else {},
+            place=place,
             model=choose(self.rp, 모델 or cfg["model"]),
             forum=fid,
-            extra=기타,
+            extra=fields["기타"],
             freedom=유동성,
             timers=접수시간,
             start=start,
             end=end,
             cap=장소수,
-            writing=지문분량.strip(),
+            writing=fields["지문분량"].strip(),
             output_tokens=출력토큰 or 0,
-            picture=backdrop(장소, 사진),
+            picture=backdrop(place, 사진) if place else 사진,
+            composing=composing,
         )
-        self.api.targets(e)
+        if fields["세계관"] is not None:
+            e.world = fields["세계관"]
+        if fid:
+            self.api.targets(e)
         eid = await self.db.create(e)
+        if composing:
+            return await show_writer(i, e)
         await self.ok(
             i,
-            f"스탠다드 **#{eid}** 초안을 저장했어요. 아래 검토판에서 **모집 승인**을 누르면 공개돼요.",
+            f"스탠다드 **#{eid}** 초안을 저장했어요. 관리실 검토판에서 **모집 승인**을 눌러야 공개돼요.",
+        )
+
+    async def finish_writing(self, i, eid, rev):
+        await self.guard(i, admin=True)
+        async with self.db.claim(eid) as (e, save):
+            if e.version != rev or e.state != "draft" or e.kind != STANDARD:
+                raise Notice(
+                    "이미 처리한 초안이에요. /이벤트 장문에서 최신 초안을 다시 여세요."
+                )
+            if todo := missing(e):
+                raise Notice(
+                    "아직 작성하지 않은 필수 항목이 있어요. " + " · ".join(todo)
+                )
+            dates(e.start, e.end, now())
+            self.api.targets(e)
+            choose(self.rp, e.model)
+            e.composing = False
+            e.change()
+            await save()
+        await self.ok(
+            i,
+            f"**이벤트 #{eid} 제작 완료** · 관리실에 검토판을 올릴게요. **모집 승인**을 눌러야 공개돼요.",
         )
 
     async def request_mini(self, i: discord.Interaction):
@@ -956,6 +1062,10 @@ class Events(Engine):
     async def click(self, i, eid, rev, action):
         await self.guard(i)
         e = await self.db.get(eid)
+        if action == "write" and e.kind == STANDARD and e.state == "draft":
+            await self.guard(i, admin=True)
+            await i.response.defer(thinking=True, ephemeral=True)
+            return await show_writer(i, e)
         if e.version != rev or action not in dict(actions(e)):
             raise Notice(
                 "이미 처리되었거나 이전 버튼이에요. `/이벤트 현황`에서 최신 버튼을 열어 주세요."
@@ -969,6 +1079,8 @@ class Events(Engine):
             if e.version != rev or action not in dict(actions(e)):
                 raise Notice("이미 처리된 이벤트 버튼이에요.")
             if action in ("accept", "next"):
+                if e.kind == STANDARD and (e.composing or missing(e)):
+                    raise Notice("필수 항목을 채운 뒤 제작 완료를 눌러 주세요.")
                 choose(self.rp, e.model)
                 self.api.targets(e)
                 if not e.start and e.kind == MINI:
@@ -1016,7 +1128,7 @@ class Events(Engine):
             text = "## 이벤트 관리실\n" + self.describe(cfg)
             text += "\n\n" + (
                 "\n".join(
-                    f"**#{e.eid}** {e.kind} · {NAMES[e.state]} · {plain(e.title, 70)}"
+                    f"**#{e.eid}** {e.kind} · {'작성 중' if e.composing and e.state == 'draft' else NAMES[e.state]} · {plain(e.title, 70)}"
                     for e in active
                 )
                 or "진행 중인 이벤트가 없어요."
@@ -1043,14 +1155,17 @@ class Events(Engine):
                 continue
             # 대형 설정은 관리실을 수십 메시지로 채우지 않고 텍스트 파일로 표시한다.
             if len(body) > 5000 and i.channel.permissions_for(i.guild.me).attach_files:
-                await i.channel.send(
-                    f"**{title}** · {len(body):,}자",
-                    file=discord.File(
-                        io.BytesIO(body.encode("utf-8")),
-                        filename=f"event_{번호}_{title.replace(' ', '_')}.txt",
-                    ),
-                    allowed_mentions=NO_PINGS,
-                )
+                for pos, chunk in enumerate(
+                    text_parts(body, i.guild.filesize_limit), 1
+                ):
+                    await i.channel.send(
+                        f"**{title}** · 총 {len(body):,}자 · 파일 {pos}",
+                        file=discord.File(
+                            io.BytesIO(chunk),
+                            filename=f"event_{번호}_{title.replace(' ', '_')}_{pos:03d}.txt",
+                        ),
+                        allowed_mentions=NO_PINGS,
+                    )
             else:
                 for part in pages(clean(body)):
                     await i.channel.send(
@@ -1111,36 +1226,65 @@ class Events(Engine):
         await self.edit(i, 번호, None, opts)
 
     @ac.describe(
-        번호="교체할 이벤트 번호",
-        항목="선택한 항목 전체를 파일 내용으로 교체해요",
-        파일="UTF-8 .txt 파일 · 주연 명단은 한 줄에 한 명씩 이름|설명|사진주소",
+        번호="스탠다드 초안은 번호만 고르면 마지막 저장 지점에서 재개해요",
+        항목="항목만 고르면 입력창을 열어요 · 인물설정은 주연 한 명의 상세 설명",
+        파일="UTF-8 txt · 기본 교체, 뒤에 붙이려면 방식에서 이어쓰기 선택",
+        내용="짧은 글을 바로 추가해요 · 기본 이어쓰기, 파일과 동시 사용 불가",
+        방식="이어쓰기는 새 문단 추가 · 교체는 해당 항목 전체를 바꿔요",
+        이름="인물설정에 파일 또는 내용을 넣을 때 등록한 주연 이름",
     )
     async def long_settings(
         self,
         i: discord.Interaction,
         번호: Number,
-        항목: Literal["스토리", "기타", "세계관", "등장인물", "지문분량"],
-        파일: discord.Attachment,
+        항목: Literal[
+            "소개", "스토리", "기타", "세계관", "등장인물", "지문분량", "인물설정"
+        ]
+        | None = None,
+        파일: discord.Attachment | None = None,
+        내용: str | None = None,
+        방식: Literal["이어쓰기", "교체"] | None = None,
+        이름: str | None = None,
     ):
         await self.guard(i, admin=True)
-        await i.response.defer(thinking=True, ephemeral=False)
-        if (
-            not 파일.filename.lower().endswith(".txt")
-            or 파일.size > i.guild.filesize_limit
-        ):
+        if 파일 and 내용 is not None:
+            raise Notice("파일과 내용 중 하나만 선택하세요.")
+        if not 항목 and (파일 or 내용 is not None or 방식 or 이름):
+            raise Notice("저장할 항목을 함께 선택해 주세요.")
+        if 이름 and (항목 != "인물설정" or not 파일 and 내용 is None):
             raise Notice(
-                "서버에 첨부할 수 있는 UTF-8 텍스트 파일(.txt)을 선택해 주세요."
+                "이름은 인물설정과 파일 또는 내용을 함께 넣을 때 사용해요. 팝업에서는 이름을 직접 입력하세요."
             )
+        popup = 항목 and not 파일 and 내용 is None
+        if not popup:
+            await i.response.defer(thinking=True, ephemeral=True)
         e = await self.db.get(번호)
-        try:
-            value = field_text((await 파일.read()).decode("utf-8-sig"))
-        except UnicodeDecodeError:
-            raise Notice(
-                "메모장에서 다른 이름으로 저장 → 인코딩 UTF-8을 선택해 주세요."
-            ) from None
-        await self.edit(i, 번호, e.version, {항목: value})
+        writable(e)
+        if not 항목:
+            if e.kind != STANDARD or e.state != "draft":
+                raise Notice(
+                    "단계별 제작은 스탠다드 초안에서 사용해요. 이 이벤트는 번호와 항목을 함께 고르면 장문을 쓸 수 있어요."
+                )
+            return await show_writer(i, e)
+        append = 방식 == "이어쓰기" if 방식 else not 파일
+        if popup:
+            return await i.response.send_modal(Part(e, 항목, append))
+        value = await read_text(파일, i.guild) if 파일 else field_text(내용)
+        if 항목 == "인물설정":
+            if not 이름:
+                raise Notice("인물설정을 추가할 주연 이름을 입력해 주세요.")
+            value = (이름, value)
+        await self.edit(
+            i,
+            번호,
+            e.version,
+            {항목: value},
+            append=append,
+            writing=항목 if e.composing else "",
+            long_field=항목,
+        )
 
-    async def edit(self, i, eid, rev, opts):
+    async def edit(self, i, eid, rev, opts, *, append=False, writing="", long_field=""):
         if not opts:
             raise Notice("변경할 항목을 하나 이상 지정해 주세요.")
         async with self.db.claim(eid) as (e, save):
@@ -1148,8 +1292,13 @@ class Events(Engine):
                 raise Notice(
                     "다른 운영진이 수정했어요. 최신 검토판을 다시 열어 주세요."
                 )
-            if e.state in ("closed", "rejected", "finishing"):
-                raise Notice("종료 또는 요약 중인 이벤트예요.")
+            writable(e)
+            if e.composing:
+                await self.guard(i, admin=True)
+            if append:
+                for label, attr in FIELDS.items():
+                    if label in opts and (previous := getattr(e, attr)):
+                        opts[label] = previous + "\n" + opts[label]
             timing = "시작" in opts or "종료" in opts
             if (
                 (e.kind == STANDARD and timing)
@@ -1203,7 +1352,10 @@ class Events(Engine):
                     e.routes.pop(old, None)
                 elif new != old and not e.rooms:
                     e.routes.pop(old, None)
-                    e.forum = self.api.infer(name, e.forum, e.notify, main=True)
+                    if not old and not e.forum:
+                        e.forum = await self.api.primary_forum(name, 0, e.notify)
+                    else:
+                        e.forum = self.api.infer(name, e.forum, e.notify, main=True)
                 if e.rooms:
                     e.rooms[0].place = name
                     if old in e.routes:
@@ -1211,6 +1363,8 @@ class Events(Engine):
                 else:
                     self.api.targets(e)
                 e.place = name
+                if e.picture == "자동":
+                    e.picture = backdrop(name, "자동")
             if "모델" in opts:
                 e.model = choose(self.rp, opts["모델"])
             if "접수시간" in opts:
@@ -1223,7 +1377,23 @@ class Events(Engine):
                     )
                 e.cap = opts["장소수"]
             if "등장인물" in opts:
-                apply_cast(e, cast_of(opts["등장인물"], e.cast))
+                new = cast_of(opts["등장인물"], e.cast)
+                if append:
+                    if new.keys() & e.cast.keys():
+                        raise Notice(
+                            "이미 등록한 주연이 있어요. 설명을 덧붙이려면 인물설정을 선택해 주세요. 명단은 그대로 유지했어요."
+                        )
+                    new = {**e.cast, **new}
+                apply_cast(e, new)
+            if "인물설정" in opts:
+                actor, value = opts["인물설정"]
+                name = valid_name(actor)
+                if name not in e.cast:
+                    raise Notice(
+                        "등장인물에 먼저 이름을 등록하세요. 기존 설정은 유지했어요."
+                    )
+                info = e.cast[name]["info"]
+                e.cast[name]["info"] = info + "\n" + value if append and info else value
             for label, key in (
                 ("제목", "title"),
                 ("소개", "brief"),
@@ -1233,13 +1403,25 @@ class Events(Engine):
                     v = field_text(opts[label])
                     setattr(e, key, v.replace("\n", " ") if key == "title" else v)
             if "지문분량" in opts:
-                e.writing = "" if opts["지문분량"] == "-" else opts["지문분량"].strip()
+                e.writing = (
+                    ""
+                    if opts["지문분량"] == "-" and not (writing or long_field)
+                    else opts["지문분량"].strip()
+                )
             if "출력토큰" in opts:
                 e.output_tokens = opts["출력토큰"]
             if "기타" in opts:
-                e.extra = "" if opts["기타"] == "-" else opts["기타"]
+                e.extra = (
+                    ""
+                    if opts["기타"] == "-" and not (writing or long_field)
+                    else opts["기타"]
+                )
             if "세계관" in opts:
-                e.world = "" if opts["세계관"] == "-" else opts["세계관"]
+                e.world = (
+                    ""
+                    if opts["세계관"] == "-" and not (writing or long_field)
+                    else opts["세계관"]
+                )
             if "사진" in opts:
                 if e.rooms:
                     raise Notice("장소 사진은 포스트 발행 전만 설정할 수 있어요.")
@@ -1252,8 +1434,28 @@ class Events(Engine):
                 and set(opts) & {"제목", "소개", "장소"}
             ):
                 e.announce = "설정 변경"
+            if writing and e.kind == STANDARD and e.state == "draft":
+                e.composing = True
             self.unblock(e)
+            if e.composing and e.state == "draft":
+                e.panel = False
             await save()
+        if writing and e.composing and e.state == "draft":
+            return await show_writer(i, e, writing)
+        if long_field or writing:
+            name = long_field or writing
+            amount = size(e, name)
+            if name == "인물설정":
+                amount = f"{len(e.cast[valid_name(opts[name][0])]['info']):,}자"
+            return await self.ok(
+                i,
+                f"**이벤트 #{eid} · {name}** {'이어서 저장' if append else '교체'} 완료 · 현재 {amount}",
+            )
+        if e.composing:
+            return await self.ok(
+                i,
+                f"**이벤트 #{eid}** 저장 완료 · `/이벤트 장문`에서 번호를 선택해 작성을 계속하세요.",
+            )
         await self.ok(
             i,
             f"**이벤트 #{eid}** 설정을 저장했어요. {', '.join(opts)} · {price(e.model)}\n"
@@ -1545,8 +1747,9 @@ class Events(Engine):
             "**1 · 처음 한 번**  서버 관리자가 `/이벤트 설정`에서 관리역할·알림역할·공지를 골라요. "
             "`/기록설정`에서 요약 채널, `/검사역할`에서 합격 역할을 확인하세요.\n"
             "**2 · 기획**  `/이벤트 미니`는 AI가 초안을 써요. `/이벤트 스탠다드`는 관리자가 직접 써요. "
-            "시간은 한국 기준 `2027-01-02 19:30` 형식, 등장인물은 `가람|교사;정호|학생`처럼 입력하세요.\n"
-            "입력창에 다 안 들어가면 `/이벤트 장문`에서 텍스트 파일로 바꾸세요.\n"
+            "제목만 넣어도 저장돼요. 장소·일정·소개·등장인물·스토리에 차례로 답해요.\n"
+            "긴 글은 **이어쓰기**를 반복하거나 원고에 UTF-8 txt를 올리세요. `/이벤트 장문`에서 번호만 고르면 이어서 작성할 수 있어요.\n"
+            "일정은 한국 기준 `2027-01-02 19:30`, 주연은 `가람|교사;정호|학생` 형식이에요. **제작 완료** 후 검토판에서 승인하세요.\n"
             "**3 · 모집**  `/이벤트 사진검색` → `사진관리`로 인물 없는 사진을 승인해요. "
             "`/이벤트 현황`에 번호를 넣으면 내용을 검토하고 승인·수정할 수 있어요. "
             "관리 역할이 필요하고 스탠다드 승인·일정 확정은 서버 관리자만 가능해요.\n"

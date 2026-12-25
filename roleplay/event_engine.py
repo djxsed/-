@@ -72,16 +72,23 @@ def new_event(
     extra="",
     model=None,
     forum=None,
+    composing=False,
     **kwargs,
 ):
     world(cfg["world"])
+
+    def draft_field(text):
+        return "" if composing and not text else field_text(text)
+
     return Event(
         kind=kind,
         title=field_text(title).replace("\n", " "),
-        brief=field_text(brief),
-        plot=field_text(plot),
+        brief=draft_field(brief),
+        plot=draft_field(plot),
+        composing=composing,
+        panel=not composing,
         cast=cast,
-        place=field_text(place).replace("\n", " "),
+        place=draft_field(place).replace("\n", " "),
         forum=forum or cfg["forum"],
         category=cfg.get("category") or 0,
         notify=cfg["notify"],

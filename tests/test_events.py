@@ -22,7 +22,8 @@ from roleplay.event_ai import KST, cast_of, choose, clock, minutes, ranges, week
 from roleplay.event_discord import collect, search_photos
 from roleplay.event_engine import PAUSED, event_dialogue, new_event
 from roleplay.event_store import Room
-from roleplay.events import Editor, controls
+from roleplay.event_writing import Part, Writer, manuscript, missing
+from roleplay.events import Editor, actions, controls
 from roleplay.providers import FREE_MODEL, chat_request
 from roleplay.storage import Store
 
@@ -943,8 +944,15 @@ class Records(EventCase):
         await self.en.revise(self.i, e.eid, 지문분량="행동 위주로 30줄", 출력토큰=6500)
         e = await self.db.get(e.eid)
         self.assertEqual(e.plot, body.strip())
-        with self.assertRaisesRegex(Notice, "장문"):
-            Editor(e, False)
+        editor = Editor(e, False)
+        self.assertIsNone(editor.children[3].default)
+        self.assertFalse(editor.children[3].required)
+        self.assertIn("보존", editor.children[3].placeholder)
+        editor.children[0]._value = "다른 제목"
+        await editor.on_submit(self.i)
+        edited = await self.db.get(e.eid)
+        self.assertEqual(edited.title, "다른 제목")
+        self.assertEqual(edited.plot, body.strip())
         await self.en.status(self.i, e.eid)
         self.assertTrue(any("file" in m.kw for m in self.staff.messages.values()))
         room = Room(108, "정문", ["가람"], after=8)
@@ -1032,3 +1040,299 @@ class Records(EventCase):
         await self.bot.on_raw_reaction_add(payload)
         self.assertFalse(await self.db.pending_reviews())
         i.guild.fetch_member.return_value.add_roles.assert_awaited_once()
+
+
+class LongWriting(EventCase):
+    def upload(self, text, name="원고.txt"):
+        raw = text.encode("utf-8-sig")
+        self.g.filesize_limit = 5000000
+        return NS(filename=name, size=len(raw), read=AsyncMock(return_value=raw))
+
+    def view(self):
+        response = self.i.edit_original_response.await_args.kwargs
+        self.assertIn("이벤트 #", response["content"])
+        self.assertLessEqual(len(response["content"].encode("utf-16-le")), 4000)
+        v = response["view"]
+        self.assertIsInstance(v, Writer)
+        self.assertLessEqual(len(v.to_components()), 5)
+        return v
+
+    async def submit(self, name, *values):
+        v = self.view()
+        buttons = [c for c in v.children if getattr(c, "name", None) == name]
+        if buttons:
+            await buttons[0].callback(self.i)
+        else:
+            await v.choose(self.i, name)
+        modal = self.i.response.send_modal.await_args.args[0]
+        self.assertIsInstance(modal, Part)
+        self.assertEqual(modal.name, name)
+        self.assertEqual(len(modal.children), len(values))
+        self.assertTrue(
+            all(
+                c["components"][0]["max_length"] <= 4000
+                for c in modal.to_dict()["components"]
+            )
+        )
+        for child, value in zip(modal.children, values):
+            child._value = value
+        await modal.on_submit(self.i)
+        return await self.db.get(v.eid)
+
+    async def test_required_title_and_persistent_answers(self):
+        group = self.bot.tree.get_command("이벤트", guild=self.bot.server).to_dict(
+            self.bot.tree
+        )
+        options = {
+            c["name"]: {a["name"]: a for a in c["options"]} for c in group["options"]
+        }
+        self.assertEqual(
+            [k for k, v in options["스탠다드"].items() if v["required"]], ["제목"]
+        )
+        self.assertEqual(
+            [k for k, v in options["장문"].items() if v["required"]], ["번호"]
+        )
+        self.assertEqual(
+            options["스탠다드"]["원고"]["type"],
+            discord.AppCommandOptionType.attachment.value,
+        )
+        await self.en.standard(self.i, "크리스마스의 종")
+        draft = await self.db.get(self.view().eid)
+        self.assertEqual(missing(draft), ["장소", "일정", "소개", "등장인물", "스토리"])
+        self.assertTrue(draft.composing)
+        self.assertIsNone(draft.alarm())
+        self.assertNotIn("accept", dict(actions(draft)))
+        with self.assertRaises(Notice):
+            await self.en.click(self.i, draft.eid, draft.version, "accept")
+        with self.assertRaisesRegex(Notice, "필수"):
+            await self.en.finish_writing(self.i, draft.eid, draft.version)
+        await self.submit("장소", "학교 정문")
+        await self.submit("일정", "2027-01-01 19:00", "2027-01-01 21:30")
+        await self.submit("소개", "성탄절에 들려온 종소리")
+        await self.submit("등장인물", "가람|교사|https://example.org/hero.jpg")
+        await self.submit("등장인물", "정호|학생")
+        beginning = "눈" * 4000
+        d = await self.submit("스토리", beginning)
+        self.assertEqual(missing(d), [])
+        self.assertIn(
+            "스토리 이어쓰기", [getattr(c, "label", "") for c in self.view().children]
+        )
+        self.assertNotIn("accept", dict(actions(d)))
+        await self.en.open()
+        await self.en.long_settings(self.i, d.eid)
+        blocks = [beginning] + [str(j) + "봄" * 3900 for j in range(6)]
+        for block in blocks[1:]:
+            d = await self.submit("스토리", block)
+        self.assertEqual(d.plot, "\n".join(blocks))
+        self.assertGreater(len(d.plot), 26000)
+        self.assertEqual(d.forum, self.forum.id)
+        self.assertEqual(d.end - d.start, 9000)
+        self.assertEqual(list(d.cast), ["가람", "정호"])
+        self.assertFalse(self.staff.messages)
+        self.assertFalse(self.news.messages)
+        self.rp.free._request.assert_not_called()
+        self.assertFalse(d.panel)
+        await self.view().choose(self.i, "done")
+        e = await self.run_one(d.eid)
+        self.assertIn("accept", dict(actions(e)))
+        self.assertFalse(e.composing)
+        self.assertTrue(self.staff.messages)
+        self.assertFalse(self.news.messages)
+        await self.en.click(self.i, e.eid, e.version, "accept")
+        e = await self.run_one(d.eid)
+        self.assertEqual(e.state, "scheduled")
+        self.assertTrue(self.news.messages)
+        self.assertFalse(
+            any("봄봄봄" in m.content for m in self.news.messages.values())
+        )
+        await self.en.ai.turn(e, e.rooms[0], [], False, 400)
+        self.assertEqual(self.payloads[-1]["큰_이야기"], d.plot)
+
+    async def test_large_sectioned_manuscript(self):
+        words = "장면 속 이야기🌟\n" * 7000 + "결말"
+        cast = "가람|" + "설정" * 4000 + "\n정호|학생"
+        text = (
+            "[장소]\r\n학교 정문\r\n[시작]\r\n2027-01-01 19:00\r\n[종료]\r\n2027-01-01 21:30\r\n"
+            "[소개]\n모집 문구\n[등장인물]\n"
+            + cast
+            + "\n[스토리]\n"
+            + words
+            + "\n[세계관]\n밤하늘\n[기타]\n비밀\n[지문분량]\n대사는 짧게"
+        )
+        await self.en.standard(self.i, "큰 이벤트", 원고=self.upload(text))
+        e = (await self.db.active())[0]
+        self.assertFalse(e.composing)
+        self.assertEqual(e.plot, words)
+        self.assertEqual(e.world, "밤하늘")
+        self.assertEqual(e.cast["가람"]["info"], "설정" * 4000)
+        self.assertEqual(
+            (e.brief, e.extra, e.writing), ("모집 문구", "비밀", "대사는 짧게")
+        )
+        self.assertEqual(e.end - e.start, 9000)
+        self.assertIn("accept", dict(actions(e)))
+        self.assertFalse(self.news.messages)
+        d = await self.run_one(e.eid)
+        self.assertFalse(d.retry)
+
+    async def test_plain_file_and_text_file_append_replace(self):
+        body = "겨울" * 9000
+        await self.en.standard(self.i, "사건", 원고=self.upload(body))
+        eid = self.view().eid
+        self.assertEqual((await self.db.get(eid)).plot, body)
+        await self.en.long_settings(self.i, eid, "스토리", 내용="계속")
+        await self.en.long_settings(
+            self.i, eid, "스토리", self.upload("마지막"), 방식="이어쓰기"
+        )
+        self.assertEqual((await self.db.get(eid)).plot, body + "\n계속\n마지막")
+        await self.en.long_settings(self.i, eid, "스토리", 내용="새 원고", 방식="교체")
+        self.assertEqual((await self.db.get(eid)).plot, "새 원고")
+        await self.en.long_settings(self.i, eid, "소개", self.upload(body))
+        self.assertEqual((await self.db.get(eid)).brief, body)
+        await self.en.long_settings(self.i, eid, "기타")
+        modal = self.i.response.send_modal.await_args.args[0]
+        modal.children[0]._value = "첫 복선"
+        await modal.on_submit(self.i)
+        d = await self.submit("기타", "두 번째 복선")
+        self.assertEqual(d.extra, "첫 복선\n두 번째 복선")
+
+    async def test_append_multiple_actors_and_profiles(self):
+        await self.en.standard(
+            self.i, "첫눈", 등장인물="수아|초기|https://example.org/hero.jpg"
+        )
+        eid = self.view().eid
+        await self.submit("인물설정", "수아", "강" * 3700)
+        d = await self.submit("인물설정", "수아", "물" * 3800)
+        self.assertEqual(
+            d.cast["수아"]["info"], "초기\n" + "강" * 3700 + "\n" + "물" * 3800
+        )
+        self.assertEqual(d.cast["수아"]["url"], "https://example.org/hero.jpg")
+        with self.assertRaisesRegex(Notice, "등록"):
+            await self.en.long_settings(self.i, eid, "등장인물", 내용="수아|교체")
+        await self.en.long_settings(
+            self.i,
+            eid,
+            "인물설정",
+            self.upload("상세 설정\n" + "성격" * 4300),
+            이름="수아",
+        )
+        e = await self.db.get(eid)
+        self.assertEqual(e.cast["수아"]["info"], "상세 설정\n" + "성격" * 4300)
+        self.assertEqual(e.cast["수아"]["url"], "https://example.org/hero.jpg")
+        self.assertIsNone(Editor(e, False).children[2].default)
+
+    async def test_wrong_inputs_never_clobber(self):
+        for bad in ("[스토리]\n두 번\n[스토리]\n충돌", "[소개]\n[스토리]\n설정"):
+            with self.assertRaises(Notice):
+                manuscript(bad)
+        with self.assertRaisesRegex(Notice, "한쪽"):
+            await self.en.standard(
+                self.i, "첫눈", 스토리="명령", 원고=self.upload("파일")
+            )
+        self.assertFalse(await self.db.active())
+        await self.en.standard(self.i, "첫눈", 스토리="진짜 원고")
+        e = await self.db.get(self.view().eid)
+        stale = self.view()
+        modal = Part(e, "스토리")
+        modal.children[0]._value = "늦은 원고"
+        await self.en.long_settings(self.i, e.eid, "스토리", 내용="계속")
+        with self.assertRaises(Notice):
+            await modal.on_submit(self.i)
+        with self.assertRaises(Notice):
+            await stale.choose(self.i, "스토리")
+        with self.assertRaises(Notice):
+            await self.en.long_settings(
+                self.i, e.eid, "스토리", self.upload("바꿈", ".exe")
+            )
+        with self.assertRaises(Notice):
+            await self.en.long_settings(
+                self.i, e.eid, "스토리", self.upload("바꿈"), 내용="동시"
+            )
+        self.i.user.guild_permissions.administrator = False
+        with self.assertRaises(Notice):
+            await self.en.long_settings(self.i, e.eid)
+        with self.assertRaises(Notice):
+            await modal.on_submit(self.i)
+        self.assertEqual((await self.db.get(e.eid)).plot, "진짜 원고\n계속")
+
+    async def test_existing_default_forum_missing_and_long_server_lore(self):
+        await self.en.setup(
+            self.i, 포럼해제=True, 세계관파일=self.upload("하늘" * 4500)
+        )
+        await self.en.setup(self.i, 세계관="금지구역", 세계관추가=True)
+        cfg, _ = await self.db.config()
+        self.assertEqual(cfg["world"], "하늘" * 4500 + "\n금지구역")
+        await self.en.standard(self.i, "첫눈")
+        eid = self.view().eid
+        self.assertEqual((await self.db.get(eid)).forum, 0)
+        await self.submit("장소", "학교 정문")
+        self.assertEqual((await self.db.get(eid)).forum, self.forum.id)
+
+    async def test_long_intro_in_both_channels(self):
+        body = "겨울의 학교에서\n" * 1600 + "마지막 장면"
+        await self.en.standard(
+            self.i,
+            "긴 공지",
+            시작="2027-01-01 19:00",
+            종료="2027-01-01 21:00",
+            등장인물="수아",
+            장소="정문",
+            스토리="관리자만 아는 결말",
+            원고=self.upload("[소개]\n" + body),
+        )
+        e = (await self.db.active())[0]
+        await self.en.click(self.i, e.eid, e.version, "accept")
+        e = await self.run_one(e.eid)
+        for ch in (self.news, self.chans[e.rooms[0].thread]):
+            text = "".join(m.content for m in ch.messages.values())
+            self.assertIn("마지막 장면", text)
+            self.assertNotIn("관리자만 아는 결말", text)
+
+    async def test_selected_forum_and_split_export(self):
+        await self.en.setup(self.i, 포럼해제=True)
+        story = "☁하늘🌟이야기" * 2100
+        await self.en.standard(self.i, "크리스마스", 스토리=story)
+        view = self.view()
+        await view.choose(self.i, "장소", forum=self.forum)
+        modal = self.i.response.send_modal.await_args.args[0]
+        modal.children[0]._value = "우주 정거장"
+        await modal.on_submit(self.i)
+        e = await self.db.get(view.eid)
+        self.assertEqual((e.place, e.forum), ("우주 정거장", self.forum.id))
+        self.g.filesize_limit = 5001
+        await self.en.status(self.i, e.eid)
+        chunks = [
+            m.kw["file"].fp.read()
+            for m in self.staff.messages.values()
+            if "file" in m.kw
+        ]
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(c) <= 5001 for c in chunks))
+        self.assertEqual("".join(c.decode("utf-8") for c in chunks), story)
+
+    async def test_force_draft_and_edit_after_review(self):
+        await self.en.standard(
+            self.i,
+            "긴 사건",
+            "내용",
+            "2027-01-01 19:00",
+            "2027-01-01 20:00",
+            "학교 정문",
+            "아린",
+            "첫부",
+            나눠쓰기=True,
+        )
+        v = self.view()
+        e = await self.db.get(v.eid)
+        self.assertTrue(e.composing)
+        self.assertNotIn("accept", dict(actions(e)))
+        await self.submit("스토리", "중간부")
+        await self.view().choose(self.i, "done")
+        e = await self.run_one(v.eid)
+        self.assertFalse(e.composing)
+        await self.en.click(self.i, e.eid, e.version, "write")
+        revised = await self.submit("스토리", "후반부")
+        self.assertTrue(revised.composing)
+        self.assertEqual(revised.plot, "첫부\n중간부\n후반부")
+        with self.assertRaises(Notice):
+            await self.en.click(self.i, e.eid, e.version, "accept")
+        self.assertFalse(self.news.messages)
