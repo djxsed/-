@@ -21,6 +21,7 @@ from service import NO_PINGS, plain
 from .event_ai import PHOTOS, clean, clip, pages
 from .event_routes import Routing, check_access, key
 from .event_store import Room
+from .play import send_scene
 
 log = logging.getLogger("academy")
 DELIVERY_ERRORS = (
@@ -180,7 +181,7 @@ LICENSES = {
 }
 PEOPLE = re.compile(
     r"\b(person|people|man|woman|men|women|girls?|boys?|kids?|children|child|face|model|portrait|crowd|human|character|cosplay|anime|cartoon|statue|painting|illustration|drawing|figure|silhouette|students?|doll|warrior|nude|nsfw)\b",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -241,50 +242,25 @@ def openverse_photo(item, tag):
     }
 
 
-async def search_photos(session, tag, query=""):
+async def search_photos(client, tag, query=""):
     if tag not in PHOTOS:
         raise Notice("목록에서 사진 종류를 선택해 주세요.")
-    try:
-        async with session.get(
-            "https://api.openverse.org/v1/images/",
-            headers={
-                "User-Agent": "AcademyDiscordRP/1.1",
-                "Accept": "application/json",
-            },
-            params={
-                "q": query.strip() or PHOTOS[tag],
-                "license": "cc0,pdm",
-                "mature": "false",
-                "page_size": 10,
-            },
-            timeout=aiohttp.ClientTimeout(total=12),
-            allow_redirects=False,
-        ) as res:
-            if res.status == 429:
-                raise Notice(
-                    "Openverse 익명 검색 한도에 도달했어요. 나중에 다시 검색하거나 사진검색의 파일 칸을 이용하세요."
-                )
-            if res.status != 200:
-                raise Notice(
-                    f"Openverse 응답 오류({res.status})예요. 사진검색의 파일 칸으로 직접 올릴 수 있어요."
-                )
-            data = await res.json(content_type=None)
-        found = {}
-        for item in data["results"]:
-            if row := openverse_photo(item, tag):
-                found[row["url"]] = row
-        return random.sample(list(found.values()), min(4, len(found)))
-    except (
-        aiohttp.ClientError,
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        AttributeError,
-    ):
-        raise Notice(
-            "Openverse에 연결하지 못했어요. 직접 올리거나 사진 없이 진행해 주세요."
-        ) from None
+    data = await client.fetch(
+        "images/",
+        {
+            "q": query.strip() or PHOTOS[tag],
+            "license": "cc0,pdm",
+            "mature": "false",
+            "page_size": 20,
+        },
+    )
+    if not isinstance(data.get("results"), list):
+        raise Notice("사진 목록을 읽지 못했어요. 잠시 후 다시 시도해 주세요.")
+    found = {}
+    for item in data["results"]:
+        if row := openverse_photo(item, tag):
+            found[row["url"]] = row
+    return random.sample(list(found.values()), min(4, len(found)))
 
 
 def check_record_channel(guild, channel):
@@ -391,6 +367,10 @@ class Forum(Routing):
             if kind.startswith("report-"):
                 _, ep, page = kind.split("-")
                 rec["marker"] = f"-# /역극조회 · #{e.eid} · {ep}화 · {int(page) + 1}쪽"
+            if kind.startswith("brief-"):
+                rec["marker"] = (
+                    f"-# 서버 정보 · {kind.removeprefix('brief-')} · {secrets.token_hex(4)}"
+                )
             e.receipts[token] = rec
             await save()
         msg = await ch.send(content + "\n" + rec["marker"], **opts)
@@ -706,7 +686,7 @@ class Forum(Routing):
         e.sent = 0
         await save()
 
-    async def actor(self, e, r, ch, name, body):
+    async def actor(self, e, r, ch, name, body, art=None):
         f = self.forum(r.forum or e.forum)
         if ch.parent_id != f.id:
             raise Notice("주연의 목적지 포럼과 게시글이 일치하지 않아요.")
@@ -733,14 +713,27 @@ class Forum(Routing):
                     self.hooks[f.id] = hook
             r.hook = hook.id
             opts = {"avatar_url": e.cast[name]["url"]} if e.cast[name]["url"] else {}
-            await hook.send(
-                body,
-                thread=ch,
-                username=name,
-                allowed_mentions=NO_PINGS,
-                wait=True,
-                **opts,
-            )
+            try:
+                await hook.send(
+                    body,
+                    thread=ch,
+                    username=name,
+                    allowed_mentions=NO_PINGS,
+                    wait=True,
+                    **opts,
+                    **(art or {}),
+                )
+            except discord.HTTPException as exc:
+                if not art or exc.status not in (400, 403):
+                    raise
+                await hook.send(
+                    body,
+                    thread=ch,
+                    username=name,
+                    allowed_mentions=NO_PINGS,
+                    wait=True,
+                    **opts,
+                )
         except (discord.HTTPException, Notice, ValueError):
             self.hooks.pop(f.id, None)
             if not r.warned_hook:
@@ -748,4 +741,4 @@ class Forum(Routing):
                     f"**이벤트 {e.eid} · <#{f.id}>** 웹훅을 쓸 수 없어 봇 메시지로 주연을 구분해요. 권한 변경은 하지 않아요."
                 )
                 r.warned_hook = True
-            await ch.send(f"### {plain(name, 100)}\n" + body, allowed_mentions=NO_PINGS)
+            await send_scene(ch, f"### {plain(name, 100)}\n" + body, art or {})
