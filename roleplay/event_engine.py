@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import secrets
 from datetime import UTC, datetime
 
 import discord
@@ -24,7 +25,8 @@ from .event_ai import (
     weekends,
     world,
 )
-from .event_discord import MINI, STANDARD, Forum, collect, link, location_forum
+from .event_discord import DELIVERY_ERRORS, MINI, STANDARD, Forum, collect, link
+from .event_routes import key
 from .event_store import Archive, Event, now
 from .providers import FREE_MODEL
 
@@ -65,7 +67,7 @@ def new_event(
         cast=cast,
         place=field_text(place, 60).replace("\n", " "),
         forum=forum or cfg["forum"],
-        category=cfg["category"],
+        category=cfg.get("category") or 0,
         notify=cfg["notify"],
         news=cfg["news"],
         model=model or cfg["model"],
@@ -156,7 +158,7 @@ def event_dialogue(e, r, out, final):
 
 
 def due_room(e, r, t):
-    if r.done or r.retry > t:
+    if not r.linked or r.done or r.retry > t:
         return False
     return bool(r.pending) or not r.after or min(r.deadline, e.end) + 3 <= t
 
@@ -173,12 +175,16 @@ class Engine:
         self.next_check = 0
         self.run_mini = asyncio.Lock()
         self.rp.event_threads = set()
+        self.held = {}
 
     def track(self, e):
         ids = {r.thread for r in e.rooms}
-        if e.state in ("closed", "rejected"):
-            self.rp.event_threads.difference_update(ids)
-        else:
+        if not e.holds_threads():
+            ids = set()
+        previous = self.held.pop(e.eid, set())
+        self.rp.event_threads.difference_update(previous - ids)
+        if ids:
+            self.held[e.eid] = ids
             self.rp.event_threads.update(ids)
 
     async def open(self):
@@ -187,11 +193,15 @@ class Engine:
         try:
             db = Archive(self.rp.db)
             await db.install()
+            self.held.clear()
+            self.rp.event_threads.clear()
             for e in await db.active():
                 self.track(e)
             cfg, _ = await db.config()
             self.api.photos = cfg.get("photos", {})
             self.db = db
+            self.rp.event_archive = db
+            self.api.policies = cfg.get("policies", {})
         except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
             log.error(
                 "이벤트 DB 연결 실패 (%s) · 기존 기능은 유지합니다.", type(exc).__name__
@@ -246,8 +256,16 @@ class Engine:
             active = await self.db.active()
             if automatic and any(e.kind == MINI and e.state == "draft" for e in active):
                 return
-            forum = location_forum(self.api.guild, cfg["forum"], cfg["category"])
-            out = await self.ai.mini(cfg, forum.name, await self.db.recent_titles())
+            self.api.policies = cfg.get("policies", {})
+            catalog = self.api.catalog(cfg["notify"], main=True)
+            if not catalog:
+                raise Notice(
+                    "미니를 기획할 수 있는 포럼이 없어요. 소식 역할의 열람 범위와 봇 권한을 확인해 주세요."
+                )
+            out = await self.ai.mini(cfg, catalog, await self.db.recent_titles())
+            fid = self.api.infer(
+                out["place"], 0, cfg["notify"], main=True, hint=out["target_forum"]
+            )
             cast = cast_of(
                 "\n".join(
                     clean(a["name"], 30).replace("|", "")
@@ -259,6 +277,7 @@ class Engine:
             e = new_event(
                 cfg,
                 MINI,
+                forum=fid,
                 title=clean(out["title"], 68),
                 brief=clean(out["brief"], 330),
                 plot=clean(out["plot"], 1500),
@@ -278,6 +297,9 @@ class Engine:
                 if e.alarm() is None or e.alarm() > now():
                     return
                 try:
+                    cfg, _ = await self.db.config()
+                    self.api.policies = cfg.get("policies", {})
+                    self.api.photos = cfg.get("photos", {})
                     await self.advance(e, save)
                 except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
                     e.failures += 1
@@ -289,6 +311,8 @@ class Engine:
                         else "수정 후 `/이벤트 재시도`를 눌러 주세요."
                     )
                     await self.api.warn(f"**이벤트 {eid}** · {problem(exc)} {wait}")
+                finally:
+                    self.track(e)
         except Notice:
             return
         except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
@@ -314,10 +338,23 @@ class Engine:
                 e.announce = "시작"
             await save()
         if e.announce:
-            await self.api.announce(e, save)
+            try:
+                await self.api.announce(e, save)
+            except DELIVERY_ERRORS as exc:
+                if e.state not in ("closed", "rejected"):
+                    raise
+                e.announce = ""
+                await save()
+                await self.api.warn(
+                    f"이벤트 #{e.eid} 종료 안내 일부를 보내지 못했어요. {problem(exc)}"
+                )
         if e.state == "live":
+            if e.retry_routes:
+                await self.retry_moves(e, save)
             await self.rounds(e, save)
-            if all(r.done for r in e.rooms):
+            if all(r.done for r in e.rooms if r.linked):
+                e.deferred.clear()
+                e.retry_routes = False
                 e.closing_reason = e.closing_reason or (
                     "예정 시각 마감" if now() >= e.end else "전 장소의 사건 해결 제안"
                 )
@@ -366,7 +403,10 @@ class Engine:
         lines = await collect(ch, e, r, min(r.deadline, e.end), self.bot.user.id)
         if not lines and r.after and not closing:
             return {"idle": True}
-        out = await self.ai.turn(e, r, lines, bool(closing), max(0, e.end - t))
+        catalog = (
+            self.api.catalog(e.notify) if e.kind == STANDARD and not closing else {}
+        )
+        out = await self.ai.turn(e, r, lines, bool(closing), max(0, e.end - t), catalog)
         return event_dialogue(e, r, out, closing)
 
     async def fail_room(self, e, r, exc, save):
@@ -411,47 +451,128 @@ class Engine:
                 await self.fail_room(e, r, exc, save)
 
     async def branch(self, e, r, move, ch, save):
-        name = " ".join(clean(move["place"], 58).split())
-        if not name or name == r.place:
-            return
-        dest = next((s for s in e.rooms if s.place.casefold() == name.casefold()), None)
-        if dest is r:
-            return
-        if not dest:
-            if len(e.rooms) >= e.cap:
-                return
+        name = " ".join(clean(move["place"], 60).split())
+        # 같은 제목이라도 다른 포럼의 목적지라면 구별 가능한 포럼 이름을 붙인다.
+        # 관리실이 직접 지정한 경로가 모델의 추측보다 우선한다.
+        hint = move.get("target_forum", 0)
+        same = next((s for s in e.rooms if key(s.place) == key(name)), None)
+        if same and hint and hint != same.forum and key(name) not in e.routes:
+            fid = self.api.infer(name, r.forum, e.notify, hint=hint)
+            if fid != same.forum:
+                prefix = clean(self.api.forum(fid).name, 60)
+                if not key(prefix) or len(prefix + " " + name) > 60:
+                    raise Notice(
+                        "다른 포럼의 같은 장소 이름이에요. 짧고 구별되는 이름으로 장소를 지정해 주세요."
+                    )
+                name = prefix + " " + name
+                move["place"] = name
+        if not key(name) or key(name) == key(r.place):
+            raise Notice("출발지와 목적지를 서로 다른 이름으로 정해 주세요.")
+        dest = next((s for s in e.rooms if key(s.place) == key(name)), None)
+        if not dest or not dest.anchor:
+            if not dest and len(e.rooms) >= e.cap:
+                raise Notice("장소 수 상한에 도달했어요.")
             dest = await self.api.create(
-                e, name, [], move["picture"], move["intro"], parent=r
+                e,
+                name,
+                [],
+                move["picture"],
+                save,
+                intro=move["intro"],
+                parent=r,
+                hint=move.get("target_forum", 0),
             )
-            await save()
+        # 새 글을 DB에 배정한 직후 재시작한 경우, 완료된 생성 표식을 함께 정리한다.
+        if not dest.reused and dest.anchor:
+            e.openings.pop(key(dest.place), None)
+        if dest is r or dest.thread == r.thread:
+            raise Notice("출발지와 도착지가 같은 글이에요.")
+        dst = await self.api.thread(e, dest)
         leads = [n for n in r.leads if n in move["leads"]]
+        if move["leads"] and not leads:
+            raise Notice("이동할 주연이 더 이상 출발지에 없어요.")
+        # 양쪽 안내가 성공하기 전에는 배역을 옮기거나 새 장소에서 접수하지 않는다.
+        marker = move.setdefault("transfer", secrets.token_hex(6))
+        origin = link(self.api.cfg.guild, r.thread, r.anchor)
+        target = link(self.api.cfg.guild, dest.thread, dest.anchor)
+        await self.api.once(
+            e,
+            dst,
+            "in-" + marker,
+            f"[출발지 · {plain(r.place, 60)}]({origin}) · 이동 주연 **{plain(', '.join(leads) or '없음', 250)}**",
+            save,
+            allowed_mentions=NO_PINGS,
+        )
+        await self.api.once(
+            e,
+            ch,
+            "out-" + marker,
+            f"### ↗ [장소 이동 · {plain(dest.place, 60)}]({target})\n{clean(move['intro'], 350)}",
+            save,
+            allowed_mentions=NO_PINGS,
+        )
         dest.leads.extend(n for n in leads if n not in dest.leads)
         r.leads = [n for n in r.leads if n not in leads]
+        dest.linked = True
         if dest.done:
             dest.done = False
             dest.after = dest.deadline = 0
         intro = clean(move["intro"], 270)
         if intro and not dest.note.endswith(intro):
             dest.note = clip((dest.note + "\n" + intro).strip(), 850)
-        move["leads"] = [n for n in dest.leads if n in move["leads"]]
-        await save()
-        origin = link(self.api.cfg.guild, r.thread)
-        target = link(self.api.cfg.guild, dest.thread)
-        dst = await self.api.thread(e, dest)
-        await ch.send(
-            f"### ↗ [장소 이동 · {plain(dest.place, 60)}]({target})\n{clean(move['intro'], 350)}",
-            allowed_mentions=NO_PINGS,
-        )
-        await dst.send(
-            f"[출발지 · {plain(r.place, 60)}]({origin}) · 이동한 주연 **{plain(', '.join(move['leads']) or '없음', 250)}**",
-            allowed_mentions=NO_PINGS,
-        )
-        if r is not e.rooms[0] and dest is not e.rooms[0]:
-            main = await self.api.thread(e, e.rooms[0])
-            await main.send(
-                f"**새 경로** · [{plain(r.place, 60)}]({origin}) → [{plain(name, 60)}]({target})",
-                allowed_mentions=NO_PINGS,
+
+    async def move_or_wait(self, e, r, move, save):
+        if any(n not in r.leads for n in move["leads"]):
+            move["leads"] = [n for n in move["leads"] if n in r.leads]
+            if not move["leads"]:
+                return False
+        try:
+            await self.branch(e, r, move, await self.api.thread(e, r), save)
+            return True
+        except DELIVERY_ERRORS as exc:
+            # 이동 실패로 원래 장소의 마감이나 같은 차례의 다른 이동을 중지하지 않는다.
+            place = clean(move["place"], 60)
+            previous = next(
+                (
+                    x
+                    for x in e.deferred
+                    if x["origin"] == r.thread and key(x["move"]["place"]) == key(place)
+                ),
+                None,
             )
+            if previous:
+                previous["error"] = problem(exc)
+            elif key(place) and key(place) != key(r.place) and len(e.deferred) < 20:
+                e.deferred.append(
+                    {"origin": r.thread, "move": move, "error": problem(exc)}
+                )
+            e.panel = True
+            await self.api.warn(
+                f"이벤트 #{e.eid} · {plain(r.place, 60)} → {plain(place, 60)} 이동 보류. {problem(exc)} "
+                "주연은 출발지에 남아요. /이벤트 장소지정 또는 /이벤트 재시도를 사용하세요."
+            )
+            return False
+
+    async def retry_moves(self, e, save):
+        remaining = list(e.deferred)
+        for task in remaining:
+            if e.closing or now() >= e.end:
+                break
+            r = next((r for r in e.rooms if r.thread == task["origin"]), None)
+            if r and not r.done:
+                if task["move"]["leads"] and not set(
+                    task["move"]["leads"]
+                ).intersection(r.leads):
+                    e.deferred.remove(task)
+                    await self.api.warn(
+                        f"이벤트 #{e.eid} · 주연이 이미 다른 장소로 이동해 대기 중인 이동을 취소했어요."
+                    )
+                    continue
+                if await self.move_or_wait(e, r, task["move"], save):
+                    e.deferred.remove(task)
+                    await save()
+        e.retry_routes = False
+        await save()
 
     async def deliver(self, e, r, save):
         p = r.pending
@@ -499,7 +620,7 @@ class Engine:
         while p["index"] < len(p["messages"]):
             name, body = p["messages"][p["index"]]
             if name and name in e.cast:
-                await self.api.actor(e, ch, name, body)
+                await self.api.actor(e, r, ch, name, body)
             else:
                 art = self.api.art(ch, p["picture"]) if p["index"] == 0 else {}
                 await ch.send(body, allowed_mentions=NO_PINGS, **art)
@@ -507,7 +628,17 @@ class Engine:
             await save()
         while p["branches"] and now() < e.end - 60 and not e.closing:
             move = p["branches"][0]
-            await self.branch(e, r, move, ch, save)
+            if not await self.move_or_wait(e, r, move, save):
+                p["done"] = False
+            else:
+                e.deferred = [
+                    x
+                    for x in e.deferred
+                    if not (
+                        x["origin"] == r.thread
+                        and key(x["move"]["place"]) == key(move["place"])
+                    )
+                ]
             p["branches"].pop(0)
             await save()
         r.note = p["note"]

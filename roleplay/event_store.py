@@ -35,6 +35,13 @@ class Room:
     pending: dict = field(default_factory=dict)
     failures: int = 0
     retry: int = 0
+    # 포럼 글의 원문과 이벤트가 게시한 안내를 구분한다.
+    forum: int = 0
+    reused: bool = False
+    anchor: int = 0
+    hook: int = 0
+    linked: bool = True
+    warned_hook: bool = False
 
 
 @dataclass
@@ -79,11 +86,28 @@ class Event:
     warned_hook: bool = False
     sent: int = 0
     cut: int = 0
+    routes: dict = field(default_factory=dict)
+    # Discord가 생성에 성공한 직후 연결이 끊겨도 같은 생성 요청을 반복하지 않는다.
+    openings: dict = field(default_factory=dict)
+    receipts: dict = field(default_factory=dict)
+    role_alerted: bool = False
+    no_ping: bool = False
+    deferred: list = field(default_factory=list)
+    retry_routes: bool = False
+
+    def holds_threads(self):
+        return self.state not in ("closed", "rejected") or bool(self.announce)
 
     @classmethod
     def load(cls, raw):
         data = json.loads(raw)
         data["rooms"] = [Room(**r) for r in data["rooms"]]
+        # 이전 버전은 모든 글이 봇이 만든 전용 글이며 포럼·웹훅이 이벤트 단위였다.
+        for i, r in enumerate(data["rooms"]):
+            if not r.forum:
+                r.forum = data["forum"]
+                r.hook = data.get("hook", 0)
+                r.anchor = (data.get("signup") if not i else None) or r.thread
         return cls(**data)
 
     def change(self, state=None):
@@ -96,7 +120,12 @@ class Event:
     def alarm(self):
         if self.retry:
             return self.retry
-        if self.panel or self.announce or self.state in ("posting", "finishing"):
+        if (
+            self.panel
+            or self.announce
+            or self.retry_routes
+            or self.state in ("posting", "finishing")
+        ):
             return 0
         if self.state == "scheduled":
             return self.start
@@ -105,7 +134,7 @@ class Event:
                 (
                     r.retry or (0 if r.pending else min(r.deadline, self.end) + 3)
                     for r in self.rooms
-                    if not r.done
+                    if not r.done and r.linked
                 ),
                 default=0,
             )
@@ -129,6 +158,13 @@ CREATE TABLE IF NOT EXISTS academy_events.episodes (
     summary text NOT NULL, notes jsonb NOT NULL, saved_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (guild,eid,episode)
 );
+CREATE TABLE IF NOT EXISTS academy_events.thread_claims (
+    guild bigint NOT NULL, thread bigint NOT NULL, eid bigint NOT NULL,
+    PRIMARY KEY(guild,thread),
+    FOREIGN KEY(guild,eid) REFERENCES academy_events.runs(guild,eid)
+);
+CREATE INDEX IF NOT EXISTS event_claims_by_event ON academy_events.thread_claims(guild,eid);
+ALTER TABLE academy_events.thread_claims ENABLE ROW LEVEL SECURITY;
 ALTER TABLE academy_events.settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE academy_events.runs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE academy_events.episodes ENABLE ROW LEVEL SECURITY;
@@ -157,6 +193,57 @@ class Archive:
         async with self.db.tx() as c:
             await c.execute("SELECT pg_advisory_xact_lock(461323481)")
             await c.execute(DDL)
+            # 이전 버전의 기존 장소를 채우되 다른 실행 중인 이벤트의 소유권은 덮어쓰지 않는다.
+            await c.execute(
+                """INSERT INTO academy_events.thread_claims(guild,thread,eid)
+                    SELECT r.guild,(room->>'thread')::bigint,r.eid
+                    FROM academy_events.runs r CROSS JOIN LATERAL jsonb_array_elements(r.body->'rooms') room
+                    WHERE guild=$1 AND (state NOT IN ('closed','rejected') OR coalesce(body->>'announce','')<>'')
+                    ORDER BY r.eid ON CONFLICT DO NOTHING""",
+                self.guild,
+            )
+
+    async def owner(self, thread):
+        return await self.db.pool.fetchval(
+            "SELECT eid FROM academy_events.thread_claims WHERE guild=$1 AND thread=$2",
+            self.guild,
+            thread,
+        )
+
+    async def _rooms(self, c, e):
+        # 글 배정과 이벤트 상태를 같은 트랜잭션으로 저장한다. 네트워크 호출과 분리한다.
+        ids = sorted(r.thread for r in e.rooms) if e.holds_threads() else []
+        if len(ids) != len(set(ids)):
+            raise Notice("한 글을 두 장소로 중복 등록할 수 없어요.")
+        await c.execute(
+            """DELETE FROM academy_events.thread_claims
+            WHERE guild=$1 AND eid=$2 AND NOT(thread=ANY($3::bigint[]))""",
+            self.guild,
+            e.eid,
+            ids,
+        )
+        if not ids:
+            return
+        await c.execute(
+            """INSERT INTO academy_events.thread_claims(guild,thread,eid)
+            SELECT $1,t,$2 FROM unnest($3::bigint[]) t ON CONFLICT DO NOTHING""",
+            self.guild,
+            e.eid,
+            ids,
+        )
+        holders = await c.fetch(
+            """SELECT eid FROM academy_events.thread_claims
+            WHERE guild=$1 AND thread=ANY($2::bigint[])""",
+            self.guild,
+            ids,
+        )
+        for holder in holders:
+            if holder["eid"] != e.eid:
+                raise Notice(
+                    f"이 글은 이벤트 #{holder['eid']}에서 사용 중이에요. 다른 장소를 지정해 주세요."
+                )
+        if len(holders) != len(ids):
+            raise Notice("장소 배정이 변경됐어요. 잠시 뒤 다시 시도해 주세요.")
 
     async def config(self):
         row = await self.db.pool.fetchrow(
@@ -186,7 +273,7 @@ class Archive:
     async def active(self):
         rows = await self.db.pool.fetch(
             """SELECT body FROM academy_events.runs
-            WHERE guild=$1 AND state NOT IN ('closed','rejected') ORDER BY eid DESC""",
+            WHERE guild=$1 AND (state NOT IN ('closed','rejected') OR coalesce(body->>'announce','')<>'') ORDER BY eid DESC""",
             self.guild,
         )
         return [Event.load(row["body"]) for row in rows]
@@ -222,6 +309,8 @@ class Archive:
                 e.state,
                 e.alarm(),
             )
+            if e.rooms:
+                await self._rooms(c, e)
         return e.eid
 
     async def get(self, eid):
@@ -274,8 +363,13 @@ class Archive:
         renewal = asyncio.create_task(heartbeat())
         try:
             e = Event.load(raw)
+            synced = None
 
             async def save(*, summary=False):
+                nonlocal synced
+                claim_ids = (
+                    tuple(r.thread for r in e.rooms) if e.holds_threads() else ()
+                )
                 async with self.db.tx() as c:
                     ok = await c.fetchval(
                         """UPDATE academy_events.runs SET body=$4,state=$5,wake=$6,lease=$7
@@ -292,6 +386,8 @@ class Archive:
                         raise Notice(
                             "다른 작업이 이벤트를 인계했어요. 현황을 다시 확인해 주세요."
                         )
+                    if synced != claim_ids:
+                        await self._rooms(c, e)
                     if summary:
                         await c.execute(
                             """INSERT INTO academy_events.episodes(guild,eid,episode,summary,notes)
@@ -300,8 +396,21 @@ class Archive:
                             eid,
                             e.episode,
                             e.last,
-                            dump([{"장소": r.place, "요약": r.note} for r in e.rooms]),
+                            dump(
+                                [
+                                    {
+                                        "장소": r.place,
+                                        "요약": r.note,
+                                        "포럼": r.forum,
+                                        "글": r.thread,
+                                        "재사용": r.reused,
+                                    }
+                                    for r in e.rooms
+                                ]
+                            ),
                         )
+
+                synced = claim_ids
 
             yield e, save
         finally:

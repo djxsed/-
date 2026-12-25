@@ -77,6 +77,7 @@ class Roleplay:
         )
         self.opening = set()
         self.event_threads = set()
+        self.event_archive = None
 
     @classmethod
     async def open(cls, service, opts):
@@ -297,6 +298,8 @@ class Roleplay:
             raise Notice("사용할 수 없는 모델이에요.")
         self.opening.add(ch.id)
         try:
+            if self.event_archive and await self.event_archive.owner(ch.id):
+                raise Notice("이벤트에서 사용 중인 장소예요.")
             free = model == FREE_MODEL
             if not free:
                 self.require_wallet()

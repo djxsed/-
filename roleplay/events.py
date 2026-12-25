@@ -30,13 +30,22 @@ from .event_ai import (
 from .event_discord import (
     MINI,
     STANDARD,
-    check_posting,
-    location_forum,
+    can_ping,
+    check_news,
     photo_embed,
     schedule,
     search_photos,
 )
 from .event_engine import PAUSED, Engine, new_event, problem, restart, shuffle_time
+from .event_routes import (
+    AUTO,
+    CREATE,
+    OFF,
+    REUSE,
+    location_forum,
+    thread_id,
+)
+from .event_routes import key as place_key
 from .event_store import now
 from .providers import FREE_MODEL
 from .rates import MODELS
@@ -108,7 +117,7 @@ def actions(e):
         items.append(("edit", "내용 수정"))
     if e.state in ("missed", "draft", "waiting", "scheduled"):
         items.append(("dates", "일정 수정"))
-    if e.retry or any(r.failures for r in e.rooms):
+    if e.retry or e.deferred or any(r.failures for r in e.rooms):
         items.append(("retry", "재시도"))
     return items
 
@@ -234,7 +243,7 @@ def apply_cast(e, new):
         for r in e.rooms:
             r.leads = [name for name in r.leads if name in new]
             assigned.update(r.leads)
-        dest = next((r for r in e.rooms if not r.done), e.rooms[0])
+        dest = next((r for r in e.rooms if r.linked and not r.done), e.rooms[0])
         dest.leads.extend(name for name in new if name not in assigned)
     e.cast = new
 
@@ -250,8 +259,23 @@ class Events(Engine):
         for name, desc, callback in (
             (
                 "설정",
-                "서버 관리자 · 관리 역할, 알림 역할, 카테고리, 포럼, 공지 채널 설정",
+                "서버 관리자 · 기존 관리 역할과 알림 역할, 공지 채널, 기본 포럼 설정",
                 self.setup,
+            ),
+            (
+                "포럼정책",
+                "서버 포럼별 기존 글 재사용·신규 작성 방식과 봇 권한 확인",
+                self.policy,
+            ),
+            (
+                "장소지정",
+                "장소별로 포럼과 기존 글 또는 작성 방식을 지정해요",
+                self.bind,
+            ),
+            (
+                "이동",
+                "진행 중인 스탠다드에서 이동 경로를 열고 주연을 옮겨요",
+                self.move,
             ),
             (
                 "스탠다드",
@@ -305,11 +329,12 @@ class Events(Engine):
         if not cfg and not configure:
             raise Notice("관리자가 먼저 `/이벤트 설정`을 완료해 주세요.")
         if cfg:
-            role = i.guild.get_role(cfg["manager"])
-            if not (configure and role is None) and (
-                not role or role not in i.user.roles
+            roles = [i.guild.get_role(n) for n in cfg.get("managers", [cfg["manager"]])]
+            if not (configure and not any(roles)) and not any(
+                role and role in i.user.roles for role in roles
             ):
-                raise Notice("이벤트 관리 역할이 있어야 조작할 수 있어요.")
+                raise Notice("지정한 이벤트 관리 역할이 있어야 조작할 수 있어요.")
+        self.api.policies = cfg.get("policies", {})
         return cfg, rev
 
     async def ok(self, i, text):
@@ -364,8 +389,25 @@ class Events(Engine):
                         "재시도 필요" if r.retry == PAUSED else "재시도 대기 중"
                     )
                 parts.append(
-                    f"<#{r.thread}> · {status} · {clip(', '.join(r.leads), 82)}"
+                    f"{plain(r.place, 45)} · <#{r.forum}> → <#{r.thread}> · {'기존' if r.reused else '신규'} · {status if r.linked else '연결 대기'} · {clip(', '.join(r.leads), 82)}"
                 )
+        for spec in e.routes.values():
+            if not any(
+                place_key(r.place) == place_key(spec["place"]) and r.anchor
+                for r in e.rooms
+            ):
+                target = f"<#{spec['thread']}>" if spec["thread"] else spec["mode"]
+                parts.append(
+                    f"예약 경로 · {plain(spec['place'], 55)} → <#{spec['forum']}> · {target}"
+                )
+        for task in e.deferred:
+            parts.append(
+                f"대기 · <#{task['origin']}> → {plain(task['move']['place'], 50)} · {task['error'] or '이동 요청'}"
+            )
+        for ticket in e.openings.values():
+            parts.append(f"생성 확인 · <#{ticket['forum']}> · {ticket['prefix']}")
+        if e.no_ping:
+            parts.append("모집 공지 · 역할 멘션 생략")
         if e.retry:
             parts.append("**공지 또는 진행 오류** · `/이벤트 재시도`")
         if (
@@ -387,81 +429,100 @@ class Events(Engine):
                 parts.append(
                     "사진 후보를 불러오지 못했어요. 사진 없이도 승인할 수 있어요."
                 )
-        text = clip("\n".join(parts), 1740)
+        text = ""
+        for block in parts:
+            if len((text + block).encode("utf-16-le")) > 3460:
+                await channel.send(text, allowed_mentions=NO_PINGS)
+                text = ""
+            text += block + "\n"
         text += "\n-# 상세·최신 버튼은 /이벤트 현황 번호 · 설정은 /이벤트 수정 · 주연 사진은 /이벤트 프로필"
         await channel.send(text, view=controls(e), allowed_mentions=NO_PINGS)
 
     @ac.describe(
-        관리역할="본인이 가진 전용 역할. 기존 지정 역할이 있는 관리자가 재설정할 수 있어요",
-        알림역할="모집 때 한 번 멘션. @everyone 불가",
-        포럼="카테고리 안의 기본 포럼. 캐신 포럼은 제외",
-        자동미니="기본 켜짐 · 거절·승인 전에는 관리실에서만 표시",
+        관리역할="기존 이벤트 관리 역할 선택. 추가 역할은 지정한 것만 허용",
+        관리역할2="선택할 기존 역할 2",
+        관리역할3="선택할 기존 역할 3",
+        관리역할4="선택할 기존 역할 4",
+        알림역할="멘션이 불가능하면 일반 공지로 대체",
+        공지="기존 공지사항 또는 발표 채널",
+        포럼="자동으로 장소를 결정하기 어려울 때 사용할 기본 포럼. 카테고리 제한 없음",
+        자동미니="자동 기획 후 관리실 승인 대기",
         최소일="기본 3일",
         최대일="기본 7일",
         모델="기본 무료. 유료는 운영자 부담",
-        세계관="기본 npc.txt에 추가할 서버 설정 · - 입력 시 추가 내용 삭제",
+        세계관="기본 npc.txt에 추가할 서버 설정 · - 입력 시 삭제",
     )
     async def setup(
         self,
         i: discord.Interaction,
         관리역할: discord.Role,
         알림역할: discord.Role,
-        카테고리: discord.CategoryChannel,
-        포럼: discord.ForumChannel,
         공지: discord.TextChannel,
-        자동미니: bool = True,
-        최소일: ac.Range[int, 1, 365] = 3,
-        최대일: ac.Range[int, 1, 365] = 7,
+        포럼: discord.ForumChannel | None = None,
+        관리역할2: discord.Role | None = None,
+        관리역할3: discord.Role | None = None,
+        관리역할4: discord.Role | None = None,
+        자동미니: bool | None = None,
+        최소일: ac.Range[int, 1, 365] | None = None,
+        최대일: ac.Range[int, 1, 365] | None = None,
         모델: Model | None = None,
         세계관: ac.Range[str, 1, 2200] | None = None,
     ):
         cfg, rev = await self.guard(i, configure=True)
-        if (
-            관리역할.is_default()
-            or 관리역할 not in i.user.roles
-            or 관리역할 == 알림역할
+        selected = [
+            r for r in (관리역할, 관리역할2, 관리역할3, 관리역할4) if r is not None
+        ]
+        if any(
+            r.guild.id != i.guild_id
+            or i.guild.get_role(r.id) is None
+            or r.is_default()
+            or r.managed
+            or r.id == 알림역할.id
+            for r in selected
         ):
             raise Notice(
-                "본인에게도 부여된 이벤트 관리 전용 역할을 선택해 주세요. 알림 역할과 구분해 주세요."
+                "기존 서버의 일반 관리 역할을 골라 주세요. @everyone, 연동 역할, 알림 역할은 지정할 수 없어요."
             )
-        if (
-            최소일 > 최대일
-            or 포럼.id == self.api.cfg.forum
-            or 공지.id == self.api.cfg.staff
-        ):
+        ids = list(dict.fromkeys(r.id for r in selected))
+        if not any(r.id in ids for r in i.user.roles):
             raise Notice(
-                "주기 범위, 캐신과 다른 포럼, 관리실과 다른 공지 채널을 확인해 주세요."
+                "관리실 설정이 잠기지 않도록 본인이 이미 가진 관리 역할을 하나 이상 포함해 주세요."
             )
-        location_forum(i.guild, 포럼.id, 카테고리.id)
-        perms = check_posting(i.guild, 포럼, 공지, 알림역할)
-        check_posting(i.guild, 포럼, 공지, 알림역할, True)
+        low = 최소일 or cfg.get("low", 3)
+        high = 최대일 or cfg.get("high", 7)
+        if low > high or 공지.id == self.api.cfg.staff:
+            raise Notice(
+                "미니 주기와 공지 채널을 확인해 주세요. 관리실에는 모집 공지를 보낼 수 없어요."
+            )
+        check_news(i.guild, 공지, 알림역할)
+        if 포럼:
+            self.api.forum(포럼.id, main=True)
         await i.response.defer(thinking=True, ephemeral=False)
         cfg.update(
-            manager=관리역할.id,
+            manager=ids[0],
+            managers=ids,
             notify=알림역할.id,
-            category=카테고리.id,
-            forum=포럼.id,
+            forum=포럼.id if 포럼 else 0,
             news=공지.id,
-            low=최소일,
-            high=최대일,
+            low=low,
+            high=high,
             model=choose(self.rp, 모델 or cfg.get("model")),
             world=cfg.get("world", "")
             if 세계관 is None
             else ("" if 세계관 == "-" else 세계관),
         )
-        cfg["next"] = shuffle_time(cfg) if 자동미니 else 0
+        if 자동미니 is not None or "next" not in cfg or 최소일 or 최대일:
+            enabled = 자동미니 if 자동미니 is not None else bool(cfg.get("next", 1))
+            cfg["next"] = shuffle_time(cfg) if enabled else 0
         await self.db.configure(cfg, rev)
-        await self.ok(
-            i,
+        msg = (
             "## 이벤트 설정 저장\n"
             + self.describe(cfg)
-            + "\n기본값은 새 이벤트부터 적용돼요. 관리 역할 변경은 즉시 적용돼요."
-            + (
-                ""
-                if perms.manage_webhooks
-                else "\n⚠️ 포럼에 웹훅 관리 권한이 없어 주연은 봇 이름으로 표시돼요."
-            ),
+            + "\n선택된 관리 역할은 즉시 적용돼요. 다른 기본값은 새 이벤트부터 적용돼요."
         )
+        if not can_ping(공지, i.guild, 알림역할):
+            msg += "\n⚠️ 공지 채널의 역할 멘션 불가 · 일반 공지로 게시해요. 권한은 변경하지 않아요."
+        await self.ok(i, msg)
 
     def describe(self, cfg):
         timer = (
@@ -469,11 +530,224 @@ class Events(Engine):
             if cfg["next"]
             else "꺼짐"
         )
+        staff = " ".join(f"<@&{n}>" for n in cfg.get("managers", [cfg["manager"]]))
+        fallback = f"<#{cfg['forum']}>" if cfg.get("forum") else "지정 없음"
         return (
-            f"관리 <@&{cfg['manager']}> · 모집 <@&{cfg['notify']}>\n"
-            f"카테고리 <#{cfg['category']}> · 포럼 <#{cfg['forum']}> · 공지 <#{cfg['news']}>\n"
+            f"관리 {staff} · 모집 <@&{cfg['notify']}>\n"
+            f"서버 전체 포럼 · 기본 {fallback} · 공지 <#{cfg['news']}>\n"
             f"미니 자동 기획 {timer}\n기본 {price(cfg['model'])} · 승인 사진 {len(cfg.get('photos', {}))}개\n"
             f"기본 세계관 + {clean(cfg['world'], 170) or '추가 설정 없음'}"
+        )
+
+    @ac.describe(
+        포럼="생략하면 서버 포럼의 사용 방식과 권한을 표시",
+        방식="학교·협회는 기본 기존 우선, 나머지는 신규 전용",
+    )
+    async def policy(
+        self,
+        i: discord.Interaction,
+        포럼: discord.ForumChannel | None = None,
+        방식: Literal["자동", "기존 우선", "기존 전용", "신규 전용", "제외"]
+        | None = None,
+    ):
+        cfg, rev = await self.guard(i, admin=방식 is not None)
+        if 방식 and not 포럼:
+            raise Notice("방식을 지정할 포럼을 선택해 주세요.")
+        await i.response.defer(thinking=True, ephemeral=False)
+        if 포럼:
+            location_forum(i.guild, 포럼.id)
+        if 방식:
+            if 포럼.id == self.api.cfg.forum and 방식 not in (AUTO, OFF, CREATE):
+                raise Notice(
+                    "캐릭터 검사 포럼은 기본 제외예요. 필요하면 신규 전용으로만 지정할 수 있어요."
+                )
+            policies = dict(cfg.get("policies", {}))
+            if 방식 == AUTO:
+                policies.pop(str(포럼.id), None)
+            else:
+                policies[str(포럼.id)] = 방식
+            cfg["policies"] = policies
+            await self.db.configure(cfg, rev)
+            self.api.policies = policies
+        listing = [포럼] if 포럼 else self.api.forums()
+        candidates = {f.id for f in self.api.catalog(cfg["notify"]).values()}
+        rows = ["## 포럼 사용 방식 · 기존 권한 기준"]
+        for f in listing:
+            perm = f.permissions_for(i.guild.me)
+            status = "자동 후보" if f.id in candidates else "자동 제외"
+            missing = [
+                name
+                for name, value in (
+                    ("보기", perm.view_channel),
+                    ("기록", perm.read_message_history),
+                    ("댓글", perm.send_messages_in_threads),
+                    ("신규", perm.send_messages),
+                    ("반응", perm.add_reactions),
+                    ("웹훅", perm.manage_webhooks),
+                )
+                if not value
+            ]
+            rows.append(
+                f"<#{f.id}> · {self.api.policy(f)} · {status}"
+                + (" · 불가 " + "/".join(missing) if missing else "")
+            )
+        await self.ok(i, "\n".join(rows[:14]))
+        for start in range(14, len(rows), 14):
+            await i.channel.send(
+                "\n".join(rows[start : start + 14]), allowed_mentions=NO_PINGS
+            )
+
+    @ac.describe(
+        번호="이벤트 번호",
+        장소="대표 장소 또는 이동할 장소 이름. 같은 이벤트 안에서 고유하게 입력",
+        포럼="어느 카테고리든 같은 서버의 포럼",
+        기존글="사용할 기존 포럼 글 링크 또는 글 ID",
+        생성실패확인="생성 결과를 모를 때 해당 표식의 글이 실제로 없는지 확인한 뒤에만 사용",
+    )
+    async def bind(
+        self,
+        i: discord.Interaction,
+        번호: Number,
+        장소: ac.Range[str, 1, 60],
+        포럼: discord.ForumChannel,
+        기존글: str | None = None,
+        방식: Literal["자동", "기존 우선", "기존 전용", "신규 전용"] = "자동",
+        생성실패확인: bool = False,
+    ):
+        await self.guard(i, admin=True)
+        await i.response.defer(thinking=True, ephemeral=False)
+        k = place_key(장소)
+        if not k or (기존글 and 방식 == CREATE):
+            raise Notice(
+                "장소와 사용 방식을 확인해 주세요. 신규 전용에는 기존 글을 넣을 수 없어요."
+            )
+        async with self.db.claim(번호) as (e, save):
+            if e.state in ("closed", "rejected", "finishing") or e.closing:
+                raise Notice("종료 단계에서는 장소를 바꿀 수 없어요.")
+            primary = place_key(e.place) == k
+            room = next((r for r in e.rooms if place_key(r.place) == k), None)
+            if room and room.linked and room.anchor:
+                raise Notice(
+                    "이미 연결된 장소예요. 기존 대화를 보호하기 위해 다른 장소 이름을 사용해 주세요."
+                )
+            if k in e.openings and not 생성실패확인:
+                raise Notice(
+                    f"생성 결과 확인이 필요해요. {e.openings[k]['prefix']} 글이 있으면 재시도, 없으면 생성실패확인을 켜 주세요."
+                )
+            if k in e.openings:
+                ticket = e.openings[k]
+                check = self.api.forum(ticket["forum"])
+                if await self.api.candidates(
+                    check, lambda t: t.name.startswith(ticket["prefix"])
+                ):
+                    raise Notice(
+                        "같은 표식의 글이 이미 있어요. /이벤트 재시도로 복구하세요."
+                    )
+                del e.openings[k]
+            f = self.api.forum(포럼.id, main=primary)
+            tid = thread_id(기존글, i.guild_id) if 기존글 else 0
+            if f.id == self.api.cfg.forum and (tid or 방식 not in (AUTO, CREATE)):
+                raise Notice("캐릭터 검사 포럼의 기존 글에는 연결할 수 없어요.")
+            if room and tid == room.thread and room.forum != f.id:
+                raise Notice("글이 속한 포럼과 지정한 포럼이 달라요.")
+            if tid and any(
+                k != other and spec.get("thread") == tid
+                for other, spec in e.routes.items()
+            ):
+                raise Notice("이 글은 이미 다른 장소에 지정됐어요.")
+            if tid and (not room or tid != room.thread):
+                await self.api.find(e, f, 장소, REUSE, tid)
+                owner = await self.db.owner(tid)
+                if owner:
+                    raise Notice(f"이 글은 이미 이벤트 #{owner}에서 사용 중이에요.")
+            if room and not (tid and tid == room.thread):
+                e.rooms.remove(room)
+                e.receipts.pop(f"{room.thread}:anchor", None)
+            if primary:
+                e.forum = f.id
+            e.routes[k] = {
+                "place": 장소,
+                "forum": f.id,
+                "thread": tid,
+                "mode": REUSE if tid else 방식,
+            }
+            e.retry_routes = bool(e.deferred)
+            e.change()
+            await save()
+            self.track(e)
+        await self.ok(
+            i,
+            f"**#{번호} · {plain(장소, 60)}** → <#{f.id}> · "
+            + (f"기존 글 <#{tid}>" if tid else 방식)
+            + "\n이름이 일치하는 장소에 적용돼요. 보류 중인 이동은 다시 확인해요.",
+        )
+
+    @ac.describe(
+        번호="진행 중인 스탠다드",
+        출발지="현황에 표시된 장소명",
+        목적지="장소지정에 등록한 이름 또는 새 장소",
+        주연="이동할 주연 이름을 쉼표로 구분. 생략하면 이동 경로만 열어요",
+        안내="목적지에 게시할 짧은 소개",
+    )
+    async def move(
+        self,
+        i: discord.Interaction,
+        번호: Number,
+        출발지: str,
+        목적지: ac.Range[str, 1, 60],
+        주연: str = "",
+        안내: ac.Range[str, 1, 350] = "이동할 수 있는 길이 열렸습니다.",
+    ):
+        await self.guard(i, admin=True)
+        await i.response.defer(thinking=True, ephemeral=False)
+        async with self.db.claim(번호) as (e, save):
+            origin = next(
+                (
+                    r
+                    for r in e.rooms
+                    if place_key(r.place) == place_key(출발지)
+                    and r.linked
+                    and not r.done
+                ),
+                None,
+            )
+            if (
+                e.kind != STANDARD
+                or e.state != "live"
+                or e.closing
+                or now() >= e.end
+                or not origin
+            ):
+                raise Notice("진행 중인 스탠다드의 출발 장소를 확인해 주세요.")
+            leads = list(dict.fromkeys(n.strip() for n in 주연.split(",") if n.strip()))
+            if any(n not in origin.leads for n in leads) or origin.pending:
+                raise Notice("출발 장소의 주연과 전송 대기 상태를 확인해 주세요.")
+            if not place_key(목적지) or place_key(목적지) == place_key(출발지):
+                raise Notice("출발지와 다른 목적지를 지정해 주세요.")
+            if len(e.deferred) >= 20 or any(
+                x["origin"] == origin.thread
+                and place_key(x["move"]["place"]) == place_key(목적지)
+                for x in e.deferred
+            ):
+                raise Notice("대기 중인 이동을 /이벤트 현황에서 확인해 주세요.")
+            e.deferred.append(
+                {
+                    "origin": origin.thread,
+                    "move": {
+                        "place": 목적지,
+                        "intro": 안내,
+                        "leads": leads,
+                        "picture": backdrop(목적지, AUTO),
+                    },
+                    "error": "",
+                }
+            )
+            e.retry_routes = True
+            e.change()
+            await save()
+        await self.ok(
+            i,
+            f"**#{번호}** · {plain(출발지, 60)} → {plain(목적지, 60)} 이동을 요청했어요. 연결 성공 후에 주연이 이동해요.",
         )
 
     @ac.describe(
@@ -483,7 +757,7 @@ class Events(Engine):
         스토리="운영진만 보는 큰 흐름과 결말 조건",
         소개="스포일러 없는 모집 안내",
         접수시간="휴식, 일반, 대형 순 · 예시 3-7,5-9,10-15 또는 5,8,12",
-        포럼="지정 카테고리 안에서 선택 · 생략 시 기본 포럼",
+        포럼="서버 포럼 선택 · 생략하면 장소명 접두어 또는 기본 포럼 사용",
         장소수="AI가 동시에 사용할 포스트 수의 상한",
         기타="엑스트라, 복선, 금지 사항 등",
         사진="기본 자동 · 장소명으로 사진 종류 선택. 관리실에서 승인한 사진만 사용",
@@ -511,8 +785,14 @@ class Events(Engine):
         start, end = clock(시작), clock(종료)
         dates(start, end, now())
         ranges(접수시간)
-        if 포럼 and 포럼.id == self.api.cfg.forum:
-            raise Notice("캐릭터 검사 포럼은 사용할 수 없어요.")
+        if not place_key(장소):
+            raise Notice("장소 이름에 문자나 숫자를 포함해 주세요.")
+        await i.response.defer(thinking=True, ephemeral=False)
+        fid = (
+            포럼.id
+            if 포럼
+            else await self.api.primary_forum(장소, cfg.get("forum", 0), cfg["notify"])
+        )
         e = new_event(
             cfg,
             STANDARD,
@@ -522,7 +802,7 @@ class Events(Engine):
             cast=cast_of(등장인물),
             place=장소,
             model=choose(self.rp, 모델 or cfg["model"]),
-            forum=포럼.id if 포럼 else None,
+            forum=fid,
             extra=기타,
             freedom=유동성,
             timers=접수시간,
@@ -532,7 +812,6 @@ class Events(Engine):
             picture=backdrop(장소, 사진),
         )
         self.api.targets(e)
-        await i.response.defer(thinking=True, ephemeral=False)
         eid = await self.db.create(e)
         await self.ok(
             i,
@@ -702,7 +981,11 @@ class Events(Engine):
             if e.state in ("closed", "rejected", "finishing"):
                 raise Notice("종료 또는 요약 중인 이벤트예요.")
             timing = "시작" in opts or "종료" in opts
-            if e.kind == STANDARD and (timing or "포럼" in opts):
+            if (
+                (e.kind == STANDARD and timing)
+                or "포럼" in opts
+                or ("장소" in opts and not e.rooms and e.kind == STANDARD)
+            ):
                 await self.guard(i, admin=True)
             if timing:
                 if e.closing and e.state == "live":
@@ -726,11 +1009,37 @@ class Events(Engine):
                     e.state = "scheduled"
                 if e.state in ("scheduled", "live"):
                     e.announce = "일정 변경"
-            if "포럼" in opts:
-                if e.rooms or opts["포럼"].id == self.api.cfg.forum:
-                    raise Notice("발행 전의 이벤트만 일반 포럼으로 바꿀 수 있어요.")
-                e.forum = opts["포럼"].id
-                self.api.targets(e)
+            if "포럼" in opts or "장소" in opts:
+                if e.openings or e.state == "posting":
+                    raise Notice(
+                        "발행 중인 장소 변경은 /이벤트 장소지정을 사용해 주세요."
+                    )
+                old = place_key(e.place)
+                name = field_text(opts.get("장소", e.place), 60).replace("\n", " ")
+                new = place_key(name)
+                if not new or (
+                    new != old
+                    and (
+                        new in e.routes
+                        or any(place_key(r.place) == new for r in e.rooms[1:])
+                    )
+                ):
+                    raise Notice("문자나 숫자가 있는 고유한 장소 이름을 지정해 주세요.")
+                if "포럼" in opts:
+                    if e.rooms:
+                        raise Notice("아직 발행하지 않은 포럼만 바꿀 수 있어요.")
+                    e.forum = opts["포럼"].id
+                    e.routes.pop(old, None)
+                elif new != old and not e.rooms:
+                    e.routes.pop(old, None)
+                    e.forum = self.api.infer(name, e.forum, e.notify, main=True)
+                if e.rooms:
+                    e.rooms[0].place = name
+                    if old in e.routes:
+                        e.routes[new] = dict(e.routes.pop(old), place=name)
+                else:
+                    self.api.targets(e)
+                e.place = name
             if "모델" in opts:
                 e.model = choose(self.rp, opts["모델"])
             if "접수시간" in opts:
@@ -744,12 +1053,6 @@ class Events(Engine):
                 e.cap = opts["장소수"]
             if "등장인물" in opts:
                 apply_cast(e, cast_of(opts["등장인물"], e.cast))
-            if "장소" in opts:
-                e.place = field_text(opts["장소"], 60).replace("\n", " ")
-                if e.rooms:
-                    if any(r.place == e.place for r in e.rooms[1:]):
-                        raise Notice("이미 사용한 장소 이름이에요.")
-                    e.rooms[0].place = e.place
             for label, key, n in (
                 ("제목", "title", 70),
                 ("소개", "brief", 350),
@@ -825,7 +1128,9 @@ class Events(Engine):
                     (
                         r
                         for r in e.rooms
-                        if r.place == 배치 and (not r.done or e.state == "waiting")
+                        if r.linked
+                        and r.place == 배치
+                        and (not r.done or e.state == "waiting")
                     ),
                     None,
                 )
@@ -849,6 +1154,8 @@ class Events(Engine):
                 e.cast[name]["url"] = "" if 사진주소 == "-" else image_url(사진주소)
             e.change()
             e.warned_hook = False
+            for r in e.rooms:
+                r.warned_hook = False
             await save()
         await self.ok(
             i,
@@ -873,6 +1180,7 @@ class Events(Engine):
 
     @staticmethod
     def unblock(e):
+        e.retry_routes = bool(e.deferred) and e.state == "live"
         for r in e.rooms:
             r.retry = r.failures = 0
         e.change()
@@ -881,7 +1189,7 @@ class Events(Engine):
         await self.guard(i)
         await i.response.defer(thinking=True, ephemeral=False)
         async with self.db.claim(번호) as (e, save):
-            if not (e.retry or any(r.failures for r in e.rooms)):
+            if not (e.retry or e.deferred or any(r.failures for r in e.rooms)):
                 raise Notice("재시도할 작업이 없어요.")
             self.unblock(e)
             await save()

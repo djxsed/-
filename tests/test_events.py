@@ -43,6 +43,7 @@ PLOT = {
     "place": "정문",
 }
 MOVE = {
+    "forum": "F1",
     "place": "옥상",
     "leads": ["정호"],
     "intro": "계단을 올라간다.",
@@ -65,6 +66,7 @@ OUTPUT = {
     "branches": [],
 }
 PLAN = {
+    "forum": "F1",
     "title": "교실의 소음",
     "brief": "발소리",
     "plot": "교실을 살핀다",
@@ -166,7 +168,7 @@ class Unit(IsolatedAsyncioTestCase):
         rp = rp_for()
         async with AcademyBot(rp.service, rp) as bot:
             group = bot.tree.get_command("이벤트", guild=bot.server).to_dict(bot.tree)
-            self.assertEqual(len(group["options"]), 11)
+            self.assertEqual(len(group["options"]), 14)
             e = new_event(CFG, "스탠다드", **PLOT)
             r = Room(1, "정문", ["가람"], turns=4, after=8)
             e.rooms.append(r)
@@ -215,7 +217,7 @@ class Unit(IsolatedAsyncioTestCase):
 
 
 @skipUnless(os.getenv("TEST_PG_DSN"), "테스트 전용 DB 필요")
-class Flow(IsolatedAsyncioTestCase):
+class EventCase(IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.stack = ExitStack()
         self.addCleanup(self.stack.close)
@@ -252,6 +254,19 @@ class Flow(IsolatedAsyncioTestCase):
             get_channel=self.chans.get,
             get_role={51: self.manager, 52: self.role}.get,
         )
+        self.g.forums = [self.forum]
+        self.g.active_threads = AsyncMock(return_value=[])
+        for f in (self.staff, self.news, self.forum):
+            f.guild = self.g
+        self.news.type = self.staff.type = discord.ChannelType.text
+        self.forum.type = discord.ChannelType.forum
+        self.forum.threads = []
+        self.forum.archived_threads = lambda **k: items([])
+        for role in (self.role, self.manager):
+            role.guild = self.g
+            role.managed = False
+        self.role.name = "이벤트 소식"
+        self.manager.name = "이벤트 관리자"
         self.bot.get_guild = lambda gid: self.g
         self.bot.get_channel = self.chans.get
         self.i = NS(
@@ -274,9 +289,8 @@ class Flow(IsolatedAsyncioTestCase):
             self.i,
             self.manager,
             self.role,
-            NS(id=53),
-            self.forum,
             self.news,
+            self.forum,
             세계관=CFG["world"],
         )
         self.assertFalse(self.i.response.defer.await_args.kwargs["ephemeral"])
@@ -311,32 +325,52 @@ class Flow(IsolatedAsyncioTestCase):
             m = NS(
                 id=sf(self.t) + self.seq,
                 content=content,
+                type=discord.MessageType.default,
                 kw=kw,
+                author=NS(id=9, bot=True),
+                webhook_id=None,
                 reactions=[],
                 edit=AsyncMock(),
             )
+            if isinstance(c, discord.Thread):
+                c.archived = False
+                m.jump_url = f"https://discord.com/channels/{self.g.id}/{c.id}/{m.id}"
+                m.add_reaction = AsyncMock()
+                m.reactions = [NS(emoji="✅", users=lambda **kw: items(self.subs))]
             c.messages[m.id] = m
             return m
 
         c.send = AsyncMock(side_effect=send)
+        c.history = lambda **kw: items(list(c.messages.values()))
         c.fetch_message = AsyncMock(side_effect=c.messages.__getitem__)
         self.chans[cid] = c
         return c
 
-    async def create_thread(self, **kw):
+    def thread(self, f, title, *, owner=710, archived=False):
         self.seq += 1
-        c = self.channel(sf(self.t) + self.seq, discord.Thread)
+        c = self.channel(
+            sf(self.t - (86400 if owner != 9 else 0)) + self.seq, discord.Thread
+        )
         c.guild = self.g
-        c.parent_id = 18
-        c.parent = self.forum
-        c.archived = c.locked = False
-        c.history = lambda **k: items(c.comments)
+        c.type = discord.ChannelType.public_thread
+        c.owner_id = owner
+        c.name = title
+        c.parent_id = f.id
+        c.parent = f
+        c.archived, c.locked = archived, False
+        c.history = lambda **k: items(c.comments + list(c.messages.values()))
+        if not archived:
+            f.threads.append(c)
+        return c
+
+    async def create_thread(self, *, forum=None, **kw):
+        f = forum or self.forum
+        c = self.thread(f, kw["name"], owner=9)
         m = await c.send(kw.pop("content"), **kw)
-        m.jump_url = f"https://discord.com/channels/1/{c.id}/{m.id}"
-        m.add_reaction = AsyncMock()
-        rx = NS(users=lambda **kw: items(self.subs))
-        rx.emoji = "✅"
-        m.reactions = [rx]
+        del c.messages[m.id]
+        m.id = c.id
+        m.jump_url = f"https://discord.com/channels/{self.g.id}/{c.id}/{m.id}"
+        c.messages[c.id] = m
         return NS(thread=c, message=m)
 
     async def run_one(self, eid):
@@ -385,6 +419,8 @@ class Flow(IsolatedAsyncioTestCase):
         self.assertTrue(all(r.deadline == START + 420 for r in e.rooms))
         return e
 
+
+class Flow(EventCase):
     async def test_standard_flow(self):
         e = await self.begin()
         async with self.db.claim(e.eid):
