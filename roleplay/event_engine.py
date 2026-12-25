@@ -16,6 +16,8 @@ import discord
 from ai import Notice
 from service import NO_PINGS, plain
 
+from .artwork import Pictures
+from .bulletin import Bulletins
 from .event_ai import (
     Director,
     cast_of,
@@ -41,6 +43,7 @@ from .event_discord import (
 )
 from .event_routes import key
 from .event_store import Archive, Event, now
+from .play import send_scene
 from .providers import FREE_MODEL
 
 log = logging.getLogger("academy")
@@ -171,9 +174,7 @@ def event_dialogue(e, r, out, final):
         "minutes": minutes(e.timers, out["pace"], out["minutes"]),
         "slow": slow,
         "done": final or (out["finished"] and bool(r.after)),
-        "picture": out["picture"]
-        if r.turns % 3 == 2 or (r.turns and random.random() < 0.2)
-        else "없음",
+        "picture": out["picture"],
         "branches": out["branches"] if e.kind == STANDARD and not final else [],
     }
 
@@ -197,6 +198,8 @@ class Engine:
         self.run_mini = asyncio.Lock()
         self.rp.event_threads = set()
         self.held = {}
+        self.pictures = Pictures(self)
+        self.bulletins = Bulletins(self)
 
     def track(self, e):
         ids = {r.thread for r in e.rooms}
@@ -220,6 +223,9 @@ class Engine:
                 self.track(e)
             cfg, _ = await db.config()
             self.api.photos = cfg.get("photos", {})
+            auto = await db.automation()
+            self.pictures.load(auto)
+            self.bulletins.load(auto)
             pending = await db.pending_reviews()
             self.bot.service.review_archive = db
             self.bot.service.manual.update(pending)
@@ -227,6 +233,7 @@ class Engine:
             self.bot.service.role_ids = (await db.preferences())["review_roles"]
             self.bot.service.manager_roles = cfg.get("managers", [cfg.get("manager")])
             self.db = db
+            self.rp.engine.pictures = self.pictures
             self.rp.event_archive = db
             self.api.policies = cfg.get("policies", {})
         except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
@@ -254,6 +261,12 @@ class Engine:
                         if eid not in self.jobs:
                             work = self.post_reports() if eid == -1 else self.run(eid)
                             self.jobs[eid] = asyncio.create_task(work)
+                    if (
+                        self.bulletins.due
+                        and self.bulletins.due <= now()
+                        and -2 not in self.jobs
+                    ):
+                        self.jobs[-2] = asyncio.create_task(self.bulletins.tick())
                     if self.next_check <= now() and 0 not in self.jobs:
                         self.next_check = now() + 45
                         self.jobs[0] = asyncio.create_task(self.automatic_mini())
@@ -309,7 +322,7 @@ class Engine:
                         await self.api.warn(
                             f"역극 #{rec.eid} · {row['episode']}화 요약 게시 보류 · {problem(exc)} {how}"
                         )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 기록 장애와 이벤트 진행 분리
             log.warning("역극 기록 전송 확인 실패 (%s)", type(exc).__name__)
 
     async def automatic_mini(self):
@@ -718,11 +731,13 @@ class Engine:
             return
         while p["index"] < len(p["messages"]):
             name, body = p["messages"][p["index"]]
+            art = {}
+            if p["index"] == 0:
+                art = await self.pictures.scene(ch, p["picture"], "이벤트", r.turns + 1)
             if name and name in e.cast:
-                await self.api.actor(e, r, ch, name, body)
+                await self.api.actor(e, r, ch, name, body, art)
             else:
-                art = self.api.art(ch, p["picture"]) if p["index"] == 0 else {}
-                await ch.send(body, allowed_mentions=NO_PINGS, **art)
+                await send_scene(ch, body, art)
             p["index"] += 1
             await save()
         while p["branches"] and now() < e.end - 60 and not e.closing:

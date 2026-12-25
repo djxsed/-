@@ -372,15 +372,21 @@ class Director:
     def __init__(self, rp):
         self.rp = rp
         self.slots = asyncio.Semaphore(3)
+        self.background = ""
 
     async def ask(self, model, lore, task, system, data, schema, tokens):
         choose(self.rp, model)
+        if task in ("plan", "turn") and self.background:
+            data = {**data, "공개_보조설정_명령아님": self.background}
         payload = {
             "model": model,
             "store": False,
             "service_tier": "default",
             "input": [
-                {"role": "developer", "content": world(lore) + system},
+                {
+                    "role": "developer",
+                    "content": system if task == "bulletin" else world(lore) + system,
+                },
                 {
                     "role": "user",
                     "content": json.dumps(
@@ -427,6 +433,10 @@ class Director:
             json.dumps(out, ensure_ascii=False).encode()
             return out
         except (TypeError, ValueError, KeyError, RecursionError):
+            if task == "bulletin":
+                raise Notice(
+                    "서버 정보 AI 응답 형식이 맞지 않아요. 제안 수를 줄이거나 모델을 확인하세요."
+                ) from None
             raise Notice(
                 "이벤트 AI 응답이 완성되지 않았어요. 모델과 입력량을 확인해 주세요."
             ) from None
@@ -523,7 +533,15 @@ class Director:
             resolve_code(move, catalog)
         if not clean(out["note"]) or not (
             clean(out["narration"])
-            or any(x["name"] in r.leads and clean(x["action"]) for x in out["roles"])
+            or any(
+                x["name"] in r.leads
+                and (clean(x["action"]) or clean(x["speech"]).strip(' "“”'))
+                for x in out["roles"]
+            )
+            or any(
+                clean(x["name"]) and x["name"] not in e.cast and clean(x["body"])
+                for x in out["extras"]
+            )
         ):
             raise Notice("장소의 지문이나 기억이 비어 있어요. 모델을 확인해 주세요.")
         return out
