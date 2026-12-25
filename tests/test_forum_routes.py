@@ -503,7 +503,7 @@ class MultiForum(EventCase):
 
     async def test_mini_uses_model_catalog_and_blocks_unlisted_forum(self):
         f = self.add_forum(23, "기숙사")
-        await self.en.setup(self.i, self.manager, self.role, self.news)
+        await self.en.setup(self.i, 포럼해제=True)
         cfg, _ = await self.db.config()
         self.assertFalse(cfg["forum"])
         self.rp.free._request.side_effect = lambda p: result(
@@ -725,7 +725,7 @@ class MultiForum(EventCase):
         self.assertEqual(json.loads(raw), body)
 
     async def test_no_default_unique_place_and_two_matching_forums(self):
-        await self.en.setup(self.i, self.manager, self.role, self.news)
+        await self.en.setup(self.i, 포럼해제=True)
         aml = self.add_forum(21, "A.M.L. 반-요괴-협회")
         first = self.old(aml, "정문")
         e = await self.draft()

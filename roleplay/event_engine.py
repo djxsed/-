@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
+import re
 import secrets
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import discord
 
@@ -21,11 +24,21 @@ from .event_ai import (
     clip,
     field_text,
     minutes,
+    pages,
     ranges,
     weekends,
     world,
 )
-from .event_discord import DELIVERY_ERRORS, MINI, STANDARD, Forum, collect, link
+from .event_discord import (
+    DELIVERY_ERRORS,
+    MINI,
+    STANDARD,
+    Forum,
+    check_record_channel,
+    collect,
+    link,
+    report_text,
+)
 from .event_routes import key
 from .event_store import Archive, Event, now
 from .providers import FREE_MODEL
@@ -61,11 +74,11 @@ def new_event(
     world(cfg["world"])
     return Event(
         kind=kind,
-        title=field_text(title, 70).replace("\n", " "),
-        brief=field_text(brief, 350),
-        plot=field_text(plot, 3000),
+        title=field_text(title).replace("\n", " "),
+        brief=field_text(brief),
+        plot=field_text(plot),
         cast=cast,
-        place=field_text(place, 60).replace("\n", " "),
+        place=field_text(place).replace("\n", " "),
         forum=forum or cfg["forum"],
         category=cfg.get("category") or 0,
         notify=cfg["notify"],
@@ -87,6 +100,9 @@ def restart(e):
     e.closing = False
     e.closing_reason = e.proposal = ""
     e.cut = 0
+    e.performed.clear()
+    e.guests.clear()
+    e.public_text = ""
     for r in e.rooms:
         r.after = r.turns = r.retry = r.failures = r.idle = r.slow = r.deadline = 0
         r.done = False
@@ -98,7 +114,7 @@ def restart(e):
 def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
-    intro = clean(out["narration"], 1150)
+    intro = clean(out["narration"])
     header = f"## {plain(r.place, 65)} · {e.episode}화" if not r.after else ""
     if intro or header:
         messages.append(["", (header + "\n" + intro).strip()])
@@ -106,8 +122,8 @@ def event_dialogue(e, r, out, final):
         name = part["name"]
         if name not in r.leads or name not in e.cast:
             continue
-        move = clean(part["action"], 720)
-        speech = clean(part["speech"], 750).strip(' "“”')
+        move = clean(part["action"])
+        speech = clean(part["speech"]).strip(' "“”')
         if move or speech:
             messages.append(
                 [
@@ -126,11 +142,11 @@ def event_dialogue(e, r, out, final):
     extras = []
     for item in out["extras"]:
         name = plain(item["name"], 32)
-        body = clean(item["body"], 180)
+        body = clean(item["body"])
         if name and name not in e.cast and body:
             extras.append(f"**[{name}]** {body}")
     if extras:
-        messages.append(["", clip("\n".join(extras), 1850)])
+        messages.append(["", "\n".join(extras)])
     slow = 0 if out["progress"] else r.slow + 1
     clue = clean(out["clue"], 260)
     if not final and not out["finished"] and (slow >= 2 or (r.turns + 1) % 5 == 0):
@@ -142,7 +158,12 @@ def event_dialogue(e, r, out, final):
         messages.append(["", f"### 💡 단서\n{clue}"])
         slow = 0
     return {
-        "messages": messages,
+        "messages": [
+            [name, page]
+            for name, body in messages
+            for page in pages(body)
+            if page.strip()
+        ],
         "index": 0,
         "clue": clue,
         "note": clean(out["note"], 650),
@@ -199,6 +220,12 @@ class Engine:
                 self.track(e)
             cfg, _ = await db.config()
             self.api.photos = cfg.get("photos", {})
+            pending = await db.pending_reviews()
+            self.bot.service.review_archive = db
+            self.bot.service.manual.update(pending)
+            self.bot.service.persisted = set(pending)
+            self.bot.service.role_ids = (await db.preferences())["review_roles"]
+            self.bot.service.manager_roles = cfg.get("managers", [cfg.get("manager")])
             self.db = db
             self.rp.event_archive = db
             self.api.policies = cfg.get("policies", {})
@@ -222,16 +249,68 @@ class Engine:
         while not self.bot.is_closed():
             if self.bot.is_ready() and self.bot.connected:
                 try:
-                    for eid in await self.db.due():
-                        if eid not in self.jobs or self.jobs[eid].done():
-                            self.jobs[eid] = asyncio.create_task(self.run(eid))
                     self.jobs = {k: v for k, v in self.jobs.items() if not v.done()}
+                    for eid in await self.db.due():
+                        if eid not in self.jobs:
+                            work = self.post_reports() if eid == -1 else self.run(eid)
+                            self.jobs[eid] = asyncio.create_task(work)
                     if self.next_check <= now() and 0 not in self.jobs:
                         self.next_check = now() + 45
                         self.jobs[0] = asyncio.create_task(self.automatic_mini())
                 except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
                     log.warning("이벤트 시계 확인 실패 (%s)", type(exc).__name__)
             await asyncio.sleep(5)
+
+    async def post_reports(self):
+        """게시 실패가 다음 회차와 지갑 처리를 막지 않도록 독립 실행한다."""
+        try:
+            for _ in range(5):
+                row = await self.db.next_post()
+                if not row:
+                    return
+                rec = SimpleNamespace(
+                    eid=row["eid"], receipts=json.loads(row["receipts"])
+                )
+
+                async def save(record=row, posted=rec):
+                    await self.db.post_progress(record, posted.receipts)
+
+                try:
+                    ch = self.api.guild.get_channel(row["channel"])
+                    check_record_channel(self.api.guild, ch)
+                    pref = await self.db.preferences()
+                    field = "npc_channel" if row["kind"] == "NPC" else "event_channel"
+                    if pref[field] != ch.id:
+                        raise Notice(
+                            "기록 채널이 변경되어 기존 기록을 다른 채널에 게시하지 않았어요."
+                        )
+                    first = 0
+                    for index, part in enumerate(pages(report_text(row))):
+                        if not part.strip():
+                            continue
+                        mid = await self.api.once(
+                            rec,
+                            ch,
+                            f"report-{row['episode']}-{index}",
+                            part,
+                            save,
+                            allowed_mentions=NO_PINGS,
+                        )
+                        first = first or mid
+                    await self.db.post_progress(row, rec.receipts, message=first)
+                except DELIVERY_ERRORS as exc:
+                    await self.db.post_progress(row, rec.receipts, failed=True)
+                    if row["failures"] in (0, 2):
+                        how = (
+                            "1분 뒤 재시도해요."
+                            if row["failures"] == 0
+                            else "권한과 기존 채널을 확인한 뒤 /기록재시도를 사용해 주세요."
+                        )
+                        await self.api.warn(
+                            f"역극 #{rec.eid} · {row['episode']}화 요약 게시 보류 · {problem(exc)} {how}"
+                        )
+        except Exception as exc:
+            log.warning("역극 기록 전송 확인 실패 (%s)", type(exc).__name__)
 
     async def automatic_mini(self):
         try:
@@ -300,6 +379,7 @@ class Engine:
                     cfg, _ = await self.db.config()
                     self.api.policies = cfg.get("policies", {})
                     self.api.photos = cfg.get("photos", {})
+                    self.auto_photos = cfg.get("auto_photos", False)
                     await self.advance(e, save)
                 except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
                     e.failures += 1
@@ -375,7 +455,8 @@ class Engine:
             info = await self.ai.summarize(e, times)
             if not clean(info["summary"], 1100):
                 raise Notice("요약 응답이 비어 있어요.")
-            e.last = clean(info["summary"], 1100)
+            e.last = clean(info["summary"])
+            e.public_text = re.sub(r"(?:배역|참여자)[a-f0-9]{10}", "참여자", e.last)
             slot = info["weekend"] if 0 <= info["weekend"] < len(times) else 2
             e.proposal = (
                 ("완결 권장" if info["complete"] else "다음 회차 권장")
@@ -385,6 +466,15 @@ class Engine:
         except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
             # 최종 호출이 실패해도 각 장소의 검증된 누적 요약은 보존한다.
             e.last = "\n".join(f"{r.place} — {r.note or '기록 없음'}" for r in e.rooms)
+            # 운영진용 기억에 남은 비공개 설정이 게시되지 않게 이미 발행한 지문만 발췌한다.
+            e.public_text = "마지막 공개 장면\n" + (
+                "\n".join(
+                    f"{r.place} — {r.recent}"
+                    for r in e.rooms
+                    if r.linked and r.turns and r.recent
+                )
+                or "이번 회차에 기록된 장면이 없어요."
+            )
             slot = 2
             e.proposal = "장소별 요약과 기본 토요일 20시를 사용했어요. " + problem(exc)
         duration = max(60, e.end - e.start)
@@ -407,7 +497,15 @@ class Engine:
             self.api.catalog(e.notify) if e.kind == STANDARD and not closing else {}
         )
         out = await self.ai.turn(e, r, lines, bool(closing), max(0, e.end - t), catalog)
-        return event_dialogue(e, r, out, closing)
+        pending = event_dialogue(e, r, out, closing)
+        pending["guests"] = list(
+            dict.fromkeys(
+                m[1]
+                for line in lines
+                if (m := re.fullmatch(r"배역[a-f0-9]{10}\((.+)\)", line["화자"]))
+            )
+        )
+        return pending
 
     async def fail_room(self, e, r, exc, save):
         r.failures += 1
@@ -451,7 +549,7 @@ class Engine:
                 await self.fail_room(e, r, exc, save)
 
     async def branch(self, e, r, move, ch, save):
-        name = " ".join(clean(move["place"], 60).split())
+        name = " ".join(clean(move["place"]).split())
         # 같은 제목이라도 다른 포럼의 목적지라면 구별 가능한 포럼 이름을 붙인다.
         # 관리실이 직접 지정한 경로가 모델의 추측보다 우선한다.
         hint = move.get("target_forum", 0)
@@ -460,7 +558,7 @@ class Engine:
             fid = self.api.infer(name, r.forum, e.notify, hint=hint)
             if fid != same.forum:
                 prefix = clean(self.api.forum(fid).name, 60)
-                if not key(prefix) or len(prefix + " " + name) > 60:
+                if not key(prefix):
                     raise Notice(
                         "다른 포럼의 같은 장소 이름이에요. 짧고 구별되는 이름으로 장소를 지정해 주세요."
                     )
@@ -511,6 +609,7 @@ class Engine:
             save,
             allowed_mentions=NO_PINGS,
         )
+        await self.api.long_intro(e, ch, "move-" + marker, move["intro"], save, 350)
         dest.leads.extend(n for n in leads if n not in dest.leads)
         r.leads = [n for n in r.leads if n not in leads]
         dest.linked = True
@@ -531,7 +630,7 @@ class Engine:
             return True
         except DELIVERY_ERRORS as exc:
             # 이동 실패로 원래 장소의 마감이나 같은 차례의 다른 이동을 중지하지 않는다.
-            place = clean(move["place"], 60)
+            place = clean(move["place"])
             previous = next(
                 (
                     x
@@ -542,7 +641,7 @@ class Engine:
             )
             if previous:
                 previous["error"] = problem(exc)
-            elif key(place) and key(place) != key(r.place) and len(e.deferred) < 20:
+            elif key(place) and key(place) != key(r.place):
                 e.deferred.append(
                     {"origin": r.thread, "move": move, "error": problem(exc)}
                 )
@@ -641,6 +740,10 @@ class Engine:
                 ]
             p["branches"].pop(0)
             await save()
+        e.guests = list(dict.fromkeys([*e.guests, *p.get("guests", [])]))
+        e.performed = list(
+            dict.fromkeys([*e.performed, *(n for n, _ in p["messages"] if n)])
+        )
         r.note = p["note"]
         r.recent = clip(
             "\n".join(f"{name} {text}" for name, text in p["messages"]), 1000

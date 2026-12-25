@@ -15,8 +15,8 @@ from ai import AI, Notice
 from roleplay.commands import Roleplay
 from roleplay.events import Events
 from roleplay.settings import Options
-from rules import TIERS, Rules
-from service import NO_PINGS, Config, Service, author_comment
+from rules import CHECK, TIERS, Rules
+from service import NO_PINGS, Config, Service, author_comment, read_application
 
 log = logging.getLogger("academy")
 
@@ -110,6 +110,7 @@ class AcademyBot(discord.Client):
     def __init__(self, service: Service, rp: Roleplay):
         intents = discord.Intents.none()
         intents.guilds = intents.guild_messages = intents.message_content = True
+        intents.guild_reactions = True
         super().__init__(intents=intents, allowed_mentions=NO_PINGS, max_messages=None)
         self.service = service
         self.server = discord.Object(id=service.cfg.guild)
@@ -131,12 +132,15 @@ class AcademyBot(discord.Client):
         self.tree.error(self.report_error)
 
     async def on_thread_delete(self, thread):
+        if thread.id in self.service.manual:
+            await self.service.clear_manual(thread.id)
         if scene := self.rp.engine.scenes.get(thread.id):
             await self.rp.engine.end(scene)
 
     async def on_thread_update(self, before, after):
         if after.archived or after.locked:
-            await self.on_thread_delete(after)
+            if scene := self.rp.engine.scenes.get(after.id):
+                await self.rp.engine.end(scene, self.rp.event_archive)
 
     async def setup_hook(self):
         await self.events.open()
@@ -205,6 +209,37 @@ class AcademyBot(discord.Client):
         thread = self.forum_thread(message.guild.id, message.channel.id)
         if thread and message.id != thread.id and author_comment(message, thread.owner_id):
             await self.check_post_change(thread)
+
+    async def on_raw_reaction_add(self, payload):
+        # 오리진 요청과 일치하는 첫 글을 관리실 운영진이 직접 승인한 경우에 한한다.
+        if (
+            payload.message_id != payload.channel_id
+            or str(payload.emoji) != CHECK
+            or payload.channel_id not in self.service.manual
+        ):
+            return
+        thread = self.forum_thread(payload.guild_id, payload.channel_id)
+        member = payload.member
+        if not thread or not member or member.bot or member.id == thread.owner_id:
+            return
+        staff = thread.guild.get_channel(self.service.cfg.staff)
+        if not (
+            staff
+            and staff.permissions_for(member).view_channel
+            and thread.permissions_for(member).manage_threads
+        ):
+            return
+        try:
+            first = await thread.fetch_message(thread.id)
+            _, current = await read_application(thread, first)
+            if (
+                self.service.manual.get(thread.id) == current.signature
+                and first.author.id == thread.owner_id
+                and await self.service.clear_manual(thread.id)
+            ):
+                await self.service.grant_review_roles(thread.guild, first)
+        except discord.HTTPException as exc:
+            log.warning("오리진 승인 확인 실패 (%s)", exc.code)
 
     async def on_raw_message_edit(self, payload):
         if "content" not in payload.data:

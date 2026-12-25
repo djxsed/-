@@ -94,6 +94,11 @@ class Event:
     no_ping: bool = False
     deferred: list = field(default_factory=list)
     retry_routes: bool = False
+    guests: list[str] = field(default_factory=list)
+    performed: list[str] = field(default_factory=list)
+    public_text: str = ""
+    writing: str = ""
+    output_tokens: int = 0
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)
@@ -158,6 +163,36 @@ CREATE TABLE IF NOT EXISTS academy_events.episodes (
     summary text NOT NULL, notes jsonb NOT NULL, saved_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (guild,eid,episode)
 );
+-- 운영 설정은 이벤트 도입 전에도 일반 NPC 역극과 검사가 독립적으로 사용할 수 있다.
+CREATE TABLE IF NOT EXISTS academy_events.preferences (
+    guild bigint PRIMARY KEY,
+    event_channel bigint NOT NULL DEFAULT 0, npc_channel bigint NOT NULL DEFAULT 0,
+    review_roles bigint[] NOT NULL DEFAULT '{}'
+);
+ALTER TABLE academy_events.preferences ENABLE ROW LEVEL SECURITY;
+-- 오리진은 승인 대기 중인 글의 식별자와 변경 확인용 서명만 보존한다.
+CREATE TABLE IF NOT EXISTS academy_events.review_queue (
+    guild bigint NOT NULL, thread bigint NOT NULL, signature text NOT NULL,
+    PRIMARY KEY(guild,thread)
+);
+ALTER TABLE academy_events.review_queue ENABLE ROW LEVEL SECURITY;
+-- 기존 회차는 공개하지 않는다. 새 회차의 명단과 전송 진행 상황을 함께 저장한다.
+ALTER TABLE academy_events.episodes
+    ADD COLUMN IF NOT EXISTS kind text,
+    ADD COLUMN IF NOT EXISTS title text,
+    ADD COLUMN IF NOT EXISTS names text[],
+    ADD COLUMN IF NOT EXISTS guests text[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS public_text text NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS channel bigint NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS message bigint NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS receipts jsonb NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS next_try bigint,
+    ADD COLUMN IF NOT EXISTS token text,
+    ADD COLUMN IF NOT EXISTS lease bigint NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS event_sending ON academy_events.episodes (guild,next_try)
+    WHERE next_try IS NOT NULL;
+CREATE INDEX IF NOT EXISTS event_recent ON academy_events.episodes (guild,saved_at DESC);
 CREATE TABLE IF NOT EXISTS academy_events.thread_claims (
     guild bigint NOT NULL, thread bigint NOT NULL, eid bigint NOT NULL,
     PRIMARY KEY(guild,thread),
@@ -288,12 +323,178 @@ class Archive:
 
     async def due(self):
         rows = await self.db.pool.fetch(
-            """SELECT eid FROM academy_events.runs
-            WHERE guild=$1 AND wake <= $2 AND lease <= $2 ORDER BY wake LIMIT 20""",
+            # 양수는 진행할 이벤트, -1은 보낼 요약이다. 대기 중에는 추가 DB 왕복이 없다.
+            """(SELECT eid FROM academy_events.runs
+                 WHERE guild=$1 AND wake <= $2 AND lease <= $2 ORDER BY wake LIMIT 20)
+               UNION ALL SELECT -1::bigint WHERE EXISTS (
+                   SELECT FROM academy_events.episodes
+                   WHERE guild=$1 AND next_try<=$2 AND lease<=$2 AND message=0 AND channel<>0
+               )""",
             self.guild,
             now(),
         )
         return [r["eid"] for r in rows]
+
+    async def preferences(self):
+        row = await self.db.pool.fetchrow(
+            "SELECT * FROM academy_events.preferences WHERE guild=$1", self.guild
+        )
+        return (
+            dict(row) if row else dict(event_channel=0, npc_channel=0, review_roles=[])
+        )
+
+    async def set_channels(self, event_channel, npc_channel):
+        await self.db.pool.execute(
+            """INSERT INTO academy_events.preferences(guild,event_channel,npc_channel)
+               VALUES($1,$2,$3) ON CONFLICT(guild) DO UPDATE SET
+               event_channel=excluded.event_channel,npc_channel=excluded.npc_channel""",
+            self.guild,
+            event_channel,
+            npc_channel,
+        )
+
+    async def pending_reviews(self):
+        rows = await self.db.pool.fetch(
+            "SELECT thread,signature FROM academy_events.review_queue WHERE guild=$1",
+            self.guild,
+        )
+        return {r["thread"]: r["signature"] for r in rows}
+
+    async def queue_review(self, thread, signature):
+        await self.db.pool.execute(
+            """INSERT INTO academy_events.review_queue(guild,thread,signature)
+               VALUES ($1,$2,$3) ON CONFLICT(guild,thread) DO UPDATE SET signature=excluded.signature""",
+            self.guild,
+            thread,
+            signature,
+        )
+
+    async def remove_review(self, thread, signature):
+        return await self.db.pool.fetchval(
+            """DELETE FROM academy_events.review_queue WHERE guild=$1 AND thread=$2
+               AND signature=$3 RETURNING thread""",
+            self.guild,
+            thread,
+            signature,
+        )
+
+    async def set_roles(self, role_ids):
+        await self.db.pool.execute(
+            """INSERT INTO academy_events.preferences(guild,review_roles)
+               VALUES($1,$2) ON CONFLICT(guild) DO UPDATE SET review_roles=excluded.review_roles""",
+            self.guild,
+            role_ids,
+        )
+
+    async def begin_npc(self):
+        # 이벤트와 번호를 공유한다. 포스트를 재사용해도 서로 다른 역극이다.
+        row = await self.db.pool.fetchrow(
+            """SELECT nextval('academy_events.runs_eid_seq'::regclass) AS id,
+               COALESCE((SELECT npc_channel FROM academy_events.preferences WHERE guild=$1),0) AS channel""",
+            self.guild,
+        )
+        return row["id"], row["channel"]
+
+    async def save_npc(self, rid, channel, place, names, guests, prose):
+        # 시작 때 고지한 채널이 변경되었으면 새 채널로 대화 내용을 옮기지 않는다.
+        return await self.db.pool.fetchval(
+            """INSERT INTO academy_events.episodes
+               (guild,eid,episode,kind,title,names,guests,summary,notes,public_text,channel,next_try)
+               SELECT guild,$2,1,'NPC',$4,$5,$6,$7,'[]',$7,npc_channel,0
+               FROM academy_events.preferences WHERE guild=$1 AND npc_channel=$3 AND npc_channel<>0
+               ON CONFLICT DO NOTHING RETURNING eid""",
+            self.guild,
+            rid,
+            channel,
+            place,
+            names,
+            guests,
+            prose,
+        )
+
+    async def choices(self, prefix, completed):
+        return await self.db.pool.fetch(
+            """SELECT eid, state, left(body->>'title', 80) AS title
+               FROM academy_events.runs WHERE guild=$1 AND starts_with(eid::text,$2)
+               AND (NOT $3::boolean OR state IN ('closed','rejected'))
+               ORDER BY (state NOT IN ('closed','rejected')) DESC, eid DESC LIMIT 25""",
+            self.guild,
+            prefix,
+            completed,
+        )
+
+    async def search_runs(self, query, state, offset):
+        return await self.db.pool.fetch(
+            """SELECT r.eid,r.state,r.body->>'title' AS title,r.body->>'episode' AS episode,
+                      ARRAY(SELECT jsonb_object_keys(r.body->'cast')) AS names
+               FROM academy_events.runs r
+               WHERE r.guild=$1 AND ($2::text IS NULL OR r.state=$2)
+               AND ($3='' OR strpos(lower(r.body->>'title'),lower($3))>0
+                       OR EXISTS (SELECT 1 FROM jsonb_object_keys(r.body->'cast') n
+                                  WHERE strpos(lower(n),lower($3))>0))
+               ORDER BY eid DESC LIMIT 9 OFFSET $4""",
+            self.guild,
+            state,
+            query,
+            offset,
+        )
+
+    async def lookup(self, eid, episode, character, channels, offset):
+        # NULL은 관리실 운영진, 그 외에는 게시가 완료됐고 호출자가 읽을 수 있는 채널만.
+        return await self.db.pool.fetch(
+            """WITH records AS (
+                 SELECT p.eid,p.episode,p.saved_at,p.channel,p.message,p.guests,p.public_text,
+                   COALESCE(p.title,r.body->>'title') AS title,
+                   COALESCE(p.kind,r.body->>'kind') AS kind, p.names IS NULL AS legacy,
+                   COALESCE(p.names,ARRAY(SELECT jsonb_object_keys(r.body->'cast'))) AS names
+                 FROM academy_events.episodes p LEFT JOIN academy_events.runs r USING(guild,eid)
+                 WHERE p.guild=$1 AND ($2::bigint IS NULL OR p.eid=$2)
+                   AND ($3::int IS NULL OR p.episode=$3)
+                   AND ($4::bigint[] IS NULL OR (p.message<>0 AND p.channel=ANY($4)))
+               ) SELECT * FROM records
+               WHERE $5='' OR EXISTS (SELECT 1 FROM unnest(names || guests) n
+                                      WHERE strpos(lower(n),lower($5))>0)
+               ORDER BY saved_at DESC,eid DESC,episode DESC LIMIT 9 OFFSET $6""",
+            self.guild,
+            eid,
+            episode,
+            channels,
+            character,
+            offset,
+        )
+
+    async def delete_event(self, eid):
+        async with self.db.tx() as c:
+            row = await c.fetchrow(
+                """SELECT state,lease,body->>'announce' AS announcement
+                   FROM academy_events.runs WHERE guild=$1 AND eid=$2 FOR UPDATE""",
+                self.guild,
+                eid,
+            )
+            if not row or row["state"] not in ("closed", "rejected"):
+                raise Notice(
+                    "완결 확정 또는 취소·반려가 끝난 이벤트만 삭제할 수 있어요. 다음 화 대기 중인 기록은 보호돼요."
+                )
+            if row["announcement"] or row["lease"] > now():
+                raise Notice(
+                    "종료 안내 처리 중이에요. 작업이 끝난 뒤 다시 시도해 주세요."
+                )
+            episodes = await c.fetch(
+                "SELECT lease FROM academy_events.episodes WHERE guild=$1 AND eid=$2 FOR UPDATE",
+                self.guild,
+                eid,
+            )
+            if any(p["lease"] > now() for p in episodes):
+                raise Notice(
+                    "요약을 보내는 중이에요. 전송이 끝나면 다시 시도해 주세요."
+                )
+            for table in ("thread_claims", "episodes", "runs"):
+                await c.execute(
+                    f"DELETE FROM academy_events.{table} WHERE guild=$1 AND eid=$2",
+                    self.guild,
+                    eid,
+                )
+            return len(episodes)
 
     async def create(self, e):
         async with self.db.tx() as c:
@@ -390,12 +591,22 @@ class Archive:
                         await self._rooms(c, e)
                     if summary:
                         await c.execute(
-                            """INSERT INTO academy_events.episodes(guild,eid,episode,summary,notes)
-                            VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING""",
+                            """INSERT INTO academy_events.episodes
+                               (guild,eid,episode,summary,kind,title,names,guests,public_text,notes,channel,next_try)
+                               SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,dest,
+                                      CASE WHEN dest<>0 THEN 0::bigint END
+                               FROM (SELECT COALESCE((SELECT event_channel FROM academy_events.preferences
+                                                      WHERE guild=$1),0) dest) pref
+                               ON CONFLICT DO NOTHING""",
                             self.guild,
                             eid,
                             e.episode,
                             e.last,
+                            e.kind,
+                            e.title,
+                            list(dict.fromkeys([*e.performed, *e.cast])),
+                            e.guests,
+                            e.public_text,
                             dump(
                                 [
                                     {
@@ -426,10 +637,62 @@ class Archive:
 
     async def summary(self, eid, episode):
         return await self.db.pool.fetchrow(
-            """SELECT episode,summary,notes FROM academy_events.episodes
+            """SELECT episode,summary,notes,names,guests,channel,message FROM academy_events.episodes
             WHERE guild=$1 AND eid=$2 AND ($3::int IS NULL OR episode=$3)
             ORDER BY episode DESC LIMIT 1""",
             self.guild,
             eid,
             episode,
         )
+
+    async def retry_post(self, eid, episode):
+        ok = await self.db.pool.fetchval(
+            """UPDATE academy_events.episodes SET next_try=0, failures=0
+               WHERE guild=$1 AND eid=$2 AND episode=$3 AND channel<>0
+                 AND message=0 AND lease<=$4 RETURNING eid""",
+            self.guild,
+            eid,
+            episode,
+            now(),
+        )
+        if not ok:
+            raise Notice(
+                "미전송 기록이 없어요. 역극 번호와 회차를 확인해 주세요. 이미 보낸 글은 다시 보내지 않아요."
+            )
+
+    async def next_post(self):
+        # 전달을 기다리는 회차 한 건만 인계한다. 봇이 중단되면 5분 뒤 이어서 게시한다.
+        return await self.db.pool.fetchrow(
+            """WITH ready AS (
+                   SELECT guild,eid,episode FROM academy_events.episodes
+                   WHERE guild=$1 AND next_try<=$2 AND lease<=$2 AND channel<>0 AND message=0
+                   ORDER BY next_try,saved_at LIMIT 1 FOR UPDATE SKIP LOCKED
+               )
+               UPDATE academy_events.episodes p SET token=$3,lease=$2+300
+               FROM ready WHERE (p.guild,p.eid,p.episode)=(ready.guild,ready.eid,ready.episode)
+               RETURNING p.*""",
+            self.guild,
+            now(),
+            secrets.token_hex(12),
+        )
+
+    async def post_progress(self, row, receipts, *, message=None, failed=False):
+        failures = row["failures"] + int(failed)
+        finished = bool(message) or failed
+        retry = None if message or failures >= 3 else now() + 60
+        if not await self.db.pool.fetchval(
+            """UPDATE academy_events.episodes
+               SET receipts=$5,message=$6,failures=$7,next_try=$8,lease=$9,
+                   token=CASE WHEN $9::bigint=0 THEN NULL ELSE token END
+               WHERE guild=$1 AND eid=$2 AND episode=$3 AND token=$4 RETURNING eid""",
+            self.guild,
+            row["eid"],
+            row["episode"],
+            row["token"],
+            dump(receipts),
+            message or 0,
+            failures,
+            retry,
+            0 if finished else now() + 300,
+        ):
+            raise Notice("기록 게시 담당이 변경됐어요. 잠시 뒤 결과를 확인해 주세요.")
