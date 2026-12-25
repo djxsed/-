@@ -171,10 +171,22 @@ class Unit(IsolatedAsyncioTestCase):
         rp = rp_for()
         async with AcademyBot(rp.service, rp) as bot:
             group = bot.tree.get_command("이벤트", guild=bot.server).to_dict(bot.tree)
-            self.assertEqual(len(group["options"]), 18)
+            self.assertEqual(len(group["options"]), 19)
             commands = {c["name"]: c for c in group["options"]}
             self.assertTrue({"도움말", "찾기", "삭제", "장문"} <= commands.keys())
             self.assertTrue(commands["현황"]["options"][0]["autocomplete"])
+            self.assertEqual(
+                [o["name"] for o in commands["원고"]["options"]], ["제목", "파일"]
+            )
+            self.assertTrue(all(o["required"] for o in commands["원고"]["options"]))
+            self.assertEqual(
+                commands["원고"]["options"][1]["type"],
+                discord.AppCommandOptionType.attachment.value,
+            )
+            self.assertTrue(
+                {"미니알림", "스탠다드알림"}
+                <= {o["name"] for o in commands["설정"]["options"]}
+            )
             self.assertTrue(
                 all(
                     p["description"] != "…"
@@ -1176,8 +1188,9 @@ class LongWriting(EventCase):
 
     async def test_plain_file_and_text_file_append_replace(self):
         body = "겨울" * 9000
-        await self.en.standard(self.i, "사건", 원고=self.upload(body))
+        await self.en.standard(self.i, "사건")
         eid = self.view().eid
+        await self.en.long_settings(self.i, eid, "스토리", self.upload(body))
         self.assertEqual((await self.db.get(eid)).plot, body)
         await self.en.long_settings(self.i, eid, "스토리", 내용="계속")
         await self.en.long_settings(
@@ -1224,7 +1237,7 @@ class LongWriting(EventCase):
         for bad in ("[스토리]\n두 번\n[스토리]\n충돌", "[소개]\n[스토리]\n설정"):
             with self.assertRaises(Notice):
                 manuscript(bad)
-        with self.assertRaisesRegex(Notice, "한쪽"):
+        with self.assertRaisesRegex(Notice, "빠졌거나"):
             await self.en.standard(
                 self.i, "첫눈", 스토리="명령", 원고=self.upload("파일")
             )
@@ -1272,12 +1285,12 @@ class LongWriting(EventCase):
         await self.en.standard(
             self.i,
             "긴 공지",
-            시작="2027-01-01 19:00",
-            종료="2027-01-01 21:00",
-            등장인물="수아",
-            장소="정문",
-            스토리="관리자만 아는 결말",
-            원고=self.upload("[소개]\n" + body),
+            원고=self.upload(
+                "[소개]\n"
+                + body
+                + "\n[시작]\n2027-01-01 19:00\n[종료]\n2027-01-01 21:00\n"
+                "[등장인물]\n수아\n[장소]\n정문\n[스토리]\n관리자만 아는 결말"
+            ),
         )
         e = (await self.db.active())[0]
         await self.en.click(self.i, e.eid, e.version, "accept")
@@ -1336,3 +1349,253 @@ class LongWriting(EventCase):
         with self.assertRaises(Notice):
             await self.en.click(self.i, e.eid, e.version, "accept")
         self.assertFalse(self.news.messages)
+
+
+class TxtImport(EventCase):
+    TEMPLATE = (
+        "[제목]\n파일에 남은 예전 제목\n"
+        "[소개] 모집 안내\n[시작] 2027-01-01 19:00\n[종료] 2027-01-01 21:30\n"
+        "[장소]\n학교 정문(시작, 기존 포스트 재사용), 지하실, 옥상\n"
+        "[등장인물]\n초반 보스: 가람(Garam), 정호.\n후반 보스: 정호.\n"
+        "공통 기믹 — 암호: 신호를 듣고 이동한다.\n"
+        "가람(Garam): 교사, 종을 지킨다.\n정호: 학생\n"
+        "[스토리]\n[1화]\n사건의 진상\n[기타] 비공개\n"
+        "[유동성] 상\n[포럼] #별-학교\n[접수 시간] 2-5,7,9\n[장소수] 3\n"
+        "[사진] 눈\n[지문분량] 장면 전체 8~14줄\n[출력 토큰] 4096\n[모델] 무료\n[세계관] 새 학기"
+    )
+
+    def upload(self, text=None):
+        raw = (
+            (self.TEMPLATE if text is None else text)
+            .replace("\n", "\r\n")
+            .encode("utf-8-sig")
+        )
+        self.g.filesize_limit = 500000
+        return NS(filename="사건.TXT", size=len(raw), read=AsyncMock(return_value=raw))
+
+    async def test_title_and_file_go_directly_to_private_review(self):
+        self.forum.name = "별-학교"
+        existing = self.thread(self.forum, "학교 정문")
+        file = self.upload()
+        await self.en.file_event(self.i, "새 제목", file)
+        file.read.assert_awaited_once()
+        self.i.response.send_modal.assert_not_called()
+        self.assertNotIn("view", self.i.edit_original_response.await_args.kwargs)
+        self.assertTrue(self.i.response.defer.await_args.kwargs["ephemeral"])
+        (e,) = await self.db.active()
+        self.assertFalse(e.composing)
+        self.assertIn("accept", dict(actions(e)))
+        self.assertEqual(
+            (e.title, e.start, e.end, e.forum, e.place),
+            ("새 제목", START, START + 9000, 18, "학교 정문"),
+        )
+        self.assertEqual(
+            (e.model, e.timers, e.cap, e.output_tokens, e.freedom, e.picture),
+            (FREE_MODEL, "2-5,7,9", 3, 4096, "상", "눈"),
+        )
+        self.assertEqual(
+            (e.brief, e.plot, e.world, e.writing),
+            ("모집 안내", "[1화]\n사건의 진상", "새 학기", "장면 전체 8~14줄"),
+        )
+        self.assertEqual(set(e.cast), {"가람", "정호"})
+        self.assertEqual(e.cast["가람"]["info"], "(Garam) 교사, 종을 지킨다.")
+        for key in ("비공개", "옥상", "공통 기믹", "후반 보스"):
+            self.assertIn(key, e.extra)
+        await self.run_one(e.eid)
+        self.assertFalse(self.news.messages)
+        self.rp.free._request.assert_not_called()
+        await self.en.click(self.i, e.eid, e.version, "accept")
+        e = await self.run_one(e.eid)
+        self.assertEqual(e.rooms[0].thread, existing.id)
+        self.assertNotIn("진상", self.news.send.await_args.args[0])
+
+    async def test_legacy_attachment_ignores_other_inputs_even_with_split_requested(
+        self,
+    ):
+        text = (
+            "[소개]안내\n[시작]2027-01-01 19:00\n[종료]2027-01-01 21:30\n"
+            "[장소]정문\n[등장인물]가람|교사|0000;정호|학생|0000\n"
+            "수아|마법사|https://example.com/profile.jpg\n[스토리]결말\n[포럼]<#18>"
+        )
+        await self.en.standard(
+            self.i,
+            "새 제목",
+            원고=self.upload(text),
+            나눠쓰기=True,
+            소개="잘못된 소개",
+            시작="잘못된 시간",
+            포럼=NS(id=999),
+            유동성="최상",
+            모델="하위",
+            장소수=18,
+            출력토큰=8192,
+            사진="도시",
+            접수시간="이전",
+            세계관="이전",
+            기타="이전",
+        )
+        (e,) = await self.db.active()
+        self.assertFalse(e.composing)
+        self.assertEqual(
+            (e.brief, e.start, e.model, e.forum, e.world, e.extra),
+            ("안내", START, FREE_MODEL, 18, CFG["world"], ""),
+        )
+        self.assertEqual(
+            (e.freedom, e.cap, e.output_tokens, e.picture, e.timers),
+            ("중", 4, 0, "학교", "3-7,5-9,10-15"),
+        )
+        self.assertEqual(e.cast["정호"]["url"], "")
+        self.assertEqual(e.cast["수아"]["url"], "https://example.com/profile.jpg")
+
+    async def test_invalid_txt_creates_no_draft_or_question(self):
+        self.i.edit_original_response.reset_mock()
+        self.forum.name = "별-학교"
+        for old, new in (
+            ("상\n[포럼]", "중간\n[포럼]"),
+            ("4096", "0"),
+            ("2-5,7,9", "1,0,6"),
+            ("[장소수] 3", "[장소수] -1"),
+            ("#별-학교", "<#9999>"),
+            ("[사진] 눈", "[사진] ???"),
+            ("[모델] 무료", "[모델] 임의"),
+            ("2027-01-01 19:00", "2027-01-01 22:00"),
+            ("정호: 학생", "정호|학생|http://invalid"),
+            ("[소개] 모집 안내", "[소개] "),
+            ("[스토리]", "[장소수] 2\n[스토리]"),
+        ):
+            with self.subTest(new=new), self.assertRaises(Notice):
+                await self.en.file_event(
+                    self.i, "실패", self.upload(self.TEMPLATE.replace(old, new))
+                )
+        with self.assertRaisesRegex(Notice, r"\[소개\].*\[장소\].*\[등장인물\]"):
+            await self.en.file_event(self.i, "실패", self.upload("[스토리]\n조각"))
+        with (
+            patch.dict(os.environ, {"EVENT_ALLOW_PAID": "0"}),
+            self.assertRaises(Notice),
+        ):
+            await self.en.file_event(
+                self.i, "실패", self.upload(self.TEMPLATE.replace("무료", "하위"))
+            )
+        self.assertFalse(await self.db.active())
+        self.i.response.send_modal.assert_not_called()
+        self.i.edit_original_response.assert_not_called()
+        self.rp.free._request.assert_not_called()
+
+    async def test_forum_name_must_be_unique_eligible_and_local(self):
+        self.forum.name = "별-학교"
+        other = self.channel(99, discord.ForumChannel)
+        other.type, other.guild, other.name = (
+            discord.ChannelType.forum,
+            self.g,
+            self.forum.name,
+        )
+        self.g.forums.append(other)
+        with self.assertRaisesRegex(Notice, "겹쳐요"):
+            await self.en.file_event(self.i, "실패", self.upload())
+        await self.en.policy(self.i, self.forum, "제외")
+        with self.assertRaisesRegex(Notice, "제외"):
+            await self.en.file_event(
+                self.i, "실패", self.upload(self.TEMPLATE.replace("#별-학교", "18"))
+            )
+        self.assertFalse(await self.db.active())
+        await self.en.file_event(
+            self.i, "정상", self.upload(self.TEMPLATE.replace("#별-학교", "99"))
+        )
+        (e,) = await self.db.active()
+        self.assertEqual(e.forum, 99)
+
+    async def test_separate_recruitment_mentions_and_legacy_config(self):
+        update = NS(
+            id=82,
+            mention="<@&82>",
+            name="업데이트 알림",
+            is_default=lambda: False,
+            mentionable=True,
+            managed=False,
+            guild=self.g,
+        )
+        self.g.get_role = {51: self.manager, 52: self.role, 82: update}.get
+        legacy, rev = await self.db.config()
+        legacy.pop("standard_notify", None)
+        await self.db.configure(legacy, rev)
+        self.assertEqual(new_event(legacy, "스탠다드", **PLOT).notify, 52)
+        await self.en.setup(self.i, 스탠다드알림=update)
+        await self.en.setup(self.i, 최소일=1)
+        cfg, _ = await self.db.config()
+        self.assertEqual((cfg["notify"], cfg["standard_notify"]), (52, 82))
+        self.assertIn("스탠다드 모집 <@&82>", self.en.describe(cfg))
+        with self.assertRaises(Notice):
+            await self.en.setup(self.i, 스탠다드알림=self.manager)
+        e = await self.draft()
+        self.assertEqual(e.notify, 82)
+        await self.en.click(self.i, e.eid, e.version, "accept")
+        await self.run_one(e.eid)
+        self.assertNotIn("<@&52>", self.news.send.await_args.args[0])
+        self.assertIn("<@&82>", self.news.send.await_args.args[0])
+        self.assertEqual(
+            self.news.send.await_args.kwargs["allowed_mentions"].roles, [update]
+        )
+        eid = await self.en.mini(cfg)
+        mini = await self.run_one(eid)
+        self.assertEqual(mini.notify, 52)
+        await self.en.click(self.i, eid, mini.version, "accept")
+        await self.run_one(eid)
+        post = self.forum.create_thread.await_args.kwargs
+        self.assertIn("<@&52>", post["content"])
+        self.assertNotIn("<@&82>", post["content"])
+        self.assertEqual(post["allowed_mentions"].roles, [self.role])
+        await self.en.setup(self.i, 미니알림=update, 스탠다드알림=self.role)
+        cfg, _ = await self.db.config()
+        self.assertEqual((cfg["notify"], cfg["standard_notify"]), (82, 52))
+        self.assertEqual((await self.db.get(e.eid)).notify, 82)
+
+    async def test_multi_actor_exchange_then_solo_in_one_room(self):
+        e = await self.draft()
+        await self.en.click(self.i, e.eid, e.version, "accept")
+        await self.run_one(e.eid)
+        turns = [
+            dict(
+                OUTPUT,
+                narration="눈" * 2500,
+                roles=[
+                    {"name": "가람", "action": "손을 든다.", "speech": "멈춰."},
+                    {
+                        "name": "정호",
+                        "action": "앞을 막는다.",
+                        "speech": "이미 늦었어.",
+                    },
+                    {"name": "가람", "action": "칼을 내린다.", "speech": "그렇다면…"},
+                    {"name": "다른 장소", "action": "미등록 인물", "speech": "제외"},
+                ],
+            ),
+            dict(
+                OUTPUT,
+                roles=[{"name": "정호", "action": "고개를 숙인다.", "speech": ""}],
+            ),
+        ]
+        self.rp.free._request = AsyncMock(side_effect=[result(out) for out in turns])
+        self.t = START
+        e = await self.run_one(e.eid)
+        self.assertEqual(
+            [m.kwargs["username"] for m in self.hook.send.await_args_list],
+            ["가람", "정호", "가람"],
+        )
+        self.assertEqual(self.rp.free._request.await_count, 1)
+        self.assertEqual(e.performed, ["가람", "정호"])
+        r = e.rooms[0]
+        self.assertIn("이미 늦었어", r.recent)
+        self.assertIn("그렇다면", r.recent)
+        self.chans[r.thread].comments = [
+            comment(sf(START + 5), "가람의 칼을 보며 정호에게 묻는다.")
+        ]
+        self.t = r.deadline + 4
+        self.hook.send.reset_mock()
+        await self.run_one(e.eid)
+        self.hook.send.assert_awaited_once()
+        self.assertEqual(self.hook.send.await_args.kwargs["username"], "정호")
+        self.assertEqual(self.rp.free._request.await_count, 2)
+        prompt = self.rp.free._request.await_args.args[0]["input"]
+        data = json.loads(prompt[1]["content"])
+        self.assertEqual(data["직전_연기"], r.recent)
+        self.assertEqual(set(data["지문에_언급된_주연"]), {"가람", "정호"})
+        self.assertIn("같은 턴", prompt[0]["content"])

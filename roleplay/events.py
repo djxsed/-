@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import re
 import secrets
 from typing import Literal
 
@@ -16,6 +17,7 @@ from service import NO_PINGS, plain, review_roles
 
 from .event_ai import (
     DEFAULT_TIMERS,
+    FREEDOM,
     PHOTOS,
     PLACES,
     cast_of,
@@ -41,11 +43,20 @@ from .event_discord import (
     roster_text,
     schedule,
 )
-from .event_engine import PAUSED, Engine, new_event, problem, restart, shuffle_time
+from .event_engine import (
+    PAUSED,
+    Engine,
+    new_event,
+    notification_role,
+    problem,
+    restart,
+    shuffle_time,
+)
 from .event_routes import (
     AUTO,
     CREATE,
     OFF,
+    PREFER,
     REUSE,
     location_forum,
     thread_id,
@@ -55,6 +66,10 @@ from .event_store import now
 from .event_writing import (
     FIELDS,
     Part,
+    file_cast,
+    file_forum,
+    file_number,
+    file_place,
     manuscript,
     missing,
     read_text,
@@ -306,7 +321,7 @@ class Events(Engine):
             ),
             (
                 "설정",
-                "서버 관리자 · 기존 관리 역할과 알림 역할, 공지 채널, 기본 포럼 설정",
+                "서버 관리자 · 관리 역할, 미니와 스탠다드의 모집 알림 역할, 공지 채널, 기본 포럼 설정",
                 self.setup,
             ),
             (
@@ -325,8 +340,13 @@ class Events(Engine):
                 self.move,
             ),
             (
+                "원고",
+                "관리자 · 제목과 완성된 TXT 파일로 스탠다드 검토판을 바로 만들어요",
+                self.file_event,
+            ),
+            (
                 "스탠다드",
-                "관리자 · 제목만 입력해 초안부터 저장하거나 긴 원고를 txt 파일로 등록",
+                "관리자 · 제목부터 저장하고 질문에 답하며 작성해요. 완성 TXT는 /이벤트 원고",
                 self.standard,
             ),
             (
@@ -555,7 +575,9 @@ class Events(Engine):
         관리역할2="선택할 기존 역할 2",
         관리역할3="선택할 기존 역할 3",
         관리역할4="선택할 기존 역할 4",
-        알림역할="멘션이 불가능하면 일반 공지로 대체",
+        알림역할="두 종류의 공통 모집 역할을 지정하거나 재설정 · 개별 지정이 우선",
+        미니알림="미니 모집에 멘션할 역할 · 예시 유저 이벤트",
+        스탠다드알림="스탠다드 모집에 멘션할 역할 · 예시 업데이트 알림",
         공지="기존 공지사항 또는 발표 채널",
         포럼="자동으로 장소를 결정하기 어려울 때 사용할 기본 포럼. 카테고리 제한 없음",
         자동미니="자동 기획 후 관리실 승인 대기",
@@ -587,18 +609,32 @@ class Events(Engine):
         포럼해제: bool = False,
         세계관파일: discord.Attachment | None = None,
         세계관추가: bool = False,
+        미니알림: discord.Role | None = None,
+        스탠다드알림: discord.Role | None = None,
     ):
         cfg, rev = await self.guard(i, configure=True)
-        if not cfg and not (관리역할 and 알림역할 and 공지):
+        if not cfg and not (
+            관리역할 and 공지 and (알림역할 or (미니알림 and 스탠다드알림))
+        ):
             raise Notice(
-                "처음에는 관리역할·알림역할·공지 세 칸을 모두 선택해 주세요. 이후에는 바꿀 항목만 적으면 돼요."
+                "처음에는 관리역할과 공지를 고르고, 미니알림·스탠다드알림을 각각 지정해 주세요. 공통으로 쓰면 알림역할 한 칸이면 돼요."
             )
-        알림역할 = 알림역할 or i.guild.get_role(cfg["notify"])
+        미니알림 = (
+            미니알림 or 알림역할 or i.guild.get_role(notification_role(cfg, MINI))
+        )
+        스탠다드알림 = (
+            스탠다드알림
+            or 알림역할
+            or i.guild.get_role(notification_role(cfg, STANDARD))
+        )
         공지 = 공지 or i.guild.get_channel(cfg["news"])
-        if not (알림역할 and 공지):
-            raise Notice(
-                "기존 알림 역할 또는 공지 채널이 없어졌어요. 두 항목을 다시 선택해 주세요."
-            )
+        if not 공지:
+            raise Notice("기존 공지 채널이 없어졌어요. 공지 채널을 다시 지정해 주세요.")
+        alerts = {MINI: 미니알림, STANDARD: 스탠다드알림}
+        for kind, role in alerts.items():
+            if not role or not i.guild.get_role(role.id):
+                raise Notice(f"{kind}알림에 이 서버의 기존 역할을 다시 지정해 주세요.")
+            check_news(i.guild, 공지, role)
         selected = [
             r for r in (관리역할, 관리역할2, 관리역할3, 관리역할4) if r is not None
         ]
@@ -613,7 +649,7 @@ class Events(Engine):
             or i.guild.get_role(r.id) is None
             or r.is_default()
             or r.managed
-            or r.id == 알림역할.id
+            or r.id in (미니알림.id, 스탠다드알림.id)
             for r in selected
         ):
             raise Notice(
@@ -639,7 +675,6 @@ class Events(Engine):
             )
         if 공지.id == self.api.cfg.staff:
             raise Notice("관리실과 다른 모집 공지 채널을 지정해 주세요.")
-        check_news(i.guild, 공지, 알림역할)
         if 포럼 and 포럼해제:
             raise Notice("기본 포럼 변경과 포럼해제 중 하나만 선택해 주세요.")
         if 포럼:
@@ -656,7 +691,8 @@ class Events(Engine):
         cfg.update(
             manager=ids[0],
             managers=ids,
-            notify=알림역할.id,
+            notify=미니알림.id,
+            standard_notify=스탠다드알림.id,
             forum=포럼.id if 포럼 else (0 if 포럼해제 else cfg.get("forum", 0)),
             auto_photos=자동사진
             if 자동사진 is not None
@@ -680,8 +716,9 @@ class Events(Engine):
             + "\n관리 역할은 즉시 적용돼요. 다른 기본값은 새 이벤트부터 적용돼요."
             + "\n다음 단계 · /기록설정으로 요약 채널을 고르고 /이벤트 도움말에서 진행 순서를 확인하세요."
         )
-        if not can_ping(공지, i.guild, 알림역할):
-            msg += "\n⚠️ 공지 채널의 역할 멘션 불가 · 일반 공지로 게시해요. 권한은 변경하지 않아요."
+        for kind, role in alerts.items():
+            if not can_ping(공지, i.guild, role):
+                msg += f"\n⚠️ {kind}알림은 공지 채널에서 멘션할 수 없어요. 멘션이 불가능하면 일반 공지만 올려요."
         await self.ok(i, msg)
 
     def describe(self, cfg):
@@ -694,7 +731,7 @@ class Events(Engine):
         staff = " ".join(f"<@&{n}>" for n in cfg.get("managers", [cfg["manager"]]))
         fallback = f"<#{cfg['forum']}>" if cfg.get("forum") else "지정 없음"
         return (
-            f"관리 {staff} · 모집 <@&{cfg['notify']}>\n"
+            f"관리 {staff}\n미니 모집 <@&{notification_role(cfg, MINI)}> · 스탠다드 모집 <@&{notification_role(cfg, STANDARD)}>\n"
             f"서버 전체 포럼 · 기본 {fallback} · 공지 <#{cfg['news']}>\n"
             f"미니 자동 기획 {timer}\n기본 {price(cfg['model'])} · 사진 {len(cfg.get('photos', {}))}개 · 자동 검색 {'켜짐' if cfg.get('auto_photos') else '꺼짐'}\n"
             f"기본 세계관 + {clean(cfg['world'], 170) or '추가 설정 없음'}"
@@ -731,11 +768,17 @@ class Events(Engine):
             await self.db.configure(cfg, rev)
             self.api.policies = policies
         listing = [포럼] if 포럼 else self.api.forums()
-        candidates = {f.id for f in self.api.catalog(cfg["notify"]).values()}
+        candidates = {
+            kind: {
+                f.id for f in self.api.catalog(notification_role(cfg, kind)).values()
+            }
+            for kind in (MINI, STANDARD)
+        }
         rows = ["## 포럼 사용 방식 · 기존 권한 기준"]
         for f in listing:
             perm = f.permissions_for(i.guild.me)
-            status = "자동 후보" if f.id in candidates else "자동 제외"
+            eligible = [kind for kind, ids in candidates.items() if f.id in ids]
+            status = "자동 후보 " + "/".join(eligible) if eligible else "자동 제외"
             missing = [
                 name
                 for name, value in (
@@ -913,9 +956,18 @@ class Events(Engine):
         )
 
     @ac.describe(
+        제목="공개할 제목 · 파일의 [제목]보다 우선해요",
+        파일="UTF-8 TXT · [소개] [시작] [종료] [장소] [등장인물] [스토리]와 선택 설정을 담아 주세요",
+    )
+    async def file_event(
+        self, i: discord.Interaction, 제목: str, 파일: discord.Attachment
+    ):
+        await self.standard(i, 제목, 원고=파일)
+
+    @ac.describe(
         시작="한국 시간 YYYY-MM-DD HH:MM · 나중에 정하려면 시작과 종료 모두 생략",
         종료="한국 시간 YYYY-MM-DD HH:MM · 다음 날도 가능",
-        원고="UTF-8 txt · 일반 글은 스토리로, [소개] [등장인물] [스토리] 등의 제목은 각 항목으로",
+        원고="완성 TXT를 넣으면 제목 외 입력은 생략하고 /이벤트 원고와 같이 처리해요",
         나눠쓰기="필수 항목을 모두 넣어도 단계별 작성을 계속할 때 켜세요",
         세계관="이 이벤트에만 쓸 세계관 · 생략하면 서버 기본값",
         지문분량="장면별 분량이나 서술 방식 · 예시 행동은 자세히, 대사는 짧게",
@@ -959,70 +1011,139 @@ class Events(Engine):
     ):
         cfg, _ = await self.guard(i, admin=True)
         await i.response.defer(thinking=True, ephemeral=True)
-        fields = {
-            "소개": 소개,
-            "시작": 시작,
-            "종료": 종료,
-            "장소": 장소,
-            "등장인물": 등장인물,
-            "스토리": 스토리,
-            "기타": 기타,
-            "지문분량": 지문분량,
-            "세계관": 세계관,
-        }
-        if 원고:
-            for key, value in manuscript(await read_text(원고, i.guild)).items():
-                if fields.get(key):
-                    raise Notice(
-                        f"{key} 항목이 입력칸과 파일에 모두 있어요. 한쪽만 남겨 주세요."
+        from_file = 원고 is not None
+        notes = []
+        prefer = False
+        if from_file:
+            # 이전 /스탠다드 원고 옵션과 /원고는 동일하게 파일만 읽는다.
+            fields = manuscript(await read_text(원고, i.guild))
+            소개, 시작, 종료 = fields["소개"], fields["시작"], fields["종료"]
+            스토리, 등장인물 = fields["스토리"], fields["등장인물"]
+            장소 = file_place(fields["장소"])
+            if 장소 != fields["장소"]:
+                notes.append("[장소 및 이동 경로]\n" + fields["장소"])
+                prefer = bool(
+                    re.search(
+                        r"기존\s*(?:우선|(?:포스트|글)\s*(?:우선|재사용))",
+                        fields["장소"],
                     )
-                fields[key] = value
-        if bool(fields["시작"]) != bool(fields["종료"]):
+                )
+            기타 = fields.get("기타", "")
+            세계관 = fields.get("세계관")
+            지문분량 = fields.get("지문분량", "")
+            접수시간 = fields.get("접수시간", DEFAULT_TIMERS)
+            유동성 = fields.get("유동성", "중")
+            if 유동성 not in FREEDOM:
+                raise Notice("[유동성]은 하, 중, 상, 최상 중 하나를 적어 주세요.")
+            모델 = fields.get("모델")
+            if 모델 in ("기본", "자동", "서버 기본"):
+                모델 = None
+            포럼 = file_forum(self.api, fields.get("포럼", ""))
+            장소수 = file_number(fields, "장소수", 4)
+            출력토큰 = file_number(fields, "출력토큰", 0)
+            사진 = fields.get("사진", AUTO)
+            if 사진 == "0000":
+                사진 = "없음"
+            if 사진 not in (AUTO, "없음", *PLACES):
+                raise Notice(
+                    "[사진]은 자동, 없음 또는 다음 중 하나를 적어 주세요. "
+                    + ", ".join(PLACES)
+                )
+            try:
+                cast, cast_notes = file_cast(등장인물)
+            except Notice as exc:
+                raise Notice(f"[등장인물] {exc}") from None
+            if cast_notes:
+                notes.append("[등장 순서 및 공통 설정]\n" + cast_notes)
+            기타 = "\n\n".join(filter(None, [기타, *notes]))
+            composing = False
+        else:
+            cast = cast_of(등장인물) if 등장인물 else {}
+            composing = 나눠쓰기 or not all((시작, 장소, 소개, 스토리, cast))
+        if bool(시작) != bool(종료):
             raise Notice(
                 "시작·종료를 함께 적거나 둘 다 생략하고 나중에 일정 버튼으로 정해 주세요."
             )
         start = end = 0
-        if fields["시작"]:
-            start, end = clock(fields["시작"]), clock(fields["종료"])
-            dates(start, end, now())
-        ranges(접수시간)
-        place = fields["장소"] or ""
+        if 시작:
+            try:
+                start, end = clock(시작), clock(종료)
+                dates(start, end, now())
+            except Notice as exc:
+                raise Notice(f"[시작] [종료] {exc}") from None
+        try:
+            ranges(접수시간)
+        except Notice as exc:
+            raise Notice(f"[접수시간] {exc}") from None
+        place = 장소 or ""
         if place and not place_key(place):
             raise Notice("장소 이름에 문자나 숫자를 포함해 주세요.")
         fid = 포럼.id if 포럼 else cfg.get("forum", 0)
         if place and not 포럼:
-            fid = await self.api.primary_forum(place, fid, cfg["notify"])
-        composing = 나눠쓰기 or not all(
-            (start, place, fields["소개"], fields["스토리"], fields["등장인물"])
-        )
+            try:
+                fid = await self.api.primary_forum(
+                    place, fid, notification_role(cfg, STANDARD)
+                )
+            except Notice as exc:
+                if from_file:
+                    raise Notice(
+                        f"[포럼]에 이 서버의 포럼 이름이나 ID를 지정해 주세요. {exc}"
+                    ) from None
+                raise
+        try:
+            selected_model = choose(self.rp, 모델 or cfg["model"])
+        except Notice as exc:
+            raise Notice(f"[모델] {exc}") from None
         e = new_event(
             cfg,
             STANDARD,
             title=제목,
-            brief=fields["소개"] or "",
-            plot=fields["스토리"] or "",
-            cast=cast_of(fields["등장인물"]) if fields["등장인물"] else {},
+            brief=소개 or "",
+            plot=스토리 or "",
+            cast=cast,
             place=place,
-            model=choose(self.rp, 모델 or cfg["model"]),
+            model=selected_model,
             forum=fid,
-            extra=fields["기타"],
+            extra=기타,
             freedom=유동성,
             timers=접수시간,
             start=start,
             end=end,
             cap=장소수,
-            writing=fields["지문분량"].strip(),
+            writing=지문분량.strip(),
             output_tokens=출력토큰 or 0,
             picture=backdrop(place, 사진) if place else 사진,
             composing=composing,
         )
-        if fields["세계관"] is not None:
-            e.world = fields["세계관"]
+        if 세계관 is not None:
+            e.world = 세계관
         if fid:
             self.api.targets(e)
+        if from_file and missing(e):
+            raise Notice("TXT에서 다음 항목을 확인해 주세요. " + ", ".join(missing(e)))
+        if (
+            prefer
+            and fid != self.api.cfg.forum
+            and self.api.policies.get(str(fid), AUTO) == AUTO
+        ):
+            e.routes[place_key(place)] = {
+                "place": place,
+                "forum": fid,
+                "mode": PREFER,
+                "thread": 0,
+            }
         eid = await self.db.create(e)
         if composing:
             return await show_writer(i, e)
+        if from_file:
+            return await self.ok(
+                i,
+                f"**스탠다드 #{eid} · {plain(e.title, 80)}**\n명령어 제목과 TXT 설정으로 검토판을 만들었어요. "
+                "관리실에서 **모집 승인**을 눌러야 공개돼요.\n"
+                f"{schedule(e)} · <#{e.forum}> · {plain(e.place, 80)} · 주연 {len(e.cast)}명\n"
+                f"유동성 {e.freedom} · 접수 {clip(e.timers, 90)}분 · 최대 {e.cap}곳 · 사진 {e.picture}\n"
+                f"{price(e.model)} · 출력 토큰 {e.output_tokens or '기본'} · 모집 <@&{e.notify}>",
+            )
         await self.ok(
             i,
             f"스탠다드 **#{eid}** 초안을 저장했어요. 관리실 검토판에서 **모집 승인**을 눌러야 공개돼요.",
@@ -1744,12 +1865,13 @@ class Events(Engine):
             raise Notice("지정된 서버의 관리실에서 열어 주세요.")
         await i.response.send_message(
             "## 이벤트 운영 순서\n"
-            "**1 · 처음 한 번**  서버 관리자가 `/이벤트 설정`에서 관리역할·알림역할·공지를 골라요. "
-            "`/기록설정`에서 요약 채널, `/검사역할`에서 합격 역할을 확인하세요.\n"
-            "**2 · 기획**  `/이벤트 미니`는 AI가 초안을 써요. `/이벤트 스탠다드`는 관리자가 직접 써요. "
-            "제목만 넣어도 저장돼요. 장소·일정·소개·등장인물·스토리에 차례로 답해요.\n"
-            "긴 글은 **이어쓰기**를 반복하거나 원고에 UTF-8 txt를 올리세요. `/이벤트 장문`에서 번호만 고르면 이어서 작성할 수 있어요.\n"
-            "일정은 한국 기준 `2027-01-02 19:30`, 주연은 `가람|교사;정호|학생` 형식이에요. **제작 완료** 후 검토판에서 승인하세요.\n"
+            "**1 · 처음 한 번**  `/이벤트 설정`에서 관리역할·공지와 미니알림·스탠다드알림을 선택해요. 같은 역할이면 알림역할로 한 번에 지정해요.\n"
+            "**2 · 기획**  `/이벤트 미니`는 AI가 초안을 써요. 스탠다드는 두 방법 중 하나로 만들어요.\n"
+            "• **완성 TXT**  `/이벤트 원고`에서 제목과 파일만 올리면 바로 검토판이 열려요. `/이벤트 스탠다드`의 원고 칸도 같아요. 제목 외 설정은 파일을 따라요.\n"
+            "필수 [소개] [시작] [종료] [장소] [등장인물] [스토리]\n"
+            "선택 [기타] [세계관] [유동성] [모델] [포럼] [접수시간] [장소수] [사진] [지문분량] [출력토큰]\n"
+            "• **즉석 작성**  `/이벤트 스탠다드`에 제목만 넣고 순서대로 답하세요. `/이벤트 장문`에서 이어 쓴 뒤 **제작 완료**를 눌러요.\n"
+            "일정은 한국 기준 `2027-01-02 19:30`, 주연은 `가람|교사|0000`처럼 한 줄에 한 명씩 적어요. 소개는 공개돼요.\n"
             "**3 · 모집**  `/이벤트 사진검색` → `사진관리`로 인물 없는 사진을 승인해요. "
             "`/이벤트 현황`에 번호를 넣으면 내용을 검토하고 승인·수정할 수 있어요. "
             "관리 역할이 필요하고 스탠다드 승인·일정 확정은 서버 관리자만 가능해요.\n"

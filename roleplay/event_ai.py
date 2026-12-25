@@ -308,8 +308,13 @@ DIRECT = """이벤트의 한 장소만 진행한다. 다른 장소의 소식은 
 이번_지문은 같은 접수 구간의 시간순 댓글이다. 화자 표지별로 행동, 위치, 부상과 대상을 구별한다. 같은 이름이라도 표지가 다르면 별개다.
 참여자마다 시도한 행동을 인과적으로 다룬다. 플레이어의 대사·감정·다음 행동이나 승패를 대신 결정하지 않는다. 예정된 반전과 비공개 설정은 제때 드러낸다.
 첫 장면이면 바로 참여할 수 있는 사건과 선택지를 보여 준다. 중간 진입도 가능하게 한다.
-narration은 배경과 상황을 다룬다. 지문 분량은 운영진의 설정과 장면의 필요에 맞춘다. roles에는 이 장소에 배정된 주연 중 실제로 행동하는 사람만 이름 그대로, 등장 순서대로 쓴다.
-각각 action에 구체적인 움직임과 상대에 대한 반응을, speech에 발화만 적는다. 침묵은 빈 문자열이다. 주연이 배정된 첫 장면에는 최소 한 명의 연기를 포함한다. 주연에 이름표를 붙이지 않는다. 주연의 대사와 행동은 narration이나 extras에 섞지 않는다.
+narration은 배경과 상황을 다룬다. 지문 분량은 한 턴 전체에 적용한다. roles는 이번 턴 안에서 실제로 벌어진 행동과 대화를 시간순으로 담는다.
+현재_주연은 이 장소에서 연기할 수 있는 후보 명단이다. 큰_이야기와 기타의 등장 시기, 직전_연기와 인물별 동기를 먼저 확인한다. 아직 등장할 때가 되지 않았거나 퇴장했거나 행동할 수 없는 인물, 다른 장소의 주연은 이번 연기에서 제외한다.
+대화가 한 명에게 집중되거나 결정적 행동의 여운이 중요한 순간은 한 명을 깊게 다룬다. 매 턴 순번대로 교대하거나 전원이 한마디씩 하는 구성을 피한다.
+여러 명의 이해관계가 부딪히거나 연계 행동이 필요한 순간은 같은 턴에 여러 주연이 서로 영향을 주고받게 한다. 플레이어가 한 명만 불러도 다른 보스가 가로막거나, 명령에 반발하거나, 서로의 빈틈을 메울 수 있다.
+각 반응은 직전 행동의 결과로 다음 인물의 판단이나 전황을 바꾼다. 같은 뜻을 반복하는 반응은 생략한다. 장면이 바뀌거나 플레이어가 개입할 순간에 멈춰 반격과 선택의 여지를 남긴다.
+roles의 한 항목에는 한 인물만 쓴다. A의 지시 → B의 거부와 행동 → A의 대응처럼 같은 주연도 순서에 맞춰 다시 쓸 수 있다. name은 현재_주연의 이름 그대로, action은 움직임과 반응, speech는 그 인물의 발화만 넣고 침묵이면 비운다.
+첫 장면에는 등장 시점이 된 주연이 있다면 최소 한 명을 연기한다. 주연에 이름표를 붙이지 않는다. 주연의 대사와 행동은 narration이나 extras에 섞지 않는다.
 extras는 엑스트라·잡몹 전용으로 짧게 모은다. 강조는 짧은 **핵심어**에만 사용한다. note는 현재까지 인물별 지식, 직전 선택, 갈등, 소지품과 미해결 고리를 포함한 누적 기록 450자 이내다.
 pace와 minutes는 다음 지문의 예상 난도와 설정 범위에 맞춘다. 휴식은 짧은 대화, 일반은 기술·전투, 대형은 긴 지문이다.
 progress는 사건에 실질적인 진전이 있었는지다. clue에는 맥락상 가능한 구체적인 단서를 한 문장으로 쓴다. 지연 시 목표를 좁히고 돌파구를 보여 준다.
@@ -461,6 +466,14 @@ class Director:
 
     async def turn(self, e, r, lines, closing, remaining, catalog=None):
         data = context(e)
+        available = [name for name in r.leads if name in e.cast]
+        if len(available) > 1:
+            # 지문을 압축하기 전에 원문에서 단서를 찾는다. 이름 언급 자체가 출연 지시는 아니다.
+            data["지문에_언급된_주연"] = [
+                name
+                for name in available
+                if any(name in line["지문"] for line in lines)
+            ]
         if catalog:
             codes = {f.id: code for code, f in catalog.items()}
             data["포럼_목록"] = place_labels(catalog)
@@ -503,7 +516,7 @@ class Director:
         data.update(
             {
                 "현재_장소": r.place,
-                "현재_주연": r.leads,
+                "현재_주연": available,
                 "직전_연기": r.recent,
                 "첫_장면": not r.after,
                 "이번_지문": lines,
@@ -520,11 +533,19 @@ class Director:
         )
         if e.writing:
             data["운영진_지문분량과_서술방식"] = e.writing
+        if not available:
+            focus = "이 장소에 배정된 주연이 없다. roles는 빈 배열로 두고 현장 상황만 다룬다."
+        elif len(available) == 1:
+            focus = "이 장소의 한 주연과 참여자의 상호작용에 집중한다."
+        elif len(data["지문에_언급된_주연"]) > 1:
+            focus = "여러 주연이 언급됐다. 실제 사건에 함께 얽혔으면 이번 턴에 각자의 다른 의도와 연결된 행동을 보여 준다. 단순 언급만으로 출연시키지 않는다."
+        else:
+            focus = "호명 여부에 얽매이지 말고 장면에 따라 한 주연의 단독 반응과 주연들 사이의 상호작용 중 이야기를 진전시키는 쪽을 택한다."
         out = await self.ask(
             e.model,
             e.world,
             "turn",
-            DIRECT + (ROUTE_RULES if catalog else ""),
+            DIRECT + focus + (ROUTE_RULES if catalog else ""),
             data,
             routed(TURN, catalog),
             e.output_tokens or (4800 if len(r.leads) > 4 else 3300),

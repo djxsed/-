@@ -10,8 +10,9 @@ import discord
 from ai import Notice
 from service import NO_PINGS, plain
 
-from .event_ai import KST, clip, field_text
+from .event_ai import KST, cast_of, clip, field_text, image_url, valid_name
 from .event_discord import STANDARD
+from .event_routes import key as place_key
 
 FIELDS = {
     "소개": "brief",
@@ -55,10 +56,22 @@ QUESTIONS = {
         "이미 등록한 주연 한 명의 능력, 성격, 말투를 이어 적어요.",
     ),
 }
-HEADINGS = re.compile(
-    r"^\[(소개|등장인물|스토리|기타|세계관|지문분량|장소|시작|종료)\][ \t]*$",
-    re.MULTILINE,
-)
+REQUIRED = ("소개", "시작", "종료", "장소", "등장인물", "스토리")
+OPTIONS = {
+    *REQUIRED,
+    "제목",
+    "기타",
+    "세계관",
+    "유동성",
+    "모델",
+    "포럼",
+    "접수시간",
+    "장소수",
+    "사진",
+    "지문분량",
+    "출력토큰",
+}
+HEADING = re.compile(r"^[ \t]*\[([^\n\[\]]+)\][ \t]*[:：]?[ \t]*", re.MULTILINE)
 
 
 async def read_text(file, guild):
@@ -76,20 +89,146 @@ async def read_text(file, guild):
 
 
 def manuscript(text):
-    """첫 줄이 지정된 제목일 때만 항목별로 나눈다. 그 외에는 원문 전체가 스토리다."""
-    if not HEADINGS.match(text):
-        return {"스토리": field_text(text)}
-    chunks = HEADINGS.split(text)
-    result = {}
-    for name, body in zip(chunks[1::2], chunks[2::2]):
-        if name in result:
-            raise Notice(f"원고에 [{name}]이 두 번 있어요. 한 항목으로 합쳐 주세요.")
-        if not body.strip():
+    """완성 원고에서 설정을 분리한다. 파일 제목은 공개 제목에 사용하지 않는다."""
+    fields = {}
+    current = None
+    start = 0
+    for match in HEADING.finditer(text):
+        name = "".join(match[1].split())
+        if name not in OPTIONS:
+            # 장면 안의 [1화] 같은 소제목은 원문 그대로 보존한다.
+            if current in {"스토리", "기타", "세계관", "지문분량", "등장인물", "제목"}:
+                continue
             raise Notice(
-                f"원고의 [{name}] 내용이 비었어요. 나중에 작성하려면 항목 이름도 지워 주세요."
+                f"TXT에서 [{plain(name, 40)}] 항목을 확인해 주세요. 항목명은 /이벤트 도움말에서 볼 수 있어요."
             )
-        result[name] = field_text(body)
-    return result
+        if current:
+            fields[current] = text[start : match.start()].strip()
+        elif text[: match.start()].strip():
+            raise Notice(
+                "TXT의 첫 줄을 [소개] 또는 [제목] 등 대괄호 항목으로 시작해 주세요."
+            )
+        if name in fields:
+            raise Notice(f"원고에 [{name}]이 두 번 있어요. 한 항목으로 합쳐 주세요.")
+        current, start = name, match.end()
+    if current:
+        fields[current] = text[start:].strip()
+    fields.pop("제목", None)
+    todo = [f"[{k}]" for k in REQUIRED if not fields.get(k)]
+    if todo:
+        raise Notice(
+            "TXT에서 빠졌거나 빈 항목을 채우고 다시 올려 주세요. "
+            + " ".join(todo)
+            + "\n스토리 한 항목만 올리려면 제목으로 초안을 만든 뒤 `/이벤트 장문`을 사용하세요."
+        )
+    return {k: field_text(v) for k, v in fields.items() if v}
+
+
+def file_number(fields, name, default):
+    if name not in fields:
+        return default
+    value = fields[name]
+    try:
+        number = int(value) if value.isascii() and value.isdecimal() else 0
+    except ValueError:
+        number = 0
+    if number > 0:
+        return number
+    raise Notice(f"[{name}]에는 1 이상의 정수를 적어 주세요.")
+
+
+def file_forum(api, value):
+    """입력된 포럼은 이 서버에서만, 정확히 하나로 식별될 때만 사용한다."""
+    if value in ("", "자동", "기본"):
+        return None
+    name = value.removeprefix("#").strip()
+    channel = re.fullmatch(r"<#([0-9]+)>", value)
+    forums = api.forums()
+    if channel or name.isdecimal():
+        matches = [f for f in forums if str(f.id) == (channel[1] if channel else name)]
+    else:
+        matches = [f for f in forums if f.name == name]
+        if not matches and place_key(name):
+            matches = [f for f in forums if place_key(f.name) == place_key(name)]
+    if len(matches) != 1:
+        reason = "이름이 겹쳐요" if matches else "이 서버에서 포럼을 찾을 수 없어요"
+        raise Notice(f"[포럼] {reason}. 포럼 이름이나 채널 ID를 확인해 주세요.")
+    return api.forum(matches[0].id, main=True)
+
+
+def file_place(route):
+    """괄호 안의 쉼표는 장소 구분자가 아니다. 경로 원문은 비공개 설정에 남긴다."""
+    depth = 0
+    first = route
+    for pos, char in enumerate(route):
+        if char in "(（":
+            depth += 1
+        elif char in ")）":
+            depth = max(0, depth - 1)
+        elif not depth and (char in ",，\n→" or route.startswith("->", pos)):
+            first = route[:pos]
+            break
+    place = re.sub(
+        r"\s*[(（]\s*(?:시작|출발|기존\s*(?:글|포스트|우선)).*?[)）]\s*$", "", first
+    ).strip()
+    if not place_key(place):
+        raise Notice("[장소]에 시작할 장소 이름을 먼저 적어 주세요.")
+    return place
+
+
+GROUP = re.compile(
+    r"(?:(?:초반|중반|후반|최종|오리지널|\d+단계)\s*)?(?:보스|조력자|주연|적군|아군|등장인물)"
+)
+
+
+def file_cast(text):
+    """프로필과 단계별 목록에서 같은 주연은 한 명으로 연결한다."""
+    if not re.search(r"[:：()（）|]", text):
+        return cast_of(text), ""
+    cast, notes, described = {}, [], set()
+
+    def actor(raw, info=None, photo=""):
+        raw = raw.replace("（", "(").replace("）", ")").strip()
+        alias = re.search(r"\([^()]+\)$", raw)
+        name = valid_name(raw[: alias.start()] if alias else raw)
+        entry = cast.setdefault(name, {"info": "", "url": ""})
+        if alias and not entry["info"]:
+            entry["info"] = alias[0]
+        if info is not None:
+            if name in described:
+                raise Notice(f"{name}의 상세 설명을 한 줄에 합쳐 주세요.")
+            described.add(name)
+            entry["info"] = " ".join(filter(None, [entry["info"], info.strip()]))
+            if photo.strip() not in ("", "-", "0000"):
+                entry["url"] = image_url(photo.strip())
+
+    for line in text.splitlines():
+        line = line.strip().removeprefix("- ").strip()
+        if not line:
+            continue
+        if "|" in line:
+            for row in re.split(r"[;；]", line):
+                if row.strip():
+                    actor(*row.split("|", 2))
+            continue
+        parts = re.split(r"[:：]", line, maxsplit=1)
+        label = parts[0].strip()
+        if len(parts) == 2:
+            if re.match(
+                r"^(?:공통|전투 기믹|등장 순서|기믹|페이즈|참고|특이사항)", label
+            ):
+                notes.append(line)
+                continue
+            if not GROUP.fullmatch(label):
+                actor(label, parts[1])
+                continue
+            notes.append(line)
+        for raw in re.split(r"[,，;；]", parts[-1].rstrip(".")):
+            if raw.strip():
+                actor(raw)
+    if not cast:
+        raise Notice("한 명 이상의 주연을 적어 주세요. 예시 · 가람|교사|0000")
+    return cast, "\n".join(notes)
 
 
 def text_parts(body, byte_limit):

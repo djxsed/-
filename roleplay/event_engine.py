@@ -60,6 +60,13 @@ def problem(exc):
     return f"처리 오류({type(exc).__name__}) · 서버 연결과 설정을 확인해 주세요."
 
 
+def notification_role(cfg, kind):
+    """기존 단일 역할은 미니와 분리 설정 전 스탠다드가 함께 사용한다."""
+    if kind == STANDARD:
+        return cfg.get("standard_notify", cfg["notify"])
+    return cfg["notify"]
+
+
 def new_event(
     cfg,
     kind,
@@ -91,7 +98,7 @@ def new_event(
         place=draft_field(place).replace("\n", " "),
         forum=forum or cfg["forum"],
         category=cfg.get("category") or 0,
-        notify=cfg["notify"],
+        notify=notification_role(cfg, kind),
         news=cfg["news"],
         model=model or cfg["model"],
         world=cfg["world"],
@@ -184,6 +191,41 @@ def event_dialogue(e, r, out, final):
         "picture": out["picture"],
         "branches": out["branches"] if e.kind == STANDARD and not final else [],
     }
+
+
+def recent_dialogue(messages):
+    """긴 배경 묘사나 첫 화자가 뒤의 대화를 전부 밀어내지 않게 한다."""
+    limit = 1600
+    full = "\n".join(f"{name} {text}" for name, text in messages)
+    if len(full.encode("utf-16-le")) <= limit * 2:
+        return full
+
+    # 페이지로 나뉜 발화는 합친 뒤, 각 발화의 첫 행동과 마지막 대사를 함께 남긴다.
+    groups = []
+    for name, text in messages:
+        if not groups or groups[-1][0] != name:
+            groups.append((name, []))
+        groups[-1][1].append(text)
+    rows = []
+    remaining = limit
+    for name, parts in reversed(groups):
+        raw = " ".join(parts).encode("utf-16-le")
+        budget = max(60, limit // len(groups) - len(name) - 2)
+        if len(raw) > 2 * budget:
+            half = ((budget - 1) // 2) * 2
+            body = (
+                raw[:half].decode("utf-16-le", "ignore")
+                + "…"
+                + raw[-half:].decode("utf-16-le", "ignore")
+            )
+        else:
+            body = raw.decode("utf-16-le")
+        row = f"{name} {body}"
+        remaining -= len(row.encode("utf-16-le")) // 2 + 1
+        if remaining < 0:
+            break
+        rows.append(row)
+    return "\n".join(reversed(rows))
 
 
 def due_room(e, r, t):
@@ -767,9 +809,7 @@ class Engine:
             dict.fromkeys([*e.performed, *(n for n, _ in p["messages"] if n)])
         )
         r.note = p["note"]
-        r.recent = clip(
-            "\n".join(f"{name} {text}" for name, text in p["messages"]), 1000
-        )
+        r.recent = recent_dialogue(p["messages"])
         r.slow, r.clue = p["slow"], p["clue"]
         finished = p["done"] or now() >= e.end or e.closing
         if finished:
