@@ -17,6 +17,7 @@ from test_dual import CONFIG, rp_for
 
 from ai import Notice
 from bot import AcademyBot
+from roleplay.artwork import Openverse
 from roleplay.event_ai import KST, cast_of, choose, clock, minutes, ranges, weekends
 from roleplay.event_discord import collect, search_photos
 from roleplay.event_engine import PAUSED, event_dialogue, new_event
@@ -231,18 +232,25 @@ class Unit(IsolatedAsyncioTestCase):
                 ]
             }
         )
-        found = await search_photos(s, "하늘")
+        provider = Openverse(s)
+        provider.client = "unit-id"
+        provider.secret = "unit-secret"
+        auth = s.post.return_value.__aenter__.return_value
+        auth.status = 200
+        auth.json = AsyncMock(return_value={"access_token": "t", "expires_in": 7200})
+        found = await search_photos(provider, "하늘")
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["title"], "Blue Sky")
         self.assertEqual(
             found[0]["url"],
             "https://api.openverse.org/v1/images/" + a["id"] + "/thumb/",
         )
-        self.assertNotIn("Authorization", s.get.call_args.kwargs["headers"])
+        self.assertEqual(s.get.call_args.kwargs["headers"]["Authorization"], "Bearer t")
         self.assertEqual(s.get.call_args.kwargs["params"]["mature"], "false")
+        res.headers = {"Retry-After": "90"}
         res.status = 429
         with self.assertRaisesRegex(Notice, "한도"):
-            await search_photos(s, "하늘")
+            await search_photos(provider, "하늘")
 
 
 @skipUnless(os.getenv("TEST_PG_DSN"), "테스트 전용 DB 필요")
@@ -588,9 +596,11 @@ class Flow(EventCase):
             "url": "https://images.pexels.com/photos/333/p.jpg",
             "page": "https://www.pexels.com/photo/sky-333/",
         }
+        self.en.pictures.provider.client = "unit-id"
+        self.en.pictures.provider.secret = "unit-secret"
         await self.en.setup(self.i, 자동사진=True)
         with patch(
-            "roleplay.events.search_photos", AsyncMock(return_value=[candidate])
+            "roleplay.artwork.search_photos", AsyncMock(return_value=[candidate])
         ):
             e = await self.draft()
         self.assertIn("333", self.en.candidates)
@@ -900,7 +910,7 @@ class Records(EventCase):
                 NS(url="https://cdn.discordapp.com/attachments/1/2/p.png?ex=23")
             ]
         )
-        with patch("roleplay.events.search_photos", AsyncMock()) as get:
+        with patch("roleplay.artwork.search_photos", AsyncMock()) as get:
             await self.en.photos(self.i, "학교", 파일=photo)
             get.assert_not_awaited()
             key = next(iter(self.en.candidates))

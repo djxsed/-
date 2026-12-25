@@ -152,6 +152,17 @@ REVOKE ALL ON SCHEMA academy_events FROM PUBLIC;
 CREATE TABLE IF NOT EXISTS academy_events.settings (
     guild bigint PRIMARY KEY, body jsonb NOT NULL, rev bigint NOT NULL DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS academy_events.automation (
+    guild bigint PRIMARY KEY,
+    pictures jsonb NOT NULL DEFAULT '{}',
+    search_day bigint NOT NULL DEFAULT 0, searches int NOT NULL DEFAULT 0,
+    last_search bigint NOT NULL DEFAULT 0,
+    bulletin jsonb NOT NULL DEFAULT '{}', report jsonb NOT NULL DEFAULT '{}',
+    pending jsonb NOT NULL DEFAULT '{}', due bigint NOT NULL DEFAULT 0,
+    checked bigint NOT NULL DEFAULT 0, status text NOT NULL DEFAULT '',
+    token text, lease bigint NOT NULL DEFAULT 0
+);
+ALTER TABLE academy_events.automation ENABLE ROW LEVEL SECURITY;
 CREATE TABLE IF NOT EXISTS academy_events.runs (
     guild bigint NOT NULL, eid bigserial NOT NULL, body jsonb NOT NULL,
     state text NOT NULL, wake bigint, token text, lease bigint NOT NULL DEFAULT 0,
@@ -228,6 +239,10 @@ class Archive:
         async with self.db.tx() as c:
             await c.execute("SELECT pg_advisory_xact_lock(461323481)")
             await c.execute(DDL)
+            await c.execute(
+                "INSERT INTO academy_events.automation(guild) VALUES($1) ON CONFLICT DO NOTHING",
+                self.guild,
+            )
             # 이전 버전의 기존 장소를 채우되 다른 실행 중인 이벤트의 소유권은 덮어쓰지 않는다.
             await c.execute(
                 """INSERT INTO academy_events.thread_claims(guild,thread,eid)
@@ -279,6 +294,100 @@ class Archive:
                 )
         if len(holders) != len(ids):
             raise Notice("장소 배정이 변경됐어요. 잠시 뒤 다시 시도해 주세요.")
+
+    async def automation(self):
+        row = dict(
+            await self.db.pool.fetchrow(
+                "SELECT * FROM academy_events.automation WHERE guild=$1", self.guild
+            )
+        )
+        for key in ("pictures", "bulletin", "report", "pending"):
+            row[key] = json.loads(row[key])
+        return row
+
+    async def set_pictures(self, options):
+        await self.db.pool.execute(
+            "UPDATE academy_events.automation SET pictures=$2 WHERE guild=$1",
+            self.guild,
+            dump(options),
+        )
+
+    async def reserve_search(self, daily, gap):
+        # 서버 전체에서 실제 자동 검색 시도만 집계한다. 한국 자정에 횟수만 초기화한다.
+        t = now()
+        return await self.db.pool.fetchval(
+            """UPDATE academy_events.automation
+               SET searches=CASE WHEN search_day=$2 THEN searches+1 ELSE 1 END,
+                   search_day=$2, last_search=$3
+               WHERE guild=$1 AND $4::int>0 AND (search_day<>$2 OR searches<$4)
+                 AND last_search <= $3-$5::bigint RETURNING searches""",
+            self.guild,
+            (t + 32400) // 86400,
+            t,
+            daily,
+            gap * 60,
+        )
+
+    async def set_bulletin(self, options, due, *, clear=False, discard=False):
+        # 설정 변경 시 전송 대기 글을 다른 채널로 옮기지 않는다.
+        ok = await self.db.pool.fetchval(
+            """UPDATE academy_events.automation SET bulletin=$2, due=$3,
+               report=CASE WHEN $4 THEN '{}'::jsonb ELSE report END,
+               pending=CASE WHEN $4 OR $5 THEN '{}'::jsonb ELSE pending END,
+               checked=CASE WHEN $4 THEN 0 ELSE checked END,
+               status=CASE WHEN $4 OR $5 THEN '' ELSE status END, token=NULL, lease=0
+               WHERE guild=$1 AND lease<=$6 RETURNING guild""",
+            self.guild,
+            dump(options),
+            due,
+            clear,
+            discard,
+            now(),
+        )
+        if not ok:
+            raise Notice("서버 정보 정리 중이에요. 끝나면 설정을 바꿔 주세요.")
+
+    async def claim_bulletin(self, manual):
+        token = secrets.token_hex(16)
+        row = await self.db.pool.fetchrow(
+            """UPDATE academy_events.automation SET token=$2, lease=$3::bigint+360
+               WHERE guild=$1 AND lease<=$3 AND ($4 OR (due>0 AND due<=$3))
+               RETURNING bulletin,report,pending""",
+            self.guild,
+            token,
+            now(),
+            manual,
+        )
+        if row:
+            return token, *(
+                json.loads(row[k]) for k in ("bulletin", "report", "pending")
+            )
+
+    async def bulletin_progress(self, token, pending):
+        ok = await self.db.pool.fetchval(
+            """UPDATE academy_events.automation SET pending=$3, lease=$4::bigint+360
+               WHERE guild=$1 AND token=$2 AND lease>$4 RETURNING guild""",
+            self.guild,
+            token,
+            dump(pending),
+            now(),
+        )
+        if not ok:
+            raise Notice("서버 정보 작업이 만료됐어요. 현황을 확인해 주세요.")
+
+    async def finish_bulletin(self, token, due, status, report=None):
+        return await self.db.pool.fetchval(
+            """UPDATE academy_events.automation SET token=NULL, lease=0, due=$3,
+               status=$4,checked=$5,report=coalesce($6::jsonb, report),
+               pending=CASE WHEN $6 IS NULL THEN pending ELSE '{}'::jsonb END
+               WHERE guild=$1 AND token=$2 RETURNING guild""",
+            self.guild,
+            token,
+            due,
+            status,
+            now(),
+            dump(report) if report is not None else None,
+        )
 
     async def config(self):
         row = await self.db.pool.fetchrow(
@@ -340,7 +449,9 @@ class Archive:
             "SELECT * FROM academy_events.preferences WHERE guild=$1", self.guild
         )
         return (
-            dict(row) if row else dict(event_channel=0, npc_channel=0, review_roles=[])
+            dict(row)
+            if row
+            else {"event_channel": 0, "npc_channel": 0, "review_roles": []}
         )
 
     async def set_channels(self, event_channel, npc_channel):

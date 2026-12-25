@@ -40,7 +40,6 @@ from .event_discord import (
     photo_embed,
     roster_text,
     schedule,
-    search_photos,
 )
 from .event_engine import PAUSED, Engine, new_event, problem, restart, shuffle_time
 from .event_routes import (
@@ -263,7 +262,6 @@ class Events(Engine):
         self.candidates = {}
         self.art_check = {}
         self.auto_photos = False
-        self.photo_cache = {}
         group = ac.Group(
             name="이벤트", description="관리실에서 미니·스탠다드 이벤트 운영"
         )
@@ -330,12 +328,12 @@ class Events(Engine):
             ),
             (
                 "사진검색",
-                "키 없는 Openverse 검색 또는 직접 올린 사진 검토 · 승인해야 사용돼요",
+                "인증된 Openverse 검색 또는 직접 등록 · 승인하면 먼저 사용해요",
                 self.photos,
             ),
             (
                 "사진관리",
-                "후보 승인 또는 승인 취소 · 확인한 사진만 이벤트에 사용해요",
+                "후보 승인 또는 승인 취소 · /이미지 설정에서 공개 범위 선택",
                 self.photo_manage,
             ),
         ):
@@ -497,15 +495,17 @@ class Events(Engine):
         ):
             self.art_check[e.picture] = now() + 3600
             try:
-                rows = await self.find_art(e.picture)
+                rows = await self.find_art(e.picture, automatic=True)
                 await channel.send(
                     f"**#{e.eid} · {e.picture} 사진 후보** · 인물이 없는 사진만 /이벤트 사진관리에서 먼저 승인해 주세요. 승인 없이 모집하면 사진을 생략해요.",
                     embeds=[photo_embed(x) for x in rows],
                     allowed_mentions=NO_PINGS,
                 )
-            except (Notice, discord.HTTPException, OSError):
+            except Notice as exc:
+                parts.append(f"사진 후보 생략 · {exc}")
+            except (discord.HTTPException, OSError):
                 parts.append(
-                    "사진 후보를 불러오지 못했어요. 사진 없이도 승인할 수 있어요."
+                    "사진 후보를 게시하지 못했어요. 링크 첨부 권한을 확인하세요."
                 )
         text = ""
         for block in parts:
@@ -1474,17 +1474,8 @@ class Events(Engine):
             self.candidates[key] = row
         self.candidates = dict(list(self.candidates.items())[-100:])
 
-    async def find_art(self, tag, query=""):
-        key = (tag, query.strip().casefold())
-        until, rows = self.photo_cache.get(key, (0, []))
-        if until <= now():
-            rows = await search_photos(self.rp.service.ai.session, tag, query)
-            self.photo_cache[key] = (now() + 300, rows)
-            self.photo_cache = dict(list(self.photo_cache.items())[-50:])
-        if not rows:
-            raise Notice(
-                "조건에 맞는 사진이 없어요. 검색어를 바꾸거나 파일을 직접 올려 주세요."
-            )
+    async def find_art(self, tag, query="", *, automatic=False):
+        rows = await self.pictures.find(tag, query, automatic=automatic)
         self.remember_art(rows)
         return rows
 
@@ -1561,6 +1552,7 @@ class Events(Engine):
             "관리 역할이 필요하고 스탠다드 승인·일정 확정은 서버 관리자만 가능해요.\n"
             "**4 · 진행**  `/이벤트 이동`으로 경로를 열어요. 문제가 생기면 `포럼정책`과 `장소지정`을 확인하고 `재시도`하세요.\n"
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
+            "**자동화**  `/이미지 설정`에서 장면 사진 간격을, `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "
             "참여자는 `/역극조회`로 게시된 기록을 검색해요. `/이벤트 삭제`는 완결·취소한 DB 기록만 지워요.",
             ephemeral=True,
