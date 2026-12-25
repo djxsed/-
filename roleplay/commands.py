@@ -76,6 +76,8 @@ class Roleplay:
             else None
         )
         self.opening = set()
+        self.event_threads = set()
+        self.event_archive = None
 
     @classmethod
     async def open(cls, service, opts):
@@ -284,6 +286,8 @@ class Roleplay:
             or not isinstance(ch.parent, discord.ForumChannel)
         ):
             raise Notice("도시·학교·AML 등 지정된 역극 포럼의 개별 글에서 실행해 주세요.")
+        if ch.id in self.event_threads:
+            raise Notice("이벤트 전용 포스트예요. 접수 시간에 바로 지문을 보내 주세요.")
         if ch.id in self.opening or ch.id in self.engine.scenes:
             raise Notice("이 글에는 진행 중인 역극이 있어요. 먼저 /종료 해 주세요.")
 
@@ -294,6 +298,8 @@ class Roleplay:
             raise Notice("사용할 수 없는 모델이에요.")
         self.opening.add(ch.id)
         try:
+            if self.event_archive and await self.event_archive.owner(ch.id):
+                raise Notice("이벤트에서 사용 중인 장소예요.")
             free = model == FREE_MODEL
             if not free:
                 self.require_wallet()
@@ -656,12 +662,13 @@ class Roleplay:
         self.admin(i)
         await i.response.defer(ephemeral=True, thinking=True)
         t = await self.db.totals()
-        left = t["support"] - t["qa"] - t["review"]
+        event_cost = t.get("event", 0)
+        left = t["support"] - t["qa"] - t["review"] - event_cost
         flag = "보호 중" if self.opts.wallet_lock else "Render에 등록 권장"
         await i.edit_original_response(
             content=f"**기록 시작부터 누적한 예상 운영비**\n"
             f"역극 원가 {cash(t['npc'])} · 유료 검사·질문 원가 {cash(t['paid_help'])}\n전체 가산분 {cash(t['support'])}\n"
-            f"운영자 지원 검사 {cash(t['review'])} · 질문 {cash(t['qa'])} · 차액 {cash(left)}\n"
+            f"운영자 지원 검사 {cash(t['review'])} · 질문 {cash(t['qa'])} · 이벤트 {cash(event_cost)} · 차액 {cash(left)}\n"
             f"가격 미확인 {t['unknown']}건 · 결제 수수료, 세금, 실패 호출 등은 별도예요."
             + f"\n지갑 보호 코드 WALLET_LOCK_ID · {flag}\n{self.db.lock_id}"
             + (

@@ -446,7 +446,7 @@ class Store:
             return cost
 
     async def free_cost(self, kind, model, usage, fx):
-        # 캐검/질문 원가만 기록한다. 이용자의 지갑을 변경하지 않는다.
+        # 캐검/질문/이벤트 운영 원가만 기록한다. 이용자의 지갑을 변경하지 않는다.
         try:
             expense = calculate(model, usage, fx).base
         except Notice:
@@ -462,7 +462,8 @@ class Store:
              coalesce(sum(api_cost) FILTER(WHERE kind IN ('검사','질문')),0)::bigint AS paid_help,
              coalesce(sum(api_cost) FILTER(WHERE kind='review'),0)::bigint AS review,
              coalesce(sum(api_cost) FILTER(WHERE kind='qa'),0)::bigint AS qa,
-             count(*) FILTER(WHERE kind IN ('qa','review') AND api_cost=0) AS unknown
+             coalesce(sum(api_cost) FILTER(WHERE kind='event'),0)::bigint AS event,
+             count(*) FILTER(WHERE kind IN ('qa','review','event') AND api_cost=0) AS unknown
              FROM academy_private.rp_ledger WHERE guild=$1""",
             self.guild,
         )

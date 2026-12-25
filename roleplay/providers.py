@@ -67,7 +67,7 @@ def chat_request(payload, model=FREE_MODELS[0]):
         },
         "stream": False,
         "max_tokens": payload["max_output_tokens"],
-        "temperature": 0.8 if fmt["name"] == "npc_scene" else 0.1,
+        "temperature": 0.8 if fmt["name"] in ("npc_scene", "event_turn", "event_plan") else 0.1,
         "reasoning": {"enabled": False},
     }
     if model not in _PROMPT_JSON_ONLY:
@@ -390,9 +390,10 @@ class OpenRouter(AI):
             raise Notice("무료 모델은 아직 준비 중이에요.")
         if payload.get("model") != FREE_MODEL:
             raise Notice("무료 요청에 사용할 수 없는 모델이에요.")
-        operation = {"npc_scene": "역극", "academy_qa": "질문"}.get(
-            payload["text"]["format"]["name"], "검사"
-        )
+        name = payload["text"]["format"]["name"]
+        operation = "이벤트" if name.startswith("event_") else {
+            "npc_scene": "역극", "academy_qa": "질문"
+        }.get(name, "검사")
         try:
             # 기존 NPC 처리 제한(110초) 안에서 전체 전환을 끝낸다.
             async with asyncio.timeout(_TOTAL_SECONDS):
