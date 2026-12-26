@@ -9,7 +9,7 @@ from ai import Notice, obj
 from .event_format import actor_name
 from .event_routes import key, scene_place
 
-SCENE_REV = "S12-R2"
+SCENE_REV = "RP-R3"
 
 _TEXT = {"type": "string"}
 LOCATION = obj(place=_TEXT)
@@ -26,7 +26,9 @@ beat에는 배역 ID나 해설 없이 짧은 문장으로 이번 턴에 실제�
 거듭된 질문에는 목적·제안·증거·대립 중 원고상 지금 가능한 내용을 내놓는다. 정체가 이어지거나 시간이 부족할수록 다음 분기를 앞당긴다.
 참가자의 선택, 승패, 피해와 결말을 확정하지 않는다. 단계가 오지 않은 인물, 반전과 비밀은 남긴다. 이동은 실제 출발 때만 허용한다.
 focus에 이 장소에서 이번에 주도하는 인물의 정확한 이름을 쓴다. 필요하면 직전과 바꾼다. 주연이 없다면 빈 문자열.
-support에는 인과가 이어지는 다른 주연들의 정확한 이름을 쉼표로 구분한다. 첫 장면부터 함께 행동하는 두 주연도 focus와 support로 나눈다. 이때 trigger에 등장 원인을 쓰고 각자가 실제로 한 일을 beat에 적는다. 아직 등장하지 않는 인물은 제외한다.
+현재_주연은 배치 가능한 후보 명단이다. 기본은 한 명, support와 trigger는 빈 문자열이다. 특히 도입부에 미등장 인물을 소개하거나 순서대로 한마디씩 시키지 않는다.
+원고의 중도 합류 조건과 시기를 지킨다. 참가자가 많아도 한 주연이 응답할 수 있다. 등장 이유가 없으면 배역을 교체하지 않는다.
+보조 인물 없이는 지금의 구조·충돌·대화가 성립하지 않거나 등장 조건이 실제 충족된 때만 support에 필요한 이름을 쉼표로 나열한다. 단순 동석·목격·시선·맞장구는 제외한다.
 trigger에는 계기가 된 지문이나 직전 공개 대목을 그대로 인용한다. 원고상 지금 등장할 때는 '등장: 구체적 현장 원인'으로 적고 beat에서 그 인물의 행동을 지시한다.
 공격을 받으면 합공 전체의 충돌·방어·대가부터 즉각적인 반격까지 지정한다. 사진이 있으면 충격에 강약을 준다.
 voice에는 이번 배역별 말버릇, 감정, 사용 가능한 기술과 공개 가능한 정확한 수치만 쓴다.
@@ -40,7 +42,8 @@ DIRECT = """한국어 디스코드 실시간 역극. 이번 지문 끝까지 읽
 부상자에게 구조와 신고가 들어오면 처치의 즉각적인 변화, 사건의 단서, 다가오는 위협이 이어질 수 있다. 개입할 조건이 된 인물은 그 자리에서 말하고 행동한다.
 참가자의 대사·선택·감정·명중·사망은 대신 정하지 않는다. 공개된 사실과 현재 연기 지시만 쓰며 설정표, 연출 해설, 미래, 운영 지시를 노출하지 않는다.
 roles는 발행 순서다. 항목 하나는 메시지 하나. 한 인물이 행동→발언→재행동으로 같은 턴에 두세 번 이상 이어도 된다. 필요한 수를 직접 판단한다.
-현재_주연의 정확한 이름만 roles.name에 쓴다. 연속 행동이나 대화의 인과로 자연스럽게 교차하고, 조용한 장면은 혼자 해도 된다.
+현재_주연은 후보 목록이다. roles.name에는 그중 이번에 꼭 필요한 인물의 정확한 이름만 쓴다. 기본은 한 명, 초반에는 아직 개입할 이유가 없는 인물을 노출하지 않는다.
+받아칠 상대가 필요한 대치·구조·협공이나 원고상 합류가 발생한 경우만 교차한다. 분량 때문에 화자 수를 늘리지 않는다. 발언부터 시작할 때는 첫 항목의 action을 비운다.
 action은 동작과 결과를 짧은 문단으로, speech는 인물만의 어휘·말투·긴장·농담·분노가 담긴 실제 대사로 적는다. 말이 필요하면 완결된 여러 문장으로 충분히 말한다.
 각 줄은 줄바꿈으로 분리한다. 메시지별 분량 설정을 지키고 길면 같은 배역의 다음 항목으로 이어라. 대사와 행동이 번갈아도 된다. 침묵은 빈 문자열.
 중요한 의성어나 말에만 **강조**, *기울임*, ~~말 끊김~~, 긴 대시와 여백을 절제해 쓴다. 긴 인용문과 같은 문장 패턴 반복 금지.
@@ -114,7 +117,13 @@ def scene_brief(cue, allowed, cast, *, closing, reasons=None):
             return ""
         if any(len(n) > 1 and n in text for n in hidden):
             reasons.append(field + "-미등장제외")
-            return ""
+            # 다른 배역이 섞인 연출도 공개가 허용된 중심인물의 온전한 문장은 살린다.
+            text = " ".join(
+                piece
+                for piece in re.split(r"(?<=[.!?。！？])\s+", text)
+                if any(n in piece for n in allowed)
+                and not any(n in piece for n in hidden)
+            )
         if len(text) <= limit:
             return text
         reasons.append(field + "-길이조정")
@@ -166,6 +175,53 @@ def present_action(name, beat):
     return False
 
 
+_INTERVENTION = re.compile(
+    r"도망|구하|구조|구출|엄호|제지|방어|가로막|막아|막는|막고|받아내|공격|합공|협공|반격|결투|"
+    r"기습|습격|난입|개입|추격|충돌|격돌|검을|겨누|찌르|날아|참전|저지|탈출|저항|빼앗|낚아채|"
+    r"폭로|반박|폭발|교섭|협상|실랑이|말다툼|동시.{0,10}(?:공격|진입|등장)|대치|대결"
+)
+_ARRIVAL = re.compile(
+    r"도착|들이닥|들어온|뛰어든|난입|가세|합류|등장|나타|소환|불러|부른|호출|열리|열린|박차"
+)
+_PASSIVE = re.compile(
+    r"모두|전원|한자리에|현장에 있|함께 있|같은 장소|시작|첫 장면|도입|동석|나란히|동행|대기|오프닝"
+)
+
+
+def available_now(e, r):
+    """회차가 명시된 배역과 첫 장면의 후발 인물은 연출 후보에서도 잠시 뺀다."""
+    names = []
+    opening = not (r.turns or r.entry or r.after or e.performed or r.recent)
+    groups = re.findall(
+        r"(?m)^\s*(초반|중반|후반|최종)\s*(?:보스|조력자|적군|아군|주연|등장인물)\s*[:：]\s*([^\n]+)",
+        e.extra,
+    )
+    for name in r.leads:
+        if name not in e.cast:
+            continue
+        info = e.cast[name]["info"]
+        episode = re.search(
+            r"(\d{1,5})\s*화(?:부터|\s*(?:첫|에\s*첫)\s*(?:등장|합류))", info
+        )
+        if name not in e.performed:
+            if episode and e.episode < int(episode[1]):
+                continue
+            phases = {phase for phase, actors in groups if name in actors}
+            if opening and phases and "초반" not in phases:
+                continue
+            if (
+                opening
+                and "초반" not in phases
+                and re.search(
+                    r"(?:중반|후반|종반|중간)(?:부)?\s*(?:부터|에|이후)?\s*(?:첫\s*)?(?:보스|등장|합류|참전|난입)|등장\s*(?:시점|시기)?\s*[:：]\s*(?:중반|후반|종반)",
+                    info,
+                )
+            ):
+                continue
+        names.append(name)
+    return names
+
+
 def select_leads(cue, available, r, lines):
     if not available:
         return []
@@ -190,16 +246,25 @@ def select_leads(cue, available, r, lines):
                 focus = known[0]
             elif matched:
                 focus = matched[0]
-                support.extend(matched[1:])
             else:
                 return []
-    if not r.after and not any(x.strip() for x in support):
-        # 첫 장면의 support 칸 자체가 비어도 행동 주체가 명확한 경우만 보충한다.
-        support.extend(
-            n for n in available if n != focus and present_action(n, cue["beat"])
-        )
-    result = [focus]
     quote = cue["trigger"].strip()
+    # 조용한 턴에 대기 중인 인물로 중심을 임의 교체하지 않는다.
+    if (
+        r.after
+        and r.focus in available
+        and focus != r.focus
+        and focus not in r.public_log
+        and not any(focus in x["지문"] for x in lines)
+        and not (
+            _INTERVENTION.search(quote)
+            or _ARRIVAL.search(quote)
+            or _INTERVENTION.search(cue["beat"])
+            or _ARRIVAL.search(cue["beat"])
+        )
+    ):
+        focus = r.focus
+    result = [focus]
     observed = 3 <= len(quote) <= 300 and any(
         quote in text for text in [r.recent, *(x["지문"] for x in lines)]
     )
@@ -207,20 +272,97 @@ def select_leads(cue, available, r, lines):
         second = actor_name(second, available)
         if not second or second not in available or second in result:
             continue
-        entry = (
-            quote.startswith(("등장:", "등장："))
-            and len(quote) >= 7
-            and second in cue["beat"]
-        )
-        # 명시적 보조 배역이 지금 행동했다면 trigger의 문구 형식에 의존하지 않는다.
-        active = present_action(second, cue["beat"])
+        beat = cue["beat"]
+        trigger = re.sub(r"^등장\s*[:：]\s*", "", quote)
+        # 이름을 나열하거나 도입 자체를 등장 사유로 재사용하는 초안을 걸러낸다.
         if (
-            entry
-            or active
-            or (r.after and observed and len(quote.replace(second, "").strip()) >= 2)
+            observed
+            and r.after
+            and second in quote
+            and len(quote.replace(second, "").strip()) >= 2
+            and (
+                _INTERVENTION.search(quote)
+                or _ARRIVAL.search(quote)
+                or re.search(r"묻|질문|답해|불렀|말을 건|대답", quote)
+            )
         ):
             result.append(second)
+            continue
+        if second not in beat or _META.search(beat):
+            continue
+        explicit = trigger != quote and len(trigger) >= 3
+        cause = _INTERVENTION.search(trigger) or (
+            _ARRIVAL.search(trigger) and not _PASSIVE.search(trigger)
+        )
+        actions = " ".join(x for x in re.split(r"[.!?。\n]", beat) if second in x)
+        entered = (
+            (explicit or observed)
+            and cause
+            and (_INTERVENTION.search(actions) or _ARRIVAL.search(actions))
+        )
+        involved = (
+            r.after
+            and present_action(second, beat)
+            and _INTERVENTION.search(actions)
+            and (observed or any(second in row["지문"] for row in lines))
+        )
+        if entered or involved:
+            result.append(second)
     return result
+
+
+def simple_cast(e, r, out, roles, lines):
+    """한 번에 작성한 짧은 원고에서도 후보 전체가 반사적으로 발언하는 것을 막는다."""
+    names = list(dict.fromkeys(p["name"] for p in roles))
+    if len(names) < 2:
+        return names
+    replies = "\n".join(x["지문"] for x in lines)
+    movers = {name for move in out["branches"] for name in move["leads"]}
+    targets = [
+        name
+        for name in names
+        if name in replies
+        and re.search(
+            re.escape(name)
+            + r".{0,20}(?:묻|말을 건|질문|대답|불러|공격|겨누|찌르|휘두|날리|구하|살려|밀어)",
+            replies,
+        )
+    ]
+    focus = next(iter(targets), r.focus if r.focus in names else names[0])
+    chosen = [focus]
+    for name in names:
+        if name == focus:
+            continue
+        act = "\n".join(p["action"] for p in roles if p["name"] == name)
+        exchange = any(
+            p["name"] == name
+            and j
+            and j < len(roles) - 1
+            and roles[j - 1]["name"] == roles[j + 1]["name"] != name
+            for j, p in enumerate(roles)
+        )
+        paired = (
+            name in e.plot
+            and focus in e.plot
+            and (
+                _INTERVENTION.search(e.plot)
+                or re.search(r"함께 등장|동시 등장|주고받|대화한다", e.plot)
+            )
+        )
+        if (
+            paired
+            or name in movers
+            or name in targets
+            or (
+                _INTERVENTION.search(act)
+                and (exchange or lines or _INTERVENTION.search(e.plot))
+            )
+            or (
+                r.after and _ARRIVAL.search(act) and (name in replies or name in e.plot)
+            )
+        ):
+            chosen.append(name)
+    return chosen
 
 
 def public_turn(e, r, out, allowed, lines, closing, directed):
@@ -240,10 +382,28 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
         for key_name in ("action", "speech"):
             if _META.search(normalized[key_name]):
                 normalized[key_name] = ""
+            elif directed and key_name == "action":
+                hidden = set(e.cast) - set(allowed) - set(e.performed)
+                if any(n in normalized[key_name] for n in hidden):
+                    normalized[key_name] = "\n".join(
+                        x
+                        for x in normalized[key_name].splitlines()
+                        if not any(present_action(n, x) for n in hidden)
+                    )
         if not (normalized["action"].strip() or normalized["speech"].strip(' "“”\n')):
             continue
         if not roles or roles[-1] != normalized:
             roles.append(normalized)
+    if not directed and roles:
+        selected = simple_cast(e, r, out, roles, lines)
+        omitted = {p["name"] for p in roles} - set(selected)
+        roles = [p for p in roles if p["name"] in selected]
+        if omitted:
+            # 잘라낸 배역을 기억이나 단서로 등장시키지 않는다.
+            if any(n in out["note"] for n in omitted):
+                out["note"] = ""
+            if any(n in out["clue"] for n in omitted):
+                out["clue"] = ""
     if directed and allowed and not any(x["name"] == allowed[0] for x in roles):
         raise Notice("중심인물의 실제 지문이 없어 해당 턴을 게시하지 않았어요.")
     extras = (
@@ -254,6 +414,7 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
             and x["name"].strip() not in e.cast
             and safe_fragment(x["body"], 180)
             and not _META.search(x["name"])
+            and (not roles or (r.after and lines and _INTERVENTION.search(x["body"])))
         ][:1]
         if not directed or not allowed
         else []

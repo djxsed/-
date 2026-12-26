@@ -119,7 +119,7 @@ class LiveUnit(IsolatedAsyncioTestCase):
         self.assertEqual(len(out["roles"]), 6)
         self.assertEqual(
             [m[1] for m in event_dialogue(e, r, out, False)["messages"] if m[0]],
-            [f"“{i}”" for i in range(6)],
+            [f'\u3000"{i}"' for i in range(6)],
         )
 
     def test_actions_and_speech_no_truncation(self):
@@ -128,14 +128,14 @@ class LiveUnit(IsolatedAsyncioTestCase):
         e.speech_lines = 1
         parts = format_parts(e, "하나\n둘\n셋\n넷", "첫 줄\n두 번째 줄\n막줄")
         self.assertEqual(len(parts), 4)
-        self.assertEqual(parts[0], "하나\n둘")
-        self.assertEqual(parts[-1], "“막줄”")
+        self.assertEqual(parts[0], "-# \u3000하나\n-# \u3000둘")
+        self.assertEqual(parts[-1], '\u3000"막줄"')
         e.speech_lines = 100000000
         self.assertEqual(len(format_parts(e, "", "말\n" * 300)), 1)
         label = format_parts(e, "팔을 세운다.〔방어 · 위력 4 · 힘 5〕", "**오너라.**")[
             0
         ]
-        self.assertIn("  " + chr(96) + "방어 · 위력 4 · 힘 5" + chr(96), label)
+        self.assertIn("\u3000" + chr(96) + "방어 · 위력 4 · 힘 5" + chr(96), label)
         self.assertIn("**오너라.**", label)
 
     async def test_combined_combat_and_counters(self):

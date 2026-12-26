@@ -246,7 +246,7 @@ class Users(IsolatedAsyncioTestCase):
                 rp.engine.free = c
                 await rp.engine.turn(s, 200, "학생증을 꺼낸다.")
                 self.assertEqual((s.turns, s.spent, s.note), (1, 0, ONE["note"]))
-                self.assertIn("-# 손을 든다.", s.channel.send.await_args.args[0])
+                self.assertIn("-# \u3000손을 든다.", s.channel.send.await_args.args[0])
         self.assertEqual(len(calls), 3)
         self.assertIn("semantic_issues", str(calls[0]))
         self.assertNotIn("검사전용규칙", str(calls[1:]))

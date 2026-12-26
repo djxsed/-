@@ -174,7 +174,7 @@ class Values(TestCase):
         )
         self.assertEqual(
             text,
-            '### **[하린]**\n"일찍 왔네."\n"잠깐 기다려."\n\n-# 시계를 본다.\n\n### **[경비원]**\n-# 다가온다.\n-# 고개를 숙인다.',
+            '### **[하린]**\n\u3000"일찍 왔네."\n\u3000"잠깐 기다려."\n\n-# \u3000시계를 본다.\n\n### **[경비원]**\n-# \u3000다가온다.\n-# \u3000고개를 숙인다.',
         )
         self.assertEqual(len(actors("A,B,C,D,E,F", 2, 2)), 6)
         self.assertEqual(actors("경비원/6/1", 1, 1)[0].say, 6)
@@ -312,7 +312,7 @@ class Flow(IsolatedAsyncioTestCase):
             )
             self.assertEqual(
                 [o["name"] for o in commands["역극"]["options"]],
-                ["이름", "설정", "대사줄", "행동줄", "주변지문", "응답간격", "집계기준"],
+                ["이름", "설정", "대사줄", "행동줄", "주변지문", "응답간격", "집계기준", "지문사진", "지문양식", "들여쓰기"],
             )
             self.assertNotIn("결제동기화", commands)
 

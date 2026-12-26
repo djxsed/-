@@ -45,7 +45,7 @@ from .event_recovery import PAUSED, ensure_location, queue_relocation
 from .event_routes import auto_forum_name, key
 from .event_scene import staged
 from .event_store import Archive, Event, now
-from .event_style import format_parts, labeled_move
+from .event_style import format_parts, labeled_move, stage_line
 from .event_timing import (
     PREPARE_SECONDS,
     RESCAN,
@@ -169,7 +169,7 @@ def restart(e):
 def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
-    intro = clean(out["narration"])
+    intro = stage_line(clean(out["narration"]), mode=e.style_mode, indent=e.indent)
     from .recruitment import public_place
 
     place = e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
@@ -177,13 +177,13 @@ def event_dialogue(e, r, out, final):
         f"## {plain(public_place(place), 65)} · {e.episode}화" if not r.after else ""
     )
     if intro or header:
-        messages.append(["", (header + "\n" + intro).strip()])
+        messages.append(["", "\n".join(filter(None, (header, intro)))])
     for part in out["roles"]:
         name = part["name"]
         if name not in r.leads or name not in e.cast:
             continue
         move = labeled_move(clean(part["action"]), e.cast[name].get("info", ""))
-        speech = clean(part["speech"]).strip(' "“”')
+        speech = clean(part["speech"])
         for body in format_parts(e, move, speech):
             messages.append([name, body])
     extras = []
@@ -719,6 +719,8 @@ class Engine:
                     e.action_lines,
                     e.output_tokens,
                     e.scene_art,
+                    e.style_mode,
+                    e.indent,
                     e.end,
                     r.after,
                     r.cursor,
@@ -1150,10 +1152,9 @@ class Engine:
                     await save()
                     continue
             art = {}
-            art_index = next(
-                (j for j, (speaker, _) in enumerate(p["messages"]) if speaker), 0
-            )
-            if p["index"] == art_index:
+            if "art_index" not in p:
+                p["art_index"] = self.pictures.message_index(e, r, p)
+            if p["index"] == p["art_index"]:
                 art = await self.pictures.event(ch, e, r, p)
             if name and name in e.cast:
                 await self.api.actor(e, r, ch, name, body, art, save=save)

@@ -18,12 +18,24 @@ from discord import app_commands as ac
 from ai import Notice, digest
 
 from .event_ai import PHOTOS, enum, image_url
-from .event_discord import photo_embed, search_photos
+from .event_discord import scene_embed, search_photos
 from .event_store import now
 
 log = logging.getLogger("academy")
 API = "https://api.openverse.org/v1/"
 DEFAULTS = {"mode": "승인만", "scope": "이벤트", "every": 3, "gap": 10, "daily": 10}
+
+
+EFFECT_CUES = (
+    ("폭발|폭음|번쩍|섬광", "섬광"),
+    ("전류|벼락|번개|전격", "번개"),
+    ("불길|화염|불꽃", "화염"),
+    ("물줄기|물보라|파도|급류", "물보라"),
+    ("파편|깨지|부서|박살", "파편"),
+    ("연기|먼지|흙먼지", "연기"),
+    ("눈밭|눈더미|설원|눈보라|눈송이|폭설", "눈"),
+    ("방어|가드|방패", "방어"),
+)
 
 
 class Openverse:
@@ -129,6 +141,23 @@ class Openverse:
             ) from None
 
 
+def picture_option(value, photos):
+    value = str(value).strip()
+    if value in ("자동", "없음", *PHOTOS):
+        return value
+    key = value.removeprefix("#")
+    if key.isdecimal() and key in photos:
+        return key
+    if value.startswith("https://"):
+        url = image_url(value)
+        for key, row in photos.items():
+            if row["url"] == url:
+                return str(key)
+    raise Notice(
+        "자동, 없음, 사진 종류 또는 승인된 사진 번호·주소를 입력하세요. 새 사진은 관리실에서 사진검색과 사진관리로 등록해 주세요."
+    )
+
+
 class Pictures:
     def __init__(self, events):
         self.events = events
@@ -222,16 +251,7 @@ class Pictures:
             return [e.scene_art]
         body = " ".join(text for _, text in pending["messages"])
         choices = [pending.get("picture")]
-        for pattern, tag in (
-            ("폭발|폭음|번쩍|섬광", "섬광"),
-            ("전류|벼락|번개|전격", "번개"),
-            ("불길|화염|불꽃", "화염"),
-            ("물줄기|물보라|파도|급류", "물보라"),
-            ("파편|깨지|부서|박살", "파편"),
-            ("연기|먼지|흙먼지", "연기"),
-            ("눈밭|눈더미|설원|눈보라|눈송이|폭설", "눈"),
-            ("방어|가드|방패", "방어"),
-        ):
+        for pattern, tag in EFFECT_CUES:
             if re.search(pattern, body):
                 choices.append(tag)
         choices += [k for k in PHOTOS if k in r.place]
@@ -241,6 +261,31 @@ class Pictures:
             choices.append(e.picture)
         choices += [k for k in PHOTOS if k != "눈" and k in body]
         return list(dict.fromkeys(x for x in choices if x in PHOTOS))
+
+    def message_index(self, e, r, pending):
+        """여러 메시지 중 실제 연출이 나오는 곳에 한 번만 붙인다."""
+        messages = pending["messages"]
+        fallback = next((j for j, (speaker, _) in enumerate(messages) if speaker), 0)
+        if not self.due("이벤트", r.turns + 1) or e.scene_art == "없음":
+            return fallback
+        if e.scene_art.isdecimal():
+            tags = [self.events.api.photos.get(e.scene_art, {}).get("tag")]
+        else:
+            tags = self.event_tags(e, r, pending)
+            approved = set(self.tags())
+            tags = [tag for tag in tags if tag in approved]
+        if tags:
+            for pattern, tag in EFFECT_CUES:
+                if tags[0] == tag:
+                    return next(
+                        (
+                            j
+                            for j, (_, text) in enumerate(messages)
+                            if re.search(pattern, text)
+                        ),
+                        fallback,
+                    )
+        return fallback
 
     async def source_for(self, ch, photo):
         """구 등록 건은 첨부 ID의 생성 시각 부근에서 봇의 동일한 원본만 찾는다."""
@@ -278,7 +323,7 @@ class Pictures:
         if not origin or not mid:
             # 구버전 등록 자료의 원본을 못 찾은 경우 기존 링크 방식도 시도한다.
             if ch.permissions_for(ch.guild.me).embed_links:
-                return {"embed": photo_embed(photo)}
+                return {"embed": scene_embed(photo)}
             raise Notice("기존 사진의 원본을 찾지 못했어요. 다시 등록해 주세요.")
         source = self.events.bot.get_channel(origin)
         if not source or source.guild.id != ch.guild.id:
@@ -294,16 +339,45 @@ class Pictures:
         permissions = ch.permissions_for(ch.guild.me)
         if permissions.attach_files and file.size <= ch.guild.filesize_limit:
             try:
-                return {"file": await file.to_file()}
+                attachment = await file.to_file()
+                if isinstance(attachment, discord.File):
+                    ext = {
+                        "image/png": "png",
+                        "image/jpeg": "jpg",
+                        "image/webp": "webp",
+                    }.get(file.content_type)
+                    if ext:
+                        attachment.filename = "scene." + ext
+                return {"file": attachment}
             except (discord.HTTPException, aiohttp.ClientError, OSError):
                 pass
         if permissions.embed_links:
-            return {"embed": photo_embed(dict(photo, url=file.url))}
+            return {"embed": scene_embed(dict(photo, url=file.url))}
         raise Notice("진행 포스트의 파일 첨부 또는 링크 첨부 권한을 확인하세요.")
+
+    async def selected(self, ch, key):
+        # 취소된 번호를 다른 사진이나 검색 결과로 대체하지 않는다.
+        photo = self.events.api.photos.get(key)
+        if not photo:
+            self.last = "지정한 사진의 승인이 취소됐어요."
+            return {}
+        try:
+            async with asyncio.timeout(12):
+                if photo.get("source") == "직접 등록":
+                    return await self.registered(ch, photo)
+                if ch.permissions_for(ch.guild.me).embed_links:
+                    return {"embed": scene_embed(photo)}
+                self.last = "지정한 사진을 보내려면 링크 첨부 권한이 필요해요."
+        except Exception as exc:  # noqa: BLE001 - 지정 사진 오류와 지문 발행 분리
+            self.last = "지정 사진의 원본과 권한을 확인해 주세요."
+            log.info("지정 사진 생략 · %s", type(exc).__name__)
+        return {}
 
     async def event(self, ch, e, r, pending):
         if not self.due("이벤트", r.turns + 1) or e.scene_art == "없음":
             return {}
+        if e.scene_art.isdecimal():
+            return await self.selected(ch, e.scene_art)
         choices = self.event_tags(e, r, pending)
         if not choices:
             self.last = (
@@ -323,7 +397,7 @@ class Pictures:
                             if photo.get("source") == "직접 등록":
                                 output = await self.registered(ch, photo)
                             elif ch.permissions_for(ch.guild.me).embed_links:
-                                output = {"embed": photo_embed(photo)}
+                                output = {"embed": scene_embed(photo)}
                             else:
                                 self.last = "진행 포스트의 링크 첨부 권한을 확인하세요."
                                 continue
@@ -350,7 +424,7 @@ class Pictures:
                             and ch.permissions_for(ch.guild.me).embed_links
                         ):
                             self.last = f"{tag} · 캐시 사진 준비 완료"
-                            return {"embed": photo_embed(random.choice(rows))}
+                            return {"embed": scene_embed(random.choice(rows))}
                     return await self.scene(
                         ch,
                         choices[0],
@@ -371,16 +445,21 @@ class Pictures:
         if tag not in PHOTOS or not self.due(scope, turn):
             return {}
         try:
+            if not approved_only_checked:
+                ids = [k for k, p in self.events.api.photos.items() if p["tag"] == tag]
+                random.shuffle(ids)
+                for key in ids[:3]:
+                    if art := await self.selected(ch, key):
+                        return art
             if not ch.permissions_for(ch.guild.me).embed_links:
                 self.last = "사용할 채널에서 봇의 링크 첨부 권한을 확인하세요."
                 return {}
-            approved = {} if approved_only_checked else self.events.api.art(ch, tag)
-            if approved or self.cfg["mode"] != "자동검색":
-                return approved
+            if self.cfg["mode"] != "자동검색":
+                return {}
             async with asyncio.timeout(12):
                 rows = await self.find(tag, automatic=True)
             self.last = f"{tag} 사진 준비 완료 · 캐시 포함"
-            return {"embed": photo_embed(random.choice(rows))}
+            return {"embed": scene_embed(random.choice(rows))}
         except Notice as exc:
             self.last = str(exc)
         except Exception as exc:  # noqa: BLE001 - 지문·결제 처리는 사진과 분리한다.
@@ -389,6 +468,8 @@ class Pictures:
         return {}
 
     def plan(self, s, payload):
+        if getattr(s, "scene_art", "자동") != "자동":
+            return
         if not self.due("일반역극", s.turns + 1) or not (tags := self.tags()):
             return
         schema = payload["text"]["format"]["schema"]
@@ -401,6 +482,11 @@ class Pictures:
     async def npc(self, s, response):
         if not self.due("일반역극", s.turns + 1):
             return {}
+        key = getattr(s, "scene_art", "자동")
+        if key.isdecimal():
+            return await self.selected(s.channel, key)
+        if key != "자동":
+            return await self.scene(s.channel, key, "일반역극", s.turns + 1)
         try:
             text = next(
                 p["text"]

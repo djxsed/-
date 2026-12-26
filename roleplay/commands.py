@@ -243,6 +243,12 @@ class Roleplay:
             raise Notice("역극을 시작한 본인만 이 기능을 쓸 수 있어요.")
         return s
 
+    def scene_picture(self, value):
+        from .artwork import picture_option
+
+        pics = getattr(self.engine, "pictures", None)
+        return picture_option(value, pics.events.api.photos if pics else {})
+
     @ac.rename(
         names="이름",
         setting="설정",
@@ -261,6 +267,7 @@ class Roleplay:
         mode="기본은 지문 수 · 화자 수는 같은 화자를 한 번만 세요. Tupperbox는 캐릭터별로 구분해요.",
         group="기본 켜짐 · 다른 유저와 Tupperbox에도 답해요. 유료는 시작자가 부담해요. 끄면 본인 일반 글만 사용",
     )
+    @ac.describe(지문사진="자동, 없음, 분류, 승인 사진 번호 또는 등록 주소", 지문양식="직접 선택 시 설정란의 양식 적용", 들여쓰기="문장 앞 공백 수 · 0은 끄기")
     async def start(
         self,
         i: discord.Interaction,
@@ -271,8 +278,12 @@ class Roleplay:
         group: bool = True,
         batch: ac.Range[int, 1, MAX_BATCH] | None = None,
         mode: Literal["지문 수", "화자 수"] = "지문 수",
+        지문사진: str = "자동",
+        지문양식: Literal["기본", "자동", "직접"] = "기본",
+        들여쓰기: ac.Range[int, 0, 8] = 1,
     ):
         self.check_forum(i)
+        layout = {"scene_art":self.scene_picture(지문사진), "style_mode":지문양식, "indent":들여쓰기}
         if not setting.strip():
             raise Notice("장면과 배역 설정을 한 줄 이상 입력해 주세요.")
         distinct = counting_mode(batch, group, mode)
@@ -287,7 +298,7 @@ class Roleplay:
 
         async def run(button, model, length):
             return await self.begin(
-                button, model, cast, setting.strip(), group, length, batch, distinct
+                button, model, cast, setting.strip(), group, length, batch, distinct, **layout
             )
 
         if hasattr(self, "ops") and self.ops.router.auto("npc"):
@@ -303,7 +314,7 @@ class Roleplay:
                 "중",
                 batch,
                 distinct,
-                automatic=True,
+                automatic=True, **layout,
             )
             return await i.edit_original_response(
                 content=text, allowed_mentions=NO_PINGS
@@ -338,6 +349,7 @@ class Roleplay:
         batch=None,
         distinct=False,
         automatic=False,
+        *, scene_art="자동", style_mode="기본", indent=1,
     ):
         self.check_forum(i)
         ch = i.channel
@@ -404,7 +416,7 @@ class Roleplay:
                 length=length,
                 rid=rid,
                 record_channel=record_channel,
-                automatic=automatic,
+                automatic=automatic, scene_art=scene_art, style_mode=style_mode, indent=indent,
             )
             scene.track(posted)
             for ident in (
@@ -448,6 +460,7 @@ class Roleplay:
         batch=f"1~{MAX_BATCH} 입력 · 0은 연속 지문 자동 묶기로 복귀 · 생략하면 현재 간격 유지",
         mode="지문 수는 매 지문을 세고, 화자 수는 한 차례에 같은 화자를 한 번만 세요.",
     )
+    @ac.describe(지문사진="자동, 없음, 분류, 승인 사진 번호 또는 등록 주소", 지문양식="직접 선택 시 설정란의 양식 적용", 들여쓰기="문장 앞 공백 수 · 0은 끄기")
     async def revise(
         self,
         i: discord.Interaction,
@@ -458,8 +471,12 @@ class Roleplay:
         group: bool | None = None,
         batch: ac.Range[int, 0, MAX_BATCH] | None = None,
         mode: Literal["지문 수", "화자 수"] | None = None,
+        지문사진: str | None = None,
+        지문양식: Literal["기본", "자동", "직접"] | None = None,
+        들여쓰기: ac.Range[int, 0, 8] | None = None,
     ):
         scene = self.scene(i)
+        picture = self.scene_picture(지문사진) if 지문사진 else scene.scene_art
         version = scene.revision
         group = scene.group if group is None else group
         batch = scene.batch if batch is None else (batch or None)
@@ -511,6 +528,10 @@ class Roleplay:
                     scene.last_id = max(scene.last_id, button.id)
                 scene.model, scene.length, scene.cast = model, length, cast
                 scene.setting, scene.group = next_setting, group
+                scene.scene_art = picture
+                scene.style_mode = 지문양식 or scene.style_mode
+                if 들여쓰기 is not None:
+                    scene.indent = 들여쓰기
                 scene.batch, scene.distinct = batch, distinct
                 scene.revision += 1
                 if hasattr(self, "ops"):

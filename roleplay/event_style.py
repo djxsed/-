@@ -75,11 +75,11 @@ def stat_text(kind, raw):
     return "  " + chr(96) + " · ".join([kind, *values]) + chr(96)
 
 
-def readable(text, *, speech=False):
+def readable(text, *, speech=False, custom=False):
     """보호된 마크다운은 통째로 두고 긴 문단을 문장 경계에서 나눈다."""
     result = []
     for line in text.splitlines():
-        line = line.strip().lstrip("> ").strip()
+        line = line.strip() if custom else line.strip().lstrip("> ").strip()
         if not line:
             continue
         if line.startswith("〔") and MARKER.fullmatch(line):
@@ -101,29 +101,103 @@ def readable(text, *, speech=False):
     return result
 
 
+STYLE_RULE = """지문_양식 기본은 디스코드 극본체다. 무대 동작은 한 줄 한 호흡으로, 말과 행동 사이에 여백을 둔다. 따옴표와 행동의 -# 표시는 시스템이 붙인다.
+차분한 대사에는 핵심 어구만 *기울임* 또는 **강조**한다. 감정이 폭발할 때는 대사 줄 맨 앞에 ## 또는 절정의 # 을 붙인다.
+기술 선언도 ## 로, 효과음은 독립된 줄에 〔효과음: 치지직—!〕처럼 쓴다. 기술명과 위력이 이미 확인되면 〔나비의 품격 · 위력 6〕처럼 표기한다.
+변신은 동작과 변화를 이어 쓰고 실제 변화한 수치만 적는다. 모든 발언을 외치지 말고 캐릭터의 고유한 리듬을 살린다. 예시 문구와 기술은 복사하지 않는다.
+자동은 장면에 따라 문단, 강조와 제목의 사용을 스스로 조절한다. 직접은 지정한 양식으로 인용부호와 줄머리까지 직접 작성한다. 링크, 이미지 번호, 코드 블록은 쓰지 않는다."""
+
+_PREFIX = re.compile(r"^(#{1,3}|-#|>)\s+")
+_SOUND = re.compile(
+    r"^(?:콰|쾅|쿵|쿠웅|탕|퍽|치직|치지|지직|쨍|파직|펑|쾌|카앙|철컥)[가-힣!！.…~—\- ]{0,20}[!！…—\-]$"
+)
+_TICK = chr(96)
+
+
+def stage_line(text, *, speech=False, mode="기본", indent=1):
+    # 제목·작은 글씨 표시는 반드시 첫 열에 둔다. 일반 공백은 디스코드가 잘라낸다.
+    pad = "\u3000" * indent
+    text = text.strip().replace("ˋ", _TICK)
+    text = re.sub(_TICK + r"{2,}", "", text).strip()
+    if not text:
+        return ""
+    heading = ""
+    if match := _PREFIX.match(text):
+        heading, text = match[1] + " ", text[match.end() :].strip()
+    if text.startswith(_TICK) and text.endswith(_TICK) and text.count(_TICK) == 2:
+        return pad + text
+    text = text.replace(_TICK, "")
+    if not text:
+        return ""
+    if text.startswith("〔") and text.endswith("〕"):
+        inner = re.sub(r"^효과음\s*[:：·]?\s*", "", text[1:-1]).strip()
+        if inner and (inner != text[1:-1] or STAT.search(inner)):
+            return pad + _TICK + inner + _TICK
+    if mode == "직접":
+        return heading + pad + text
+    if not speech and _SOUND.fullmatch(text.strip("*")):
+        return pad + _TICK + text.strip("*") + _TICK
+    if speech:
+        text = text.strip(' "“”')
+        if not text:
+            return ""
+        if not heading and len(text) < 75 and re.search(r"[!！]{2,}$", text):
+            heading = "## "
+        if heading != "-# ":
+            text = '"' + text + '"'
+    elif not heading:
+        heading = "-# "
+    return heading + pad + text
+
+
 def format_parts(e, move, speech):
     """줄 수는 메시지별 상한이다. 초과분도 원문 순서대로 이어서 발행한다."""
     move = MARKER.sub(lambda m: "\n" + m[0] + "\n", move)
-    moves = readable(move)
-    spoken = [
-        "“" + text + "”"
-        for line in readable(speech, speech=True)
-        if (text := line.strip(' "“”'))
-    ]
+
+    def styled(text, talk):
+        result = []
+        for line in readable(
+            text, speech=talk or e.style_mode == "직접", custom=e.style_mode == "직접"
+        ):
+            value = "\n".join(
+                filter(
+                    None,
+                    (
+                        stage_line(x, speech=talk, mode=e.style_mode, indent=e.indent)
+                        for x in line.splitlines()
+                    ),
+                )
+            )
+            if value:
+                result.append(value)
+        return result
+
+    moves, spoken = styled(move, False), styled(speech, True)
     a, b = e.action_lines or len(moves) or 1, e.speech_lines or len(spoken) or 1
-    # 한 배역의 동작을 마친 다음 대사가 나오도록 한다.
     blocks = []
-    while moves:
-        group, moves = moves[:a], moves[a:]
-        blocks.append(
-            "\n\n".join("\n".join(group[i : i + 2]) for i in range(0, len(group), 2))
-        )
-    if spoken and blocks:
-        blocks[-1] += "\n\n" + "\n".join(spoken[:b])
-        spoken = spoken[b:]
-    while spoken:
-        blocks.append("\n".join(spoken[:b]))
-        spoken = spoken[b:]
+    for i in range(0, len(moves), a):
+        group = moves[i : i + a]
+        rows = []
+        for j, line in enumerate(group):
+            isolated = line.lstrip().startswith((_TICK, "#"))
+            if (
+                j
+                and (
+                    isolated
+                    or group[j - 1].lstrip().startswith((_TICK, "#"))
+                    or j % 2 == 0
+                )
+                and e.style_mode != "직접"
+            ):
+                rows.append("")
+            rows.append(line)
+        blocks.append("\n".join(rows))
+    for i in range(0, len(spoken), b):
+        paragraph = "\n".join(spoken[i : i + b])
+        if i == 0 and blocks:
+            blocks[-1] += "\n\n" + paragraph
+        else:
+            blocks.append(paragraph)
     return blocks
 
 
@@ -246,7 +320,7 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe):
 
 def labeled_move(move, info):
     """표식을 생략한 모델에는 행동문 또는 명확한 단일 배역 수치만 보충한다."""
-    if not move or MARKER.search(move):
+    if not move or MARKER.search(move) or re.search(r"〔[^〕]*위력[^〕]*〕", move):
         return move
     if COUNTER.search(move):
         kind = "반격"

@@ -141,6 +141,8 @@ class Event:
     speech_lines: int = 0
     action_lines: int = 0
     scene_art: str = "자동"
+    style_mode: str = "기본"
+    indent: int = 1
     window_update: bool = False
 
     def holds_threads(self):

@@ -12,6 +12,7 @@ import time
 import aiohttp
 
 from ai import AI, Notice
+from request_budget import catalog_limit, lower_limit
 
 from .event_format import EventFormatError, validate_event
 
@@ -379,6 +380,7 @@ class OpenRouter(AI):
         self._retry_at: dict[str, float] = {}
         self._catalog_lock = asyncio.Lock()
         self._catalog_until = 0
+        self._limits = {}
         self._available = frozenset()
 
     async def available_order(self, priority):
@@ -399,6 +401,13 @@ class OpenRouter(AI):
                             if res.status != 200:
                                 raise ValueError("catalog")
                             rows = (await res.json(content_type=None))["data"]
+                            self._limits = {
+                                row["id"]: cap
+                                for row in rows
+                                if isinstance(row, dict)
+                                and isinstance(row.get("id"), str)
+                                and (cap := catalog_limit(row))
+                            }
                             self._available = frozenset(
                                 row["id"]
                                 for row in rows
@@ -472,9 +481,28 @@ class OpenRouter(AI):
             )
 
     async def _post(self, payload, model):
+        body = chat_request(payload, model)
+        if limit := self._limits.get(model):
+            body["max_tokens"] = (
+                limit if payload.get("_event_max") else min(body["max_tokens"], limit)
+            )
+        for attempt in range(3):
+            status, data, headers = await self._send_chat(body, model)
+            error = _response_error(data)
+            code = _code(error) if status == 200 and error else status
+            if attempt == 2 or code not in (400, 422):
+                break
+            cap = lower_limit(error, body["max_tokens"])
+            if not cap:
+                break
+            log.info("OpenRouter 출력 한도 조정 · %s · %d", model, cap)
+            body = dict(body, max_tokens=cap)
+        return status, data, headers
+
+    async def _send_chat(self, body, model):
         async with self.session.post(
             OPENROUTER_URL,
-            json=chat_request(payload, model),
+            json=body,
             headers={"Authorization": "Bearer " + self.key},
             timeout=aiohttp.ClientTimeout(total=42, connect=9),
             allow_redirects=False,
@@ -497,8 +525,12 @@ class OpenRouter(AI):
         order = getattr(self, "order", FREE_MODELS)
         invalid = []
         request = json.loads(payload["input"][1]["content"]) if event else None
-        if fmt["name"] in POOL_FORMATS and not hasattr(self, "order"):
-            order = await self.available_order(order)
+        if fmt["name"] in POOL_FORMATS or (
+            fmt["name"] == "npc_scene" and hasattr(self, "order")
+        ):
+            available = await self.available_order(order)
+            if fmt["name"] in POOL_FORMATS and not hasattr(self, "order"):
+                order = available
         if event:
             # 회차별 재시도도 첫 모델 한 곳에 몰리지 않게 한다. 다른 기능의 대기열에는 영향이 없다.
             start = getattr(self, "_event_start", 0) % len(order)

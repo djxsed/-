@@ -188,6 +188,11 @@ async def collect(thread, e, r, cutoff, bot_id):
     return rows
 
 
+def scene_embed(photo):
+    """참가자용 그림. 번호·검색 결과·출처는 관리실 카드에만 남긴다."""
+    return discord.Embed().set_image(url=photo["url"])
+
+
 def photo_embed(photo):
     artist = plain(photo["artist"], 65)
     source = photo.get("source", "Pexels")  # 기존 승인 사진 유지
@@ -197,7 +202,7 @@ def photo_embed(photo):
             f"[원본 · Openverse 검색]({photo['page']}) · "
             f"[{photo['license']}]({photo['terms']})"
         )
-    elif source == "직접 등록":
+    elif source in ("직접 등록", "주소 등록"):
         credit = "운영진 등록 이미지"
     else:
         credit = f"[Photo by {artist} on Pexels]({photo['page']})"
@@ -374,7 +379,7 @@ class Forum(Routing):
     def art(self, channel, tag):
         choices = [x for x in self.photos.values() if x["tag"] == tag]
         if choices and channel.permissions_for(self.guild.me).embed_links:
-            return {"embed": photo_embed(random.choice(choices))}
+            return {"embed": scene_embed(random.choice(choices))}
         return {}
 
     def mine(self, msg):

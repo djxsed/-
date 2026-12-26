@@ -10,6 +10,7 @@ import time
 import aiohttp
 
 from ai import AI, Notice, obj
+from request_budget import GPT_OUTPUT
 from roleplay.event_ai import STR
 from roleplay.providers import (
     FREE_MODEL,
@@ -246,7 +247,7 @@ class Router:
                     )
                     if mid in MODELS and not personal:
                         body["max_output_tokens"] = min(
-                            128000, body["max_output_tokens"]
+                            GPT_OUTPUT[mid], body["max_output_tokens"]
                         )
                     # 회의·자료 정리가 진행 턴의 응답 대기 시간을 소모하지 않게 분리한다.
                     slots = (

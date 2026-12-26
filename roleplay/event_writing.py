@@ -79,6 +79,8 @@ OPTIONS = {
     "대사줄",
     "행동줄",
     "지문사진",
+    "지문양식",
+    "들여쓰기",
     "선작성",
 }
 HEADING = re.compile(r"^[ \t]*\[([^\n\[\]]+)\][ \t]*[:：]?[ \t]*", re.MULTILINE)
@@ -465,6 +467,7 @@ class Writer(discord.ui.View):
             self.add_item(Choice(f"다음 · {todo[0]}", todo[0]))
         else:
             self.add_item(Choice("제작 완료", "done", discord.ButtonStyle.success))
+        self.add_item(Choice("기존 원문 편집", "edit", discord.ButtonStyle.secondary))
         self.add_item(Menu(e))
         self.add_item(ForumChoice())
 
@@ -479,6 +482,9 @@ class Writer(discord.ui.View):
             raise Notice(
                 f"이미 저장했거나 다른 운영진이 수정했어요. `/이벤트 장문`에서 번호 {self.eid}로 다시 여세요."
             )
+        if name == "edit":
+            from .event_editor import open_text
+            return await open_text(i, e)
         await i.response.send_modal(Part(e, name, forum=forum))
 
     async def on_error(self, i, error_value, item):
