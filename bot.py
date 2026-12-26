@@ -414,9 +414,11 @@ async def main():
                 await rp.close()
 
 
+
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
     logging.getLogger("discord").setLevel(logging.WARNING)
+
     try:
         asyncio.run(main())
     except (ValueError, FileNotFoundError) as exc:
@@ -427,12 +429,13 @@ if __name__ == "__main__":
         sys.exit("Discord Bot 메뉴에서 MESSAGE CONTENT INTENT를 켜고 저장하세요.")
     except discord.Forbidden:
         sys.exit("GUILD_ID, 서버 초대 상태와 applications.commands 권한을 확인하세요.")
-except discord.HTTPException as exc:
-    log.exception(
-        "Discord HTTP 오류 | HTTP 상태: %s | Discord 코드: %s | 응답: %s",
-        exc.status,
-        exc.code,
-        exc.text,
-    )
-    sys.exit(1)    except KeyboardInterrupt:
+    except discord.HTTPException as exc:
+        logging.getLogger("academy").exception(
+            "Discord HTTP 오류 | HTTP 상태: %s | Discord 코드: %s | 응답: %s",
+            exc.status,
+            exc.code,
+            exc.text,
+        )
+        sys.exit(1)
+    except KeyboardInterrupt:
         pass
