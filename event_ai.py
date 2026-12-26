@@ -767,7 +767,12 @@ class Director:
                 "state는 반격이 기본. 무력화된 때만 반격불가, 공격 자체가 아니거나 다른 대상이면 대상아님과 빈 문자열을 쓴다."
             )
         system = (
-            DIRECT + "\n" + STYLE_RULE + "\n" + focus + (ROUTE_RULES if catalog else "")
+            DIRECT
+            + "\n"
+            + STYLE_RULE
+            + "\n직전_연기와 공개_기억은 사건의 연속성에만 사용한다. 과거 글의 조판을 모방하지 말고 이번 지문_양식을 적용한다.\n"
+            + focus
+            + (ROUTE_RULES if catalog else "")
         )
         # -1은 관리자가 명시적으로 선택한 모델 최대치. 미확인 무료 한도는 기존 기본값 사용.
         budget = max(0, e.output_tokens) or (
