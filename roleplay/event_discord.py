@@ -20,8 +20,17 @@ from service import NO_PINGS, plain
 from . import event_store
 from . import recruitment as signup_board
 from .event_ai import PHOTOS, clean, clip, pages
-from .event_routes import Routing, auto_forum_name, check_access, key
+from .event_routes import (
+    CREATE,
+    REUSE,
+    AccessIssue,
+    Routing,
+    auto_forum_name,
+    check_access,
+    key,
+)
 from .event_store import Room
+from .event_timing import window_text
 from .play import send_scene
 
 log = logging.getLogger("academy")
@@ -112,8 +121,28 @@ def input_line(m, e, bot_id):
     body = (m.content or "").strip()
     if proxy and not body:
         body = "\n".join(
-            x.description for x in getattr(m, "embeds", ()) if x.description
+            x.description
+            for x in getattr(m, "embeds", ())
+            if getattr(x, "description", None)
         ).strip()
+    count = sum(
+        (getattr(x, "content_type", "") or "").startswith("image/")
+        or (
+            not getattr(x, "content_type", None)
+            and bool(getattr(x, "width", None) and getattr(x, "height", None))
+        )
+        or str(getattr(x, "filename", ""))
+        .lower()
+        .endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".avif"))
+        for x in getattr(m, "attachments", ())
+    )
+    count += sum(
+        bool(getattr(getattr(x, "image", None), "url", None))
+        or getattr(x, "type", "") == "image"
+        for x in getattr(m, "embeds", ())
+    )
+    if count and not body:
+        body = "[이미지 첨부]"
     if not body or body.lower().startswith(("/", "((", "tul!", "tul;")):
         return
     if proxy:
@@ -130,26 +159,27 @@ def input_line(m, e, bot_id):
     else:
         who = "참여자" + digest(str(e.eid), str(m.author.id))[:10]
     body = re.sub(r"<(?:@!?|@&|#)\d+>", "[멘션]", body)
-    return {"화자": who, "지문": body}
+    return {"화자": who, "지문": body, **({"이미지": count} if count else {})}
 
 
 async def collect(thread, e, r, cutoff, bot_id):
     if not r.after:
         return []
-    # 초 단위 마감의 정확한 밀리초까지 포함. 3초 유예는 Tupperbox가 원문을 지우도록 기다릴 뿐이다.
+    # 초 단위 마감 시각과 같은 밀리초까지 포함한다.
     end = (
         discord.utils.time_snowflake(datetime.fromtimestamp(cutoff, UTC), high=True) + 1
     )
-    if r.after >= end:
+    start = r.cursor or r.after
+    if start >= end:
         return []
     rows = []
     async for m in thread.history(
-        after=discord.Object(id=r.after),
+        after=discord.Object(id=start),
         before=discord.Object(id=end),
         oldest_first=True,
         limit=None,
     ):
-        if not r.after < m.id < end:
+        if not start < m.id < end:
             continue
         if getattr(m, "edited_at", None) and m.edited_at.timestamp() > cutoff:
             continue
@@ -423,6 +453,81 @@ class Forum(Routing):
     async def create(
         self, e, place, leads, picture, save, *, intro="", parent=None, hint=0
     ):
+        k = key(place)
+        if parent is None or k in e.openings or any(key(r.place) == k for r in e.rooms):
+            return await self._create(
+                e, place, leads, picture, save, intro=intro, parent=parent, hint=hint
+            )
+        selected = None
+        try:
+            selected = self.route(e, place, parent=parent, hint=hint)
+            return await self._create(
+                e,
+                place,
+                leads,
+                picture,
+                save,
+                intro=intro,
+                parent=parent,
+                hint=hint,
+                selected=selected,
+            )
+        except (AccessIssue, discord.Forbidden, discord.NotFound):
+            # 거부가 확정된 경우만 대체한다. 성공 여부가 모호한 POST·전송은 기존 복구 경로를 유지한다.
+            if k in e.openings:
+                raise
+            partial = next((r for r in e.rooms if key(r.place) == k), None)
+            if partial:
+                if partial.linked or partial.anchor or not partial.reused:
+                    raise
+                e.rooms.remove(partial)
+                self.bot.rp.event_threads.discard(partial.thread)
+                e.receipts.pop(f"{partial.thread}:anchor", None)
+                await save()
+            preferred = selected[0].id if selected else parent.forum
+            if selected and selected[1] == REUSE:
+                raise
+            for f in self.alternatives(e, parent, place, preferred):
+                if selected and f.id == preferred and selected[1] == CREATE:
+                    continue
+                try:
+                    room = await self._create(
+                        e,
+                        place,
+                        leads,
+                        picture,
+                        save,
+                        intro=intro,
+                        parent=parent,
+                        hint=hint,
+                        selected=(f, CREATE, 0),
+                        alternative=True,
+                    )
+                    log.info(
+                        "이벤트 %s · 이동 권한 부족으로 대체 장소 개설 · 포럼 %s",
+                        e.eid,
+                        f.id,
+                    )
+                    return room
+                except (AccessIssue, discord.Forbidden, discord.NotFound):
+                    if k in e.openings or any(key(r.place) == k for r in e.rooms):
+                        raise
+            raise
+
+    async def _create(
+        self,
+        e,
+        place,
+        leads,
+        picture,
+        save,
+        *,
+        intro="",
+        parent=None,
+        hint=0,
+        selected=None,
+        alternative=False,
+    ):
         primary = parent is None
         k = key(place)
         if not k:
@@ -444,10 +549,11 @@ class Forum(Routing):
             f = self.forum(room.forum, main=primary)
             existing = await self.thread(e, room)
         elif ticket:
+            alternative = ticket.get("alternative", False)
             f = self.forum(ticket["forum"], main=primary)
             existing = None
         else:
-            f, mode, pinned = self.route(e, place, parent=parent, hint=hint)
+            f, mode, pinned = selected or self.route(e, place, parent=parent, hint=hint)
             if replacing and f.id != e.relocation["forum"]:
                 raise Notice(
                     "등록 경로와 재개 포럼이 달라요. 장소지정을 확인해 주세요."
@@ -456,7 +562,8 @@ class Forum(Routing):
         opts = {"allowed_mentions": NO_PINGS}
         ping = False
         if primary:
-            self.targets(e)
+            if not replacing:
+                self.targets(e)
             text = caption(e)
         else:
             text = f"**{plain(place, 64)} · {e.episode}화**\n{clean(intro, 420)}"
@@ -510,13 +617,14 @@ class Forum(Routing):
                 if f.flags.require_tag:
                     tag = next((t for t in f.available_tags if not t.moderated), None)
                     if not tag:
-                        raise Notice(
+                        raise AccessIssue(
                             f"<#{f.id}>에서 사용할 수 있는 일반 태그가 없어요."
                         )
                     opts["applied_tags"] = [tag]
                 prefix = signup_board.heading(e, place)
                 e.openings[k] = {
                     "prefix": prefix,
+                    "alternative": alternative,
                     "forum": f.id,
                     "ping": ping,
                     "fingerprint": digest(text.strip()),
@@ -551,6 +659,7 @@ class Forum(Routing):
                 list(leads),
                 forum=f.id,
                 anchor=first.id,
+                alternative=alternative,
                 linked=primary and not replacing,
             )
             await self.reserve(e, room, save)
@@ -640,12 +749,7 @@ class Forum(Routing):
             await save()
             return
         main = e.rooms[0]
-        news = self.guild.get_channel(e.news)
         current = signup_board.active_room(e) or main
-        target = link(self.cfg.guild, current.thread, current.anchor)
-        text = f"**{plain(e.title, 100)} · {e.episode}화 {reason}**\n[진행 장소 열기]({target})"
-        if not terminal:
-            text += f"\n{schedule(e)}"
         try:
             await signup_board.refresh(self, e, save)
             if reason in ("일정 확정", "설정 변경", "모집 취소", "종료"):
@@ -662,59 +766,92 @@ class Forum(Routing):
             await self.warn(
                 f"이벤트 #{e.eid} · 공고 갱신 실패. /운영 공고수정으로 복구하세요."
             )
-        if reason == "재개":
-            for room in e.rooms:
-                if (
-                    not room.linked
-                    or room.done
-                    or not room.after
-                    or room.pending
-                    or room.deadline <= event_store.now()
-                    or room.source
-                ):
-                    continue
+        # 모집판은 기존 글만 갱신한다. 진행 소식은 해당 장소의 댓글이다.
+        if reason not in ("설정 변경", "장소 이동"):
+            rooms = [r for r in e.rooms if r.linked and not r.done]
+            if not rooms and terminal:
+                rooms = [
+                    next((r for r in e.rooms if r.thread == e.active_thread), current)
+                ]
+            for room in rooms:
                 try:
-                    await self.once(
-                        e,
-                        await self.thread(e, room),
-                        f"resume-window-{e.version}",
-                        f"⏳ **진행 재개** · 기존 지문은 유지해요. 추가 접수 <t:{room.deadline}:T>까지",
-                        save,
-                        allowed_mentions=NO_PINGS,
+                    ch = await self.thread(e, room)
+                    if terminal and ch.archived:
+                        continue
+                    text = f"**{plain(e.title, 85)} · {e.episode}화 {reason}**"
+                    if (
+                        reason == "재개"
+                        and room.after
+                        and not room.pending
+                        and not room.source
+                        and room.deadline > event_store.now()
+                    ):
+                        text = window_text(e, room, resume=True) + " · 기존 지문 유지"
+                    elif not terminal:
+                        text += " · " + schedule(e)
+                    # 시작 알림은 대표 진행 글 한 곳에서만 신청자에게 전달한다.
+                    ids = (
+                        sorted(e.participants)
+                        if reason == "시작" and room is current
+                        else []
                     )
+                    for index in range(0, max(1, len(ids)), 50):
+                        group = ids[index : index + 50]
+                        body = text if not index else f"**{e.episode}화 시작**"
+                        if group:
+                            body += "\n" + " ".join(f"<@{uid}>" for uid in group)
+                        await self.once(
+                            e,
+                            ch,
+                            f"episode-{e.episode}-{e.version}-{reason}-{index}",
+                            body,
+                            save,
+                            allowed_mentions=user_pings(group) if group else NO_PINGS,
+                        )
                 except DELIVERY_ERRORS:
                     await self.warn(
-                        f"#{e.eid} · 진행 글의 재개 시간 안내를 보낼 수 없어요."
+                        f"#{e.eid} · <#{room.thread}>에 {reason} 안내를 보낼 수 없어요. 다른 장소는 계속 진행해요."
                     )
-        if (
-            reason in ("시작", "재개", "일정 확정", "일정 변경", "모집 취소")
-            and e.signup
-        ):
-            try:
-                if not isinstance(news, discord.TextChannel):
-                    raise Notice("공지 채널을 확인해 주세요.")
-                ids = sorted(e.participants)
-                chunks = [ids[i : i + 50] for i in range(0, len(ids), 50)]
-                for index, group in enumerate(chunks):
-                    if index < e.sent:
-                        continue
-                    await self.once(
-                        e,
-                        news,
-                        f"news-{e.version}-{index}",
-                        text + "\n" + " ".join(f"<@{u}>" for u in group),
-                        save,
-                        allowed_mentions=user_pings(group),
-                    )
-                    e.sent = index + 1
-                    await save()
-            except (discord.Forbidden, discord.NotFound, Notice):
-                # 신청 댓글 또는 공지 채널의 권한이 사라져도 다른 장소와 회차의 진행은 계속한다.
-                await self.warn(
-                    f"이벤트 #{e.eid} · {reason} 신청자 공지를 전달하지 못했어요. 공지 채널과 신청 댓글의 권한을 확인해 주세요."
-                )
         e.announce = ""
         e.sent = 0
+        await save()
+
+    async def refresh_windows(self, e, save):
+        for r in e.rooms:
+            if (
+                not r.linked
+                or r.done
+                or not r.after
+                or r.source
+                or r.pending
+                or r.failures
+                or r.deadline <= event_store.now()
+            ):
+                continue
+            try:
+                ch = await self.thread(e, r)
+                try:
+                    msg = await ch.fetch_message(r.after)
+                    if self.mine(msg) and r.after != r.anchor and "접수" in msg.content:
+                        await msg.edit(
+                            content=window_text(e, r), allowed_mentions=NO_PINGS
+                        )
+                        continue
+                except (discord.NotFound, KeyError):
+                    pass
+                await self.once(
+                    e,
+                    ch,
+                    f"window-{e.version}",
+                    window_text(e, r),
+                    save,
+                    allowed_mentions=NO_PINGS,
+                )
+            except DELIVERY_ERRORS:
+                await self.warn(
+                    f"#{e.eid} · <#{r.thread}>의 접수 시간 표시는 갱신하지 못했어요."
+                )
+        e.window_update = False
         await save()
 
     async def actor(self, e, r, ch, name, body, art=None, *, save=None):

@@ -130,7 +130,8 @@ class Unit(IsolatedAsyncioTestCase):
         self.assertEqual(minutes("3-7,5-9,10-15", "일반", 0), 5)
         self.assertEqual(minutes("4,5,10", "휴식", 8), 4)
         self.assertEqual(ranges("10000,1,1")[0], (10000, 10000))
-        for value in ("9-3,5,10", "0,0,0", "1,2"):
+        self.assertEqual(ranges("0,0,0"), [(0, 0)] * 3)
+        for value in ("9-3,5,10", "-1,0,0", "1,2"):
             with self.assertRaises(Notice):
                 ranges(value)
         self.assertEqual(weekends(START)[1], clock("2027-01-02 18:00"))
@@ -473,7 +474,13 @@ class EventCase(IsolatedAsyncioTestCase):
         self.t = START
         e = await self.run_one(e.eid)
         self.assertEqual(e.state, "live")
-        self.assertIn("<@177>", self.news.send.await_args.args[0])
+        self.assertEqual(self.news.send.await_count, 1)
+        self.assertIn(
+            "<@177>",
+            " ".join(
+                m.content for m in self.chans[e.rooms[0].thread].messages.values()
+            ),
+        )
         self.assertNotIn("<@9>", self.news.send.await_args.args[0])
         self.assertEqual(
             self.hook.send.await_args_list[0].kwargs["avatar_url"],
@@ -513,7 +520,7 @@ class Flow(EventCase):
         e = await self.run_one(e.eid)
         self.assertEqual(e.model, "gpt-6-luna")
         self.assertEqual(e.rooms[1].note, "기록")
-        self.assertEqual(e.rooms[1].deadline, self.t + 420)
+        self.assertEqual(e.rooms[1].deadline, self.t + 120)
         await self.en.revise(self.i, e.eid, 모델="무료", 종료="2027-01-01 19:08")
         self.t = START + 484
         for r in e.rooms:
@@ -535,7 +542,13 @@ class Flow(EventCase):
         await self.en.click(self.i, e.eid, e.version, "next")
         e = await self.run_one(e.eid)
         self.assertEqual(e.episode, 2)
-        self.assertIn("<@189>", self.news.send.await_args.args[0])
+        self.assertEqual(self.news.send.await_count, 1)
+        self.assertTrue(
+            any(
+                "일정 확정" in m.content
+                for m in self.chans[e.rooms[0].thread].messages.values()
+            )
+        )
         self.assertNotIn("<@177>", self.news.send.await_args.args[0])
         self.t = e.start
         e = await self.run_one(e.eid)
@@ -1485,7 +1498,7 @@ class TxtImport(EventCase):
         for old, new in (
             ("상\n[포럼]", "중간\n[포럼]"),
             ("4096", "0"),
-            ("2-5,7,9", "1,0,6"),
+            ("2-5,7,9", "1,-1,6"),
             ("[장소수] 3", "[장소수] -1"),
             ("#별-학교", "<#9999>"),
             ("[사진] 눈", "[사진] ???"),

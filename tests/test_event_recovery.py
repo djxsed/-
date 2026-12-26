@@ -319,7 +319,7 @@ class Recovery(EventCase):
         self.assertEqual(n.rooms[0].turns, 1)
         self.assertEqual(n.performed, ["가람"])
         self.assertIn(REAL, self.forum.create_thread.await_args.kwargs["name"])
-        self.assertEqual(self.news.send.await_count, 2)
+        self.assertEqual(self.news.send.await_count, 1)
 
     async def test_pause_resume_preserves_open_window(self):
         e = await self.begin()

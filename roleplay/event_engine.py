@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 import discord
 
-from ai import Notice
+from ai import Notice, digest
 from service import NO_PINGS, plain
 
 from .artwork import Pictures
@@ -45,6 +45,17 @@ from .event_recovery import PAUSED, ensure_location, queue_relocation
 from .event_routes import auto_forum_name, key
 from .event_scene import staged
 from .event_store import Archive, Event, now
+from .event_style import format_parts, labeled_move
+from .event_timing import (
+    PREPARE_SECONDS,
+    RESCAN,
+    configure_window,
+    reactive,
+    room_alarm,
+    seconds,
+    threshold,
+    window_text,
+)
 from .play import send_scene
 from .rates import MODELS
 
@@ -139,13 +150,18 @@ def restart(e):
     e.public_text = ""
     for r in e.rooms:
         r.after = r.turns = r.retry = r.failures = r.idle = r.slow = r.deadline = 0
-        r.done = False
+        # 전원 이동이 끝난 이전 장소에 다음 화를 다시 열지 않는다.
+        r.done = bool(not r.leads and any(x.leads for x in e.rooms if x.linked))
         r.pending = {}
         r.cue = {}
         r.source = {}
         r.public_log = ""
         r.entry = ""
-        r.failed_at = 0
+        r.failed_at = r.cursor = r.span = r.check_at = 0
+        r.instant = False
+        r.preview = {}
+        r.pace = "일반"
+    e.window_update = False
     e.change("scheduled")
     e.announce = "일정 확정"
 
@@ -166,23 +182,10 @@ def event_dialogue(e, r, out, final):
         name = part["name"]
         if name not in r.leads or name not in e.cast:
             continue
-        move = clean(part["action"])
+        move = labeled_move(clean(part["action"]), e.cast[name].get("info", ""))
         speech = clean(part["speech"]).strip(' "“”')
-        if move or speech:
-            messages.append(
-                [
-                    name,
-                    "\n\n".join(
-                        filter(
-                            None,
-                            (
-                                ("> " + move.replace("\n", "\n> ")) if move else "",
-                                f"“{speech}”" if speech else "",
-                            ),
-                        )
-                    ),
-                ]
-            )
+        for body in format_parts(e, move, speech):
+            messages.append([name, body])
     extras = []
     for item in out["extras"]:
         name = plain(item["name"], 32)
@@ -197,11 +200,13 @@ def event_dialogue(e, r, out, final):
         not staged(e)
         and not final
         and not out["finished"]
+        and clue
         and (slow >= 2 or (r.turns + 1) % 5 == 0)
     ):
-        clue = clue or "눈앞의 단서를 다시 살펴보거나, 동료와 목적지를 정해 보세요."
-        messages.append(["", f"### 💡 단서\n{clue}"])
-        slow = 0
+        messages.append(["", f"**단서** · {clue}"])
+    interval = minutes(e.timers, out["pace"], out["minutes"])
+    if out.get("short_window"):
+        interval = min(interval, random.randint(3, 5))
     return {
         "messages": [
             [name, page]
@@ -214,11 +219,13 @@ def event_dialogue(e, r, out, final):
         "clue": clue,
         "note": clean(out["note"], 650),
         "pace": out["pace"],
-        "minutes": minutes(e.timers, out["pace"], out["minutes"]),
+        "minutes": interval,
         "slow": slow,
-        "done": final or (out["finished"] and bool(r.after)),
+        "done": final or (out["finished"] and bool(r.after or out["branches"])),
         "picture": out["picture"],
-        "branches": out["branches"] if e.kind == STANDARD and not final else [],
+        "branches": out["branches"]
+        if (e.kind == STANDARD or e.cap != 1) and not final
+        else [],
     }
 
 
@@ -260,7 +267,7 @@ def recent_dialogue(messages):
 def due_room(e, r, t):
     if not r.linked or r.done or r.retry > t:
         return False
-    return bool(r.pending) or not r.after or min(r.deadline, e.end) + 3 <= t
+    return room_alarm(e, r) <= t
 
 
 class Engine:
@@ -272,6 +279,10 @@ class Engine:
         self.db = None
         self.loop_task = None
         self.jobs = {}
+        self.wakes = {}
+        self.signals = {}
+        self.cast_hooks = {}
+        self.scan_at = 0
         self.next_check = 0
         self.run_mini = asyncio.Lock()
         self.rp.event_threads = set()
@@ -281,8 +292,36 @@ class Engine:
         self.pictures = Pictures(self)
         self.bulletins = Bulletins(self)
 
+    def signal(self, message):
+        """게이트웨이에서는 깨우기만 한다. 삭제·수정·대리 지문은 실제 기록으로 재검사한다."""
+        tid = message.channel.id
+        if tid not in self.rp.event_threads:
+            return
+        proxy = getattr(message, "webhook_id", None)
+        if proxy and proxy == self.cast_hooks.get(tid):
+            return
+        if not proxy and message.author.bot:
+            return
+        t = now()
+        # Tupperbox의 원문 제거와 짧은 연속 댓글을 한 묶음으로 기다린다.
+        self.signals.setdefault(tid, t + 3)
+
     def track(self, e):
         ids = {r.thread for r in e.rooms}
+        self.wakes.pop(e.eid, None)
+        if e.state == "live" and not e.suspended_at and not e.retry:
+            self.wakes[e.eid] = (
+                e.alarm(),
+                {
+                    r.thread
+                    for r in e.rooms
+                    if r.linked
+                    and not r.done
+                    and not r.retry
+                    and r.after
+                    and (reactive(e, r) or r.preview.get("empty"))
+                },
+            )
         if not e.holds_threads():
             ids = set()
         if e.recruitment:
@@ -291,6 +330,12 @@ class Engine:
             else:
                 self.recruit_ids.pop((e.news, e.recruitment), None)
         previous = self.held.pop(e.eid, set())
+        for tid in previous - ids:
+            self.cast_hooks.pop(tid, None)
+            self.signals.pop(tid, None)
+        self.cast_hooks.update(
+            {r.thread: r.hook for r in e.rooms if r.thread in ids and r.hook}
+        )
         self.rp.event_threads.difference_update(previous - ids)
         if ids:
             self.held[e.eid] = ids
@@ -303,6 +348,9 @@ class Engine:
             db = Archive(self.rp.db)
             await db.install()
             self.held.clear()
+            self.wakes.clear()
+            self.signals.clear()
+            self.cast_hooks.clear()
             self.recruit_ids.clear()
             self.rp.event_threads.clear()
             for e in await db.active():
@@ -343,7 +391,20 @@ class Engine:
             if self.bot.is_ready() and self.bot.connected:
                 try:
                     self.jobs = {k: v for k, v in self.jobs.items() if not v.done()}
-                    for eid in await self.db.due():
+                    t = now()
+                    due = set()
+                    if self.scan_at <= t:
+                        due.update(await self.db.due())
+                        self.scan_at = t + 5
+                    for eid, (alarm, tids) in self.wakes.items():
+                        if alarm <= t or any(
+                            self.signals.get(tid, t + 1) <= t for tid in tids
+                        ):
+                            due.add(eid)
+                    self.signals = {
+                        k: v for k, v in self.signals.items() if v > t - RESCAN
+                    }
+                    for eid in due:
                         if eid not in self.jobs:
                             work = self.post_reports() if eid == -1 else self.run(eid)
                             self.jobs[eid] = asyncio.create_task(work)
@@ -358,7 +419,7 @@ class Engine:
                         self.jobs[0] = asyncio.create_task(self.automatic_mini())
                 except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
                     log.warning("이벤트 시계 확인 실패 (%s)", type(exc).__name__)
-            await asyncio.sleep(5)
+            await asyncio.sleep(1)
 
     async def post_reports(self):
         """게시 실패가 다음 회차와 지갑 처리를 막지 않도록 독립 실행한다."""
@@ -472,7 +533,16 @@ class Engine:
     async def run(self, eid):
         try:
             async with self.db.claim(eid) as (e, save):
+                if e.state == "live" and not e.suspended_at:
+                    for r in e.rooms:
+                        if self.signals.get(r.thread, now() + 1) <= now():
+                            self.signals.pop(r.thread, None)
+                            if r.preview.get("empty"):
+                                r.preview = {}
+                            if reactive(e, r):
+                                r.check_at = now()
                 if e.alarm() is None or e.alarm() > now():
+                    self.track(e)
                     return
                 try:
                     cfg, _ = await self.db.config()
@@ -564,6 +634,8 @@ class Engine:
                 raise Notice(
                     "연결된 진행 포스트가 없어요. 재개에서 포럼과 장소를 확인해 주세요."
                 )
+            if e.window_update:
+                await self.api.refresh_windows(e, save)
             if e.retry_routes:
                 await self.retry_moves(e, save)
             await self.rounds(e, save)
@@ -632,26 +704,109 @@ class Engine:
                     f"#{e.eid} 모집 마감 표시 갱신 실패 · /운영 공고수정"
                 )
 
+    def preview_key(self, e, r, lines, closing, catalog):
+        # 원문 대신 해시와 검증된 결과만 저장한다. 수정·삭제·이동·설정 변경도 감지한다.
+        return digest(
+            json.dumps(
+                [
+                    e.episode,
+                    e.version,
+                    e.model,
+                    e.model_locked,
+                    e.freedom,
+                    e.timers,
+                    e.speech_lines,
+                    e.action_lines,
+                    e.output_tokens,
+                    e.scene_art,
+                    e.end,
+                    r.after,
+                    r.cursor,
+                    r.thread,
+                    r.turns,
+                    r.leads,
+                    r.deadline,
+                    closing,
+                    lines,
+                    [(code, f.id) for code, f in catalog.items()],
+                    [
+                        (room.thread, room.leads, room.note, room.done)
+                        for room in e.rooms
+                    ],
+                    self.ai.background,
+                    self.rp.ops.router.config("event")
+                    if getattr(self.rp, "ops", None) and not e.model_locked
+                    else {},
+                ],
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+        )
+
     async def prepare(self, e, r):
         ch = await self.api.thread(e, r)
         t = now()
-        closing = e.closing or t >= e.end or (r.after and r.deadline >= e.end)
-        if closing and not r.after:
+        end = min(r.deadline, e.end)
+        early = bool(r.after and t < end and not e.closing and not r.source)
+        trigger = early and reactive(e, r)
+        if (e.closing or t >= e.end) and not r.after:
             return {"skip": True}
         reader = r
         if r.source:
-            # 이전 글의 마지막 미처리 구간은 새 접수 공지를 게시할 때까지 유지한다.
             from dataclasses import replace
 
             reader = replace(r, **r.source)
             ch = await self.api.thread(e, reader)
-        lines = await collect(ch, e, reader, min(r.deadline, e.end), self.bot.user.id)
+        cutoff = min(end, t) if early else end
+        lines = await collect(ch, e, reader, cutoff, self.bot.user.id)
+        if early:
+            r.check_at = t + RESCAN
+            if trigger and len(lines) >= threshold(e, r):
+                early = False
+            elif (
+                not e.prewrite
+                or e.turn_mode == "지문"
+                or r.instant
+                or end - t > PREPARE_SECONDS
+                or r.preview
+            ):
+                return
+        closing = bool(
+            e.closing
+            or t >= e.end
+            or (r.after and end == e.end and (early or t >= end))
+        )
         if not lines and r.after and not closing:
+            if early:
+                r.preview = {"empty": True}
+                return
             return {"idle": True}
         catalog = (
-            self.api.catalog(e.notify) if e.kind == STANDARD and not closing else {}
+            self.api.catalog(e.notify)
+            if (e.kind == STANDARD or e.cap != 1) and not closing
+            else {}
         )
-        out = await self.ai.turn(e, r, lines, bool(closing), max(0, e.end - t), catalog)
+        signature = self.preview_key(e, r, lines, closing, catalog)
+        if not early and r.preview.get("key") == signature:
+            pending = r.preview["result"]
+            if "cursor" in pending:
+                pending["cursor"] = discord.utils.time_snowflake(
+                    datetime.fromtimestamp(cutoff, UTC), high=True
+                )
+            r.preview = {}
+            return pending
+        r.preview = {}
+        if early and not lines:
+            r.preview = {"empty": True}
+            return
+        if early:
+            # 타이핑 표시는 접수 마감과 독립적이다. 표시 권한이 없어도 작성한다.
+            try:
+                async with asyncio.timeout(2):
+                    await ch.typing()
+            except (AttributeError, TypeError, *DELIVERY_ERRORS):
+                pass
+        out = await self.ai.turn(e, r, lines, closing, max(0, e.end - t), catalog)
         pending = event_dialogue(e, r, out, closing)
         pending["checks"] = len(lines)
         pending["guests"] = list(
@@ -661,6 +816,14 @@ class Engine:
                 if (m := re.fullmatch(r"배역[a-f0-9]{10}\((.+)\)", line["화자"]))
             )
         )
+        if reactive(e, r) and r.after and not r.source:
+            # 새 안내가 올라오기를 기다리는 사이 쓴 지문을 다음 턴에 넘긴다.
+            pending["cursor"] = discord.utils.time_snowflake(
+                datetime.fromtimestamp(cutoff, UTC), high=True
+            )
+        if early:
+            r.preview = {"key": signature, "result": pending}
+            return
         return pending
 
     async def fail_room(self, e, r, exc, save):
@@ -696,9 +859,24 @@ class Engine:
                 *(self.prepare(e, r) for r in todo), return_exceptions=True
             )
             for r, out in zip(todo, results):
+                if out is None:
+                    r.retry = 0
+                    continue
                 if isinstance(out, BaseException):
                     if not isinstance(out, Exception):
                         raise out
+                    if (
+                        not self.paid_event(e)
+                        and not permanent_issue(out)
+                        and r.after
+                        and not e.closing
+                        and now() < min(r.deadline, e.end)
+                    ):
+                        # 무료 선작성 오류만 마감에 다시 시도한다.
+                        r.preview = {"failed": True}
+                        r.check_at = now() + RESCAN
+                        r.retry = 0
+                        continue
                     await self.fail_room(e, r, out, save)
                 else:
                     r.pending = out
@@ -712,6 +890,7 @@ class Engine:
                 r.pending = {}
                 r.retry = r.failures = r.failed_at = 0
                 r.source = {}
+                r.preview = {}
                 r.cue = {}
                 await save()
             except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
@@ -723,7 +902,13 @@ class Engine:
         # 관리실이 직접 지정한 경로가 모델의 추측보다 우선한다.
         hint = move.get("target_forum", 0)
         same = next((s for s in e.rooms if key(s.place) == key(name)), None)
-        if same and hint and hint != same.forum and key(name) not in e.routes:
+        if (
+            same
+            and not same.alternative
+            and hint
+            and hint != same.forum
+            and key(name) not in e.routes
+        ):
             fid = self.api.infer(name, r.forum, e.notify, hint=hint)
             if fid != same.forum:
                 prefix = clean(self.api.forum(fid).name, 60)
@@ -736,9 +921,13 @@ class Engine:
         if not key(name) or key(name) == key(r.place):
             raise Notice("출발지와 목적지를 서로 다른 이름으로 정해 주세요.")
         dest = next((s for s in e.rooms if key(s.place) == key(name)), None)
+        if (
+            (not dest or dest.done)
+            and e.cap
+            and sum(not x.done for x in e.rooms) >= e.cap
+        ):
+            raise Notice("장소 수 상한에 도달했어요.")
         if not dest or not dest.anchor:
-            if not dest and len(e.rooms) >= e.cap:
-                raise Notice("장소 수 상한에 도달했어요.")
             dest = await self.api.create(
                 e,
                 name,
@@ -798,7 +987,8 @@ class Engine:
             e.announce = "장소 이동"
         if dest.done:
             dest.done = False
-            dest.after = dest.deadline = 0
+            dest.after = dest.deadline = dest.cursor = dest.check_at = 0
+            dest.preview = {}
         intro = clean(move["intro"], 270)
         if intro and not dest.note.endswith(intro):
             dest.note = clip((dest.note + "\n" + intro).strip(), 850)
@@ -880,8 +1070,13 @@ class Engine:
             # 참여자가 없으면 반복 생성·과금하지 않고 접수 구간만 연장한다.
             previous_deadline = r.deadline
             period = ranges(e.timers)[0][1]
-            deadline = p.setdefault("deadline", min(now() + period * 60, e.end))
-            if r.idle <= 2:
+            length = seconds(period)
+            if e.turn_mode == "지문":
+                length = 0
+            deadline = p.setdefault(
+                "deadline", min(now() + length, e.end) if length else e.end
+            )
+            if r.idle <= 2 or not length:
                 hint = (
                     r.clue
                     if r.idle == 1 and r.clue and not staged(e)
@@ -892,7 +1087,15 @@ class Engine:
                     ch,
                     "idle-next",
                     ("" if staged(e) else f"**💡 단서** · {hint}\n")
-                    + f"⏳ 지문 접수 · <t:{deadline}:T>까지",
+                    + (
+                        "**지문 접수** · 지문이 오면 진행"
+                        if not length
+                        else (
+                            f"**지문 접수** · {e.batch_size}개 또는 <t:{deadline}:T> 마감"
+                            if e.turn_mode == "혼합"
+                            else f"**지문 접수** · <t:{deadline}:T> 마감"
+                        )
+                    ),
                     save,
                     allowed_mentions=NO_PINGS,
                 )
@@ -910,6 +1113,9 @@ class Engine:
                     datetime.fromtimestamp(previous_deadline, UTC), high=True
                 )
             r.deadline = deadline
+            r.pace, r.span, r.instant = "휴식", length, not length
+            r.cursor = 0
+            r.check_at = now() + RESCAN
             return
         while p["index"] < len(p["messages"]):
             name, body = p["messages"][p["index"]]
@@ -944,8 +1150,11 @@ class Engine:
                     await save()
                     continue
             art = {}
-            if p["index"] == 0:
-                art = await self.pictures.scene(ch, p["picture"], "이벤트", r.turns + 1)
+            art_index = next(
+                (j for j, (speaker, _) in enumerate(p["messages"]) if speaker), 0
+            )
+            if p["index"] == art_index:
+                art = await self.pictures.event(ch, e, r, p)
             if name and name in e.cast:
                 await self.api.actor(e, r, ch, name, body, art, save=save)
             else:
@@ -957,7 +1166,7 @@ class Engine:
             p["index"] += 1
             p.pop("sending", None)
             await save()
-        while p["branches"] and now() < e.end - 60 and not e.closing:
+        while p["branches"] and now() < e.end and not e.closing:
             move = p["branches"][0]
             if not await self.move_or_wait(e, r, move, save):
                 p["done"] = False
@@ -989,19 +1198,23 @@ class Engine:
             )
             r.done = True
         else:
-            deadline = p.setdefault("deadline", min(now() + p["minutes"] * 60, e.end))
-            label = "마지막 접수" if deadline == e.end else "지문 접수"
-            mid = await self.api.once(
-                notice,
-                ch,
-                "next-turn",
-                f"⏳ **{label} · {p['pace']}**  <t:{deadline}:T>까지 (<t:{deadline}:R>)\n"
-                "-# 이 공지 아래부터 받습니다. 다른 장소에 있는 캐릭터는 해당 포스트에서 행동해 주세요.",
-                save,
-                allowed_mentions=NO_PINGS,
-            )
-            r.after = mid
-            r.deadline = deadline
+            opened = p.setdefault("opened", now())
+            configure_window(e, r, opened, seconds(p["minutes"]), pace=p["pace"])
+            r.deadline = p.setdefault("deadline", r.deadline)
+            if not (
+                (e.turn_mode == "지문" or r.instant) and p.get("cursor") and r.after
+            ):
+                r.after = await self.api.once(
+                    notice,
+                    ch,
+                    "next-turn",
+                    window_text(e, r),
+                    save,
+                    allowed_mentions=NO_PINGS,
+                )
+            r.cursor = p.get("cursor", 0)
+            if r.cursor and reactive(e, r):
+                r.check_at = now() + 3
         r.note = p["note"]
         r.recent = recent_dialogue(p["messages"])
         r.public_log = (r.public_log + "\n" + r.recent).strip()[-5500:]

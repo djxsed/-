@@ -46,12 +46,22 @@ def repair_turn(data, schema):
     ):
         if data.get(name) is None:
             data[name] = default
+    if "combat" in schema["properties"]:
+        if data.get("combat") is None:
+            data["combat"] = {}
+        combat = data["combat"]
+        if isinstance(combat, dict):
+            for field in ("actor", "impact", "counter"):
+                if combat.get(field) is None:
+                    combat[field] = ""
+            if combat.get("state") is None:
+                combat["state"] = "반격"
     for k in ("progress", "finished"):
         val = data[k]
         if isinstance(val, str) and val.strip().lower() in ("true", "false"):
             data[k] = val.strip().lower() == "true"
     if isinstance(data["minutes"], str):
-        found = re.fullmatch(r"([0-9]{1,4})\s*분?", data["minutes"].strip())
+        found = re.fullmatch(r"([0-9]+)\s*분?", data["minutes"].strip())
         if found:
             data["minutes"] = int(found[1])
     roles = data["roles"]
@@ -94,10 +104,26 @@ def validate_event(data, fmt, request=None):
         data["narration"].strip()
         or any(x["action"].strip() or x["speech"].strip() for x in data["roles"])
         or any(x["body"].strip() for x in data["extras"])
+        or (
+            "combat" in schema["properties"]
+            and data["combat"]["actor"].strip()
+            and data["combat"]["impact"].strip()
+        )
     ):
         raise EventFormatError("공개 지문 없음")
-    if kind == "event_turn" and request and "지금_연기할_한_순간" in request:
+    if (
+        kind == "event_turn"
+        and request
+        and ("이번_장면의_진행" in request or "지금_연기할_한_순간" in request)
+    ):
         allowed = request.get("현재_주연") or []
+        combat = data.get("combat", {})
+        if (
+            allowed
+            and combat.get("actor") == allowed[0]
+            and combat.get("impact", "").strip()
+        ):
+            return
         if allowed and not any(
             role["name"].strip() == allowed[0]
             and (role["action"].strip() or role["speech"].strip())

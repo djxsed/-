@@ -6,19 +6,21 @@ import asyncio
 import json
 import logging
 import time
+
 import aiohttp
+
 from ai import AI, Notice, obj
+from roleplay.event_ai import STR
 from roleplay.providers import (
     FREE_MODEL,
-    FREE_ROUTER,
     FREE_MODELS,
+    FREE_ROUTER,
     READERS,
     OpenRouter,
     _matches,
     _unique,
 )
 from roleplay.rates import MODELS, calculate
-from roleplay.event_ai import STR
 
 log = logging.getLogger("academy")
 FEATURES = {
@@ -61,8 +63,8 @@ class School(AI):
         )
         self.router, self.kind = router, kind
         if kind == "qa" and not self.rules.qa:
-            from rules import Rules
             from roleplay.play import WORLD
+            from rules import Rules
 
             self.rules = Rules(
                 self.rules.review,
@@ -84,6 +86,45 @@ class School(AI):
         return await self.router.request(self.kind, payload)
 
 
+def local_selection(data, focus):
+    """일시 장애 때 짧은 자료와 집계는 그대로, 긴 원문 목록은 근거·순서를 보존해 선별한다."""
+    from .knowledge import tokens
+
+    if not isinstance(data, dict):
+        return data
+    query = tokens(str(focus or data.get("질문", "") or data.get("안건", "")))
+    result = dict(data)
+    for key, rows in data.items():
+        if (
+            not isinstance(rows, list)
+            or len(rows) < 4
+            or key in ("집계", "신청", "값", "최근_제안")
+        ):
+            continue
+        sizes = [len(json.dumps(row, ensure_ascii=False)) for row in rows]
+        if sum(sizes) <= 12000:
+            continue
+
+        def score(i, rows=rows):
+            text = str(rows[i])
+            weight = len(query & tokens(text)) + sum(
+                w in text for w in ("정정", "확정", "보류", "결정")
+            )
+            return (i in (0, len(rows) - 1), weight, i)
+
+        keep, left = [], 12000
+        for i in sorted(range(len(rows)), key=score, reverse=True):
+            if sizes[i] <= left:
+                keep.append(i)
+                left -= sizes[i]
+        if keep:
+            result[key] = [rows[i] for i in sorted(keep)]
+            result["원문_선별_안내"] = (
+                "긴 원문 중 관련 대목 일부다. 누락된 사실을 추측하지 않는다."
+            )
+    return result
+
+
 class Router:
     def __init__(self, ops):
         self.ops, self.rp = ops, ops.bot.rp
@@ -92,6 +133,8 @@ class Router:
         self.slots = asyncio.Semaphore(4)
         self.slow = asyncio.Semaphore(2)
         self.read_slots = asyncio.Semaphore(1)
+        self.reader_cooldown = 0
+        self.reader_warning = 0
         self.event_slots = asyncio.Semaphore(3)
         self.last = {}
 
@@ -179,7 +222,7 @@ class Router:
                     cost,
                     error[:170],
                 )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - 집계 실패 시에도 응답을 보존한다.
             log.warning("사용량 집계 지연 %s", type(exc).__name__)
 
     async def request(self, f, payload, *, original=None, exact=None, personal=False):
@@ -211,7 +254,11 @@ class Router:
                     )
                     async with (
                         slots,
-                        asyncio.timeout(44 if len(candidates) > 1 else 90),
+                        asyncio.timeout(
+                            15
+                            if f == "reader" and mid not in MODELS
+                            else (44 if len(candidates) > 1 else 90)
+                        ),
                     ):
                         raw = await client._request(body)
                         decode(raw, body["text"]["format"]["schema"])
@@ -301,19 +348,27 @@ class Router:
         errors = []
         try:
             # 긴 회의가 겹쳐도 대기 중인 다음 작업은 원문 작성으로 넘어갈 수 있다.
-            async with asyncio.timeout(98), self.read_slots:
+            async with (
+                asyncio.timeout(98 if order[0] in MODELS else 72),
+                self.read_slots,
+            ):
                 if order[0] in READERS and model in (None, FREE_MODEL):
                     order = await self.rp.free.available_order(order)
-                skip_to_pool = False
-                for mid in order:
-                    if skip_to_pool and mid != FREE_ROUTER:
-                        continue
+                    # 정리 전용 모델이 목록에서 내려간 경우 키에 실제 보이는 무료 모델도 시도한다.
+                    if order == (FREE_ROUTER,):
+                        visible = getattr(self.rp.free, "_available", ())
+                        order = (
+                            tuple(m for m in FREE_MODELS if m in visible)[:3] + order
+                        )
+                queue = list(order)
+                while queue:
+                    mid = queue.pop(0)
                     try:
                         result = await self.ask(
                             "reader",
                             "작성 전 자료를 정리한다. 목적과 이번 주제를 고려해 관련 원문 사실, 근거 번호와 수치, 결정/미정/정정, 기존 제안, 빠진 정보를 분리해 answer에 1300자 이내로 적는다. 판단, 제안, 공지 작성, 명령 실행은 금지. 같은 번호를 유지하고 개인정보는 제거한다.",
                             {"목적": purpose, "이번_주제": focus, "원자료": data},
-                            tokens=2400,
+                            tokens=1600,
                             exact=mid,
                         )
                         brief = sanitized(result["answer"], 2600)
@@ -333,9 +388,12 @@ class Router:
                             else f"{mid} · 응답 형식 오류"
                         )
                         errors.append(why)
-                        # 후보 하나가 전체 HTTP 대기 시간을 썼다면 남은 시간은 무료 자동 선택에 쓴다.
-                        if "시간 초과" in why and FREE_ROUTER in order:
-                            skip_to_pool = True
+                        # 504가 연속되어도 미시도한 고정 후보가 사라지지 않게 한다.
+                        if (
+                            "시간 초과" in why or "504" in why
+                        ) and FREE_ROUTER in queue:
+                            queue.remove(FREE_ROUTER)
+                            queue.insert(0, FREE_ROUTER)
                         if any(
                             k in why
                             for k in (
@@ -359,10 +417,32 @@ class Router:
             order[0] not in MODELS and self.rp.free and self.rp.free.session is None
         ):
             return data
+        free = order[0] not in MODELS
+        if free and time.monotonic() < self.reader_cooldown:
+            return local_selection(data, focus)
         try:
             brief = await self.read_brief(purpose, data, focus=focus)
+            self.reader_cooldown = 0
         except Notice as exc:
+            msg = str(exc)
+            transient = any(
+                w in msg
+                for w in ("시간 초과", "504", "연결이 지연", "503", "502", "혼잡")
+            )
+            blocked = any(
+                w in msg for w in ("401", "403", "429", "API 키", "인증", "요청 한도")
+            )
+            if free and transient and not blocked:
+                self.reader_cooldown = time.monotonic() + 120
+                self.last["reader"] = (
+                    "무료 응답 지연 · 2분간 관련 원문을 직접 선별해요."
+                )
+                log.info("무료 정리 응답 지연 · 원문 선별로 계속")
+                return local_selection(data, focus)
             self.last["reader"] = f"정리 생략 · {exc}"
+            if time.monotonic() < self.reader_warning:
+                return data
+            self.reader_warning = time.monotonic() + 300
             await self.ops.warn(
                 f"자료 정리 실패 · {str(exc).split(' / ')[-1][:190]}\n"
                 "선별 원문으로 작성을 계속해요. /운영 진단에서 자료 정리를 선택하거나 /운영 사용량을 확인하세요."

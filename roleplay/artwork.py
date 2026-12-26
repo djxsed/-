@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import random
+import re
 import time
 from typing import Literal
 
@@ -16,7 +17,7 @@ from discord import app_commands as ac
 
 from ai import Notice, digest
 
-from .event_ai import PHOTOS, enum
+from .event_ai import PHOTOS, enum, image_url
 from .event_discord import photo_embed, search_photos
 from .event_store import now
 
@@ -134,6 +135,7 @@ class Pictures:
         self.provider = Openverse(events.rp.service.ai.session)
         self.cfg = DEFAULTS.copy()
         self.cache = {}
+        self.source_ids = {}
         self.lock = asyncio.Lock()
         self.last = ""
         group = ac.Group(
@@ -212,14 +214,167 @@ class Pictures:
             }
         )
 
-    async def scene(self, ch, tag, scope, turn):
+    def event_tags(self, e, r, pending):
+        """사용 가능한 분류를 장면 효과, 장소, 등록 배경 순으로 고른다."""
+        if e.scene_art == "없음":
+            return []
+        if e.scene_art in PHOTOS:
+            return [e.scene_art]
+        body = " ".join(text for _, text in pending["messages"])
+        choices = [pending.get("picture")]
+        for pattern, tag in (
+            ("폭발|폭음|번쩍|섬광", "섬광"),
+            ("전류|벼락|번개|전격", "번개"),
+            ("불길|화염|불꽃", "화염"),
+            ("물줄기|물보라|파도|급류", "물보라"),
+            ("파편|깨지|부서|박살", "파편"),
+            ("연기|먼지|흙먼지", "연기"),
+            ("눈밭|눈더미|설원|눈보라|눈송이|폭설", "눈"),
+            ("방어|가드|방패", "방어"),
+        ):
+            if re.search(pattern, body):
+                choices.append(tag)
+        choices += [k for k in PHOTOS if k in r.place]
+        if any(w in r.place for w in ("하람고", "정문", "운동장", "학교")):
+            choices.append("학교")
+        if e.rooms and e.rooms[0].thread == r.thread:
+            choices.append(e.picture)
+        choices += [k for k in PHOTOS if k != "눈" and k in body]
+        return list(dict.fromkeys(x for x in choices if x in PHOTOS))
+
+    async def source_for(self, ch, photo):
+        """구 등록 건은 첨부 ID의 생성 시각 부근에서 봇의 동일한 원본만 찾는다."""
+        if photo.get("message") and photo.get("channel"):
+            return photo["channel"], photo["message"]
+        canonical = photo["url"]
+        if canonical in self.source_ids:
+            return self.source_ids[canonical]
+        match = re.fullmatch(
+            r"https://cdn\.discordapp\.com/attachments/(\d{1,20})/(\d{1,20})/[^/?]+",
+            canonical,
+        )
+        if not match:
+            return None, None
+        origin, aid = map(int, match.groups())
+        source = self.events.bot.get_channel(origin)
+        if not source or source.guild.id != ch.guild.id:
+            return None, None
+        async for msg in source.history(around=discord.Object(id=aid), limit=50):
+            if (
+                self.events.api.mine(msg)
+                and "사진 원본" in msg.content
+                and any(
+                    image_url(a.url) == canonical
+                    for a in getattr(msg, "attachments", ())
+                )
+            ):
+                self.source_ids[canonical] = (origin, msg.id)
+                return origin, msg.id
+        return None, None
+
+    async def registered(self, ch, photo):
+        """직접 등록한 원본 메시지에서 서명된 주소를 갱신하고 가능하면 실제 파일로 전송한다."""
+        origin, mid = await self.source_for(ch, photo)
+        if not origin or not mid:
+            # 구버전 등록 자료의 원본을 못 찾은 경우 기존 링크 방식도 시도한다.
+            if ch.permissions_for(ch.guild.me).embed_links:
+                return {"embed": photo_embed(photo)}
+            raise Notice("기존 사진의 원본을 찾지 못했어요. 다시 등록해 주세요.")
+        source = self.events.bot.get_channel(origin)
+        if not source or source.guild.id != ch.guild.id:
+            raise Notice("등록 사진의 관리실 원본을 찾지 못했어요. 다시 등록해 주세요.")
+        msg = await source.fetch_message(mid)
+        if not self.events.api.mine(msg):
+            raise Notice("관리실에 저장된 봇의 원본만 사용할 수 있어요.")
+        file = next(
+            (a for a in msg.attachments if image_url(a.url) == photo["url"]), None
+        )
+        if not file:
+            raise Notice("등록한 사진의 원본이 사라졌어요. 다시 등록해 주세요.")
+        permissions = ch.permissions_for(ch.guild.me)
+        if permissions.attach_files and file.size <= ch.guild.filesize_limit:
+            try:
+                return {"file": await file.to_file()}
+            except (discord.HTTPException, aiohttp.ClientError, OSError):
+                pass
+        if permissions.embed_links:
+            return {"embed": photo_embed(dict(photo, url=file.url))}
+        raise Notice("진행 포스트의 파일 첨부 또는 링크 첨부 권한을 확인하세요.")
+
+    async def event(self, ch, e, r, pending):
+        if not self.due("이벤트", r.turns + 1) or e.scene_art == "없음":
+            return {}
+        choices = self.event_tags(e, r, pending)
+        if not choices:
+            self.last = (
+                "대응하는 장면 분류가 없어요. 지문사진에서 원하는 종류를 지정하세요."
+            )
+            return {}
+        # 이미지 하나 때문에 마감 전송이 중단되거나 자동 검색 예산을 여러 번 쓰지 않도록 한다.
+        try:
+            async with asyncio.timeout(13):
+                for tag in choices:
+                    matches = [
+                        p for p in self.events.api.photos.values() if p["tag"] == tag
+                    ]
+                    random.shuffle(matches)
+                    for photo in matches:
+                        try:
+                            if photo.get("source") == "직접 등록":
+                                output = await self.registered(ch, photo)
+                            elif ch.permissions_for(ch.guild.me).embed_links:
+                                output = {"embed": photo_embed(photo)}
+                            else:
+                                self.last = "진행 포스트의 링크 첨부 권한을 확인하세요."
+                                continue
+                            if output:
+                                self.last = f"{tag} · 승인 사진 준비 완료"
+                                return output
+                        except (
+                            Notice,
+                            discord.HTTPException,
+                            OSError,
+                            ValueError,
+                            KeyError,
+                        ):
+                            self.last = (
+                                f"{tag} · 등록된 원본이나 첨부 권한을 확인하세요."
+                            )
+                if self.cfg["mode"] == "자동검색":
+                    # 표준 분류 검색 캐시가 있으면 새 API 호출 전에 사용한다.
+                    for tag in choices:
+                        until, rows = self.cache.get(digest(tag, ""), (0, []))
+                        if (
+                            until > now()
+                            and rows
+                            and ch.permissions_for(ch.guild.me).embed_links
+                        ):
+                            self.last = f"{tag} · 캐시 사진 준비 완료"
+                            return {"embed": photo_embed(random.choice(rows))}
+                    return await self.scene(
+                        ch,
+                        choices[0],
+                        "이벤트",
+                        r.turns + 1,
+                        approved_only_checked=True,
+                    )
+                if not any(
+                    x["tag"] in choices for x in self.events.api.photos.values()
+                ):
+                    self.last = f"{choices[0]} 등 해당 장면의 승인 사진이 없어요. /이벤트 사진검색 후 사진관리에서 승인하세요."
+        except Exception as exc:  # noqa: BLE001 - 외부 사진 공급 오류가 지문 전송을 중단하지 않는다.
+            self.last = f"장면 사진 생략 · {type(exc).__name__} · /이미지 진단"
+            log.warning("이벤트 사진 전송 준비 실패 (%s)", type(exc).__name__)
+        return {}
+
+    async def scene(self, ch, tag, scope, turn, *, approved_only_checked=False):
         if tag not in PHOTOS or not self.due(scope, turn):
             return {}
         try:
             if not ch.permissions_for(ch.guild.me).embed_links:
                 self.last = "사용할 채널에서 봇의 링크 첨부 권한을 확인하세요."
                 return {}
-            approved = self.events.api.art(ch, tag)
+            approved = {} if approved_only_checked else self.events.api.art(ch, tag)
             if approved or self.cfg["mode"] != "자동검색":
                 return approved
             async with asyncio.timeout(12):
@@ -270,7 +425,7 @@ class Pictures:
             f"**{cfg['scope']}** · 장면별 {cfg['every']}번째 AI 답변마다 사진 선택 가능\n"
             f"**서버 자동 검색** 오늘 {used}/{cfg['daily']}회 · 최소 {cfg['gap']}분 간격 · 한국 자정 초기화\n"
             f"**Openverse** {'키 입력됨 · /이미지 진단으로 확인' if self.provider.configured else '키 미설정'}\n"
-            "승인 사진 → 캐시 → 자동검색 순이에요. AI가 ‘없음’을 고르면 생략해요.\n"
+            "승인 사진 → 캐시 → 자동검색 순이에요. 이벤트는 AI가 ‘없음’을 골라도 효과·장소에 맞춰 찾아요.\n"
             "자동검색은 운영진 검수 전 사진도 공개돼요. 초안 후보는 /이벤트 설정의 자동사진에서 따로 켜며 같은 예산을 써요.\n"
             "수동 검색은 서버 예산에서 제외돼요. 모집·장소 개설용 승인 사진은 기존대로 유지돼요."
             + ("\n최근 장면 검색 · " + self.last if self.last else "")

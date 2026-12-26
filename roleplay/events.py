@@ -73,6 +73,7 @@ from .event_routes import (
 )
 from .event_routes import key as place_key
 from .event_store import now
+from .event_timing import line_limit, mode_name, retime
 from .event_writing import (
     FIELDS,
     Part,
@@ -92,6 +93,7 @@ from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
+TurnMode = Literal["시간", "지문", "혼합"]
 Freedom = Literal["하", "중", "상", "최상"]
 Number = ac.Range[int, 1, 2147483647]
 EVENT_MODELS = [
@@ -168,6 +170,7 @@ def actions(e):
         items.append(("finish", "지금 회차 마감"))
     if e.state in ("draft", "scheduled", "missed", "live", "waiting") and not e.closing:
         items.append(("edit", "내용 수정"))
+        items.extend((k, title) for k, (title, _) in SETTINGS.items())
     if e.state in ("missed", "draft", "waiting", "scheduled"):
         items.append(("dates", "일정 수정"))
     if e.retry or e.deferred or any(r.failures for r in e.rooms):
@@ -228,6 +231,107 @@ def controls(e):
         )
         view.add_item(Control(btn, e.eid, e.version, action))
     return view if view.children else None
+
+
+SETTINGS = {
+    "timing": (
+        "진행 설정",
+        [
+            ("유동성", "freedom", "유동성 · 하 / 중 / 상 / 최상"),
+            ("접수시간", "timers", "접수 · 예시 30초 또는 3-7,5-9,10-15분"),
+            ("장소수", "cap", "최대 장소 수 · 0은 무제한"),
+            ("턴방식", "turn_mode", "턴방식 · 시간 / 지문 / 혼합"),
+            ("묶음수", "batch_size", "혼합 · 이 수만큼 댓글이 모이면 먼저 진행"),
+        ],
+    ),
+    "style": (
+        "지문 설정",
+        [
+            ("대사줄", "speech_lines", "메시지당 대사 줄 · 0은 자동"),
+            ("행동줄", "action_lines", "메시지당 행동 줄 · 0은 자동"),
+            ("지문분량", "writing", "문체와 분량 · 비우면 유지, -로 초기화"),
+            ("지문사진", "scene_art", "지문 사진 · 자동 / 없음 / 사진 종류"),
+            ("선작성", "prewrite", "30초 전 선작성 · 켜기 / 끄기 (재작성 비용 주의)"),
+        ],
+    ),
+    "entry": (
+        "참가 설정",
+        [
+            ("모집인원", "capacity", "모집 정원 · 0은 무제한"),
+            ("참가조건", "conditions", "참가 조건"),
+            ("진행방식", "method", "진행 방식 안내"),
+            ("보상", "reward", "보상 안내"),
+        ],
+    ),
+}
+
+
+def switch(value):
+    if isinstance(value, bool):
+        return value
+    if value in ("켜기", "예", "1", "ON"):
+        return True
+    if value in ("끄기", "아니오", "0", "OFF"):
+        return False
+    raise Notice("선작성은 켜기 또는 끄기로 입력해 주세요.")
+
+
+def art_option(value):
+    if value not in (AUTO, "없음", *PHOTOS):
+        raise Notice(
+            "지문사진은 자동, 없음 또는 " + ", ".join(PHOTOS) + " 중 하나예요."
+        )
+    return value
+
+
+class SettingsEditor(discord.ui.Modal):
+    def __init__(self, e, action):
+        title, self.fields = SETTINGS[action]
+        super().__init__(title=f"#{e.eid} · {title}", timeout=900)
+        self.eid, self.rev = e.eid, e.version
+        self.keep = set()
+        for key, attr, label in self.fields:
+            value = getattr(e, attr)
+            if isinstance(value, bool):
+                value = "켜기" if value else "끄기"
+            value = str(value)
+            if len(value.encode("utf-16-le")) > 8000:
+                self.keep.add(key)
+                value = None
+            self.add_item(
+                discord.ui.TextInput(
+                    label=label,
+                    default=value,
+                    max_length=4000,
+                    style=discord.TextStyle.paragraph
+                    if key in ("지문분량", "진행방식", "참가조건", "보상")
+                    else discord.TextStyle.short,
+                    required=key not in self.keep
+                    and key not in ("지문분량", "진행방식", "참가조건", "보상"),
+                    placeholder="비우면 기존 설정 유지" if key in self.keep else None,
+                )
+            )
+
+    async def on_submit(self, i):
+        engine = i.client.events
+        await i.response.defer(thinking=True, ephemeral=True)
+        await engine.guard(i)
+        changes = {}
+        for (key, _, _), box in zip(self.fields, self.children):
+            value = box.value.strip()
+            if value == (box.default or "").strip() or (
+                not value and (key in self.keep or key == "지문분량")
+            ):
+                continue
+            if key in ("대사줄", "행동줄", "장소수", "모집인원", "묶음수"):
+                value = line_limit(value)
+            changes[key] = value
+        if not changes:
+            return await engine.ok(i, "기존 설정을 유지했어요.")
+        await engine.edit(i, self.eid, self.rev, changes)
+
+    async def on_error(self, i, error):
+        await fail(i, error)
 
 
 class Editor(discord.ui.Modal):
@@ -534,7 +638,14 @@ class Events(Engine):
             f"**{'작성 중' if e.composing and e.state == 'draft' else NAMES[e.state]}** · {e.episode}화 · {self.model_label(e)}",
             when,
             f"{forum_label} · <#{e.news}> · 알림 <@&{e.notify}> · {plain(e.place, 64) or '장소 미입력'}",
-            f"**주연** {clip(cast, 250)}\n**유동성** {e.freedom} · **접수(분)** {clip(e.timers, 110)} · 최대 {e.cap}곳",
+            f"**주연** {clip(cast, 250)}\n**유동성** {e.freedom} · **접수** {clip(e.timers, 110)} (기본 분) · "
+            + (f"최대 {e.cap}곳" if e.cap else "장소 수 제한 없음"),
+            f"**{e.turn_mode}제**"
+            + (f" · {e.batch_size}개 먼저" if e.turn_mode == "혼합" else "")
+            + f" · 대사 {e.speech_lines or '자동'} / 행동 {e.action_lines or '자동'} 줄 · 지문 사진 {e.scene_art}"
+            + (
+                " · 마감 30초 전 선작성" if e.prewrite and e.turn_mode != "지문" else ""
+            ),
             f"**모집 소개** {clean(e.brief, 220)}",
             f"**장소 사진** {e.picture}",
             f"**참가** {len(e.participants)}명 / {e.capacity or '제한 없음'} · {clean(e.conditions, 55) or '조건 없음'}",
@@ -596,6 +707,8 @@ class Events(Engine):
                     if r.deadline
                     else "대기"
                 )
+                if r.preview.get("result"):
+                    status += " · 초안 준비됨"
                 if r.failures:
                     status = "오류 · " + (
                         "재개 필요" if r.retry == PAUSED else "재시도 대기 중"
@@ -1012,7 +1125,7 @@ class Events(Engine):
                 None,
             )
             if (
-                e.kind != STANDARD
+                (e.kind != STANDARD and e.cap == 1)
                 or e.state != "live"
                 or e.closing
                 or now() >= e.end
@@ -1065,6 +1178,12 @@ class Events(Engine):
         원고="완성 TXT를 넣으면 제목 외 입력은 생략하고 /이벤트 원고와 같이 처리해요",
         나눠쓰기="필수 항목을 모두 넣어도 단계별 작성을 계속할 때 켜세요",
         세계관="이 이벤트에만 쓸 세계관 · 생략하면 서버 기본값",
+        턴방식="시간은 마감마다, 지문은 댓글 도착 후, 혼합은 묶음수 또는 시간 중 먼저 충족할 때 진행",
+        묶음수="혼합 방식에서 마감 전 진행할 유효 댓글 수 · 기본 3개",
+        대사줄="메시지 하나의 대사 줄 수 · 0은 자동, 초과분은 이어서 전송",
+        행동줄="메시지 하나의 행동 줄 수 · 0은 자동, 초과분은 이어서 전송",
+        지문사진="장면 사진 종류 · 자동, 없음 또는 /이벤트 사진검색의 종류. 이미지 설정 간격 적용",
+        선작성="시간·혼합에서 마감 30초 전 초안 작성 · 새 지문이 오면 재작성 비용이 추가될 수 있어요",
         지문분량="장면별 분량이나 서술 방식 · 예시 행동은 자세히, 대사는 짧게",
         출력토큰="모델에 요청할 한 턴의 최대 토큰 수 · 생략하면 기본값, 유료 모델은 비용 주의",
         제목="모집 공지와 기록에 표시할 사건 이름",
@@ -1080,7 +1199,10 @@ class Events(Engine):
         기타="엑스트라, 복선, 금지 사항 등",
         사진="기본 자동 · 장소명으로 사진 종류 선택. 관리실에서 승인한 사진만 사용",
     )
-    @ac.choices(사진=PLACES_MENU)
+    @ac.choices(
+        사진=PLACES_MENU,
+        지문사진=[ac.Choice(name=x, value=x) for x in ["자동", "없음", *PHOTOS]],
+    )
     async def standard(
         self,
         i: discord.Interaction,
@@ -1096,13 +1218,19 @@ class Events(Engine):
         모델: Model | None = None,
         포럼: discord.ForumChannel | None = None,
         접수시간: str = DEFAULT_TIMERS,
-        장소수: ac.Range[int, 1, None] = 4,
+        장소수: ac.Range[int, 0, None] = 4,
         사진: str = "자동",
         지문분량: str = "",
         출력토큰: ac.Range[int, 1, None] | None = None,
         원고: discord.Attachment | None = None,
         나눠쓰기: bool = False,
         세계관: str | None = None,
+        턴방식: TurnMode = "시간",
+        묶음수: ac.Range[int, 1, None] = 3,
+        대사줄: ac.Range[int, 0, None] = 0,
+        행동줄: ac.Range[int, 0, None] = 0,
+        지문사진: str = "자동",
+        선작성: bool = True,
     ):
         cfg, _ = await self.guard(i, admin=True)
         await i.response.defer(thinking=True, ephemeral=True)
@@ -1134,7 +1262,13 @@ class Events(Engine):
             if 모델 in ("기본", "자동", "서버 기본"):
                 모델 = None
             포럼 = file_forum(self.api, fields.get("포럼", ""))
-            장소수 = file_number(fields, "장소수", 4)
+            장소수 = line_limit(fields.get("장소수", 4))
+            턴방식 = fields.get("턴방식", "시간")
+            묶음수 = file_number(fields, "묶음수", 3)
+            대사줄 = line_limit(fields.get("대사줄", 0))
+            행동줄 = line_limit(fields.get("행동줄", 0))
+            지문사진 = fields.get("지문사진", AUTO)
+            선작성 = switch(fields.get("선작성", "켜기"))
             출력토큰 = file_number(fields, "출력토큰", 0)
             사진 = fields.get("사진", AUTO)
             if 사진 == "0000":
@@ -1232,6 +1366,12 @@ class Events(Engine):
             start=start,
             end=end,
             cap=장소수,
+            turn_mode=mode_name(턴방식),
+            batch_size=묶음수,
+            speech_lines=line_limit(대사줄),
+            action_lines=line_limit(행동줄),
+            scene_art=art_option(지문사진),
+            prewrite=선작성,
             writing=지문분량.strip(),
             output_tokens=출력토큰 or 0,
             picture=backdrop(place, 사진) if place else 사진,
@@ -1263,7 +1403,9 @@ class Events(Engine):
                 f"**스탠다드 #{eid} · {plain(e.title, 80)}**\n명령어 제목과 TXT 설정으로 검토판을 만들었어요. "
                 "관리실에서 **모집 승인**을 눌러야 공개돼요.\n"
                 f"{schedule(e)} · <#{e.forum}> · {plain(e.place, 80)} · 주연 {len(e.cast)}명\n"
-                f"유동성 {e.freedom} · 접수 {clip(e.timers, 90)}분 · 최대 {e.cap}곳 · 사진 {e.picture}\n"
+                f"유동성 {e.freedom} · {e.turn_mode}제 · 접수 {clip(e.timers, 90)} (기본 분) · "
+                + (f"최대 {e.cap}곳" if e.cap else "장소 수 제한 없음")
+                + f" · 사진 {e.picture}\n"
                 f"{self.model_label(e)} · 출력 토큰 {e.output_tokens or '기본'} · 모집 <@&{e.notify}>",
             )
         await self.ok(
@@ -1303,7 +1445,7 @@ class Events(Engine):
         )
 
     async def click(self, i, eid, rev, action):
-        if action not in ("edit", "dates", "write"):
+        if action not in ("edit", "dates", "write", *SETTINGS):
             await i.response.defer(thinking=True, ephemeral=True)
         await self.guard(i)
         e = await self.db.get(eid)
@@ -1317,6 +1459,8 @@ class Events(Engine):
             )
         if e.kind == STANDARD and action in ("accept", "next", "dates"):
             await self.guard(i, admin=True)
+        if action in SETTINGS:
+            return await i.response.send_modal(SettingsEditor(e, action))
         if action in ("edit", "dates"):
             return await i.response.send_modal(Editor(e, action == "dates"))
         async with self.db.claim(eid) as (e, save):
@@ -1326,7 +1470,8 @@ class Events(Engine):
                 if e.kind == STANDARD and (e.composing or missing(e)):
                     raise Notice("필수 항목을 채운 뒤 제작 완료를 눌러 주세요.")
                 current_model(self.rp, e)
-                self.api.targets(e)
+                if action == "accept":
+                    self.api.targets(e)
                 if not e.start and e.kind == MINI:
                     e.start = now()
                     e.end = e.start + e.duration * 60
@@ -1419,25 +1564,34 @@ class Events(Engine):
 
     @ac.describe(
         번호="현황 또는 찾기에서 확인한 역극 번호",
+        턴방식="시간은 마감마다, 지문은 댓글 도착 후, 혼합은 묶음수 또는 시간 중 먼저 충족할 때 진행",
+        묶음수="혼합 방식에서 마감 전 진행할 유효 댓글 수 · 기본 3개",
+        대사줄="메시지 하나의 대사 줄 수 · 0은 자동, 초과분은 이어서 전송",
+        행동줄="메시지 하나의 행동 줄 수 · 0은 자동, 초과분은 이어서 전송",
+        지문사진="장면 사진 종류 · 자동, 없음 또는 /이벤트 사진검색의 종류. 이미지 설정 간격 적용",
+        선작성="시간·혼합에서 마감 30초 전 초안 작성 · 새 지문이 오면 재작성 비용이 추가될 수 있어요",
         지문분량="지문 분량이나 서술 방식 · - 입력 시 초기화",
         출력토큰="서버 관리자 · 한 턴의 모델 출력 예산, 0 입력 시 기본값 · 유료 비용 주의",
         제목="모집 공지와 기록에 쓸 제목",
         소개="모집에 공개할 안내문",
         스토리="큰 흐름과 결말 조건",
         유동성="하·중·상·최상 순서로 원래 설정에서 더 자유롭게 진행",
-        장소수="현재 장소 수 이상 · 스탠다드 전용",
-        사진="발행 전 초안의 배경 사진 분류",
+        장소수="새 장소 개설 상한 · 0은 무제한. 기존 글은 보존",
+        사진="대표 장소 배경 분류 · 지문은 지문사진에서 지정",
         시작="한국 시간 YYYY-MM-DD HH:MM · 진행 중에는 종료만 변경",
         종료="한국 시간 YYYY-MM-DD HH:MM",
         모델="현재 기억·접수 구간 유지. 유료는 운영자 부담",
-        접수시간="다음 접수부터 적용 · 3-7,5-9,10-15 등",
+        접수시간="현재 열린 접수부터 다시 계산 · 30초, 0.5 또는 3-7,5-9,10-15 · 0은 지문 즉시",
         기타="지우려면 - 입력",
         등장인물="주연 전체 명단 교체. 같은 이름의 사진 유지 · 이름|설명|URL 또는 쉼표로 구분",
         장소="대표 장소 이름",
-        포럼="아직 발행하지 않은 초안만 가능",
+        포럼="초안은 시작 포럼 변경 · 진행 중에는 기존 기록을 이어 새 대표 글로 이동",
         세계관="해당 이벤트의 추가 세계관 · - 입력 시 해제",
     )
-    @ac.choices(사진=PLACES_MENU)
+    @ac.choices(
+        사진=PLACES_MENU,
+        지문사진=[ac.Choice(name=x, value=x) for x in ["자동", "없음", *PHOTOS]],
+    )
     async def revise(
         self,
         i: discord.Interaction,
@@ -1453,12 +1607,18 @@ class Events(Engine):
         모델: Model | None = None,
         접수시간: str | None = None,
         장소: str | None = None,
-        장소수: ac.Range[int, 1, None] | None = None,
+        장소수: ac.Range[int, 0, None] | None = None,
         포럼: discord.ForumChannel | None = None,
         세계관: str | None = None,
         사진: str | None = None,
         지문분량: str | None = None,
         출력토큰: ac.Range[int, 0, None] | None = None,
+        턴방식: TurnMode | None = None,
+        묶음수: ac.Range[int, 1, None] | None = None,
+        대사줄: ac.Range[int, 0, None] | None = None,
+        행동줄: ac.Range[int, 0, None] | None = None,
+        지문사진: str | None = None,
+        선작성: bool | None = None,
     ):
         opts = {
             k: v
@@ -1531,6 +1691,10 @@ class Events(Engine):
     async def edit(self, i, eid, rev, opts, *, append=False, writing="", long_field=""):
         if not opts:
             raise Notice("변경할 항목을 하나 이상 지정해 주세요.")
+        # 관리실 양식은 이미 defer됐다. 방금 작성 중인 턴이 끝나면 새 설정을 원자적으로 적용한다.
+        running = self.jobs.get(eid)
+        if running and not running.done() and running is not asyncio.current_task():
+            await asyncio.wait({running}, timeout=180)
         async with self.db.claim(eid) as (e, save):
             if rev is not None and rev != e.version:
                 raise Notice(
@@ -1573,7 +1737,15 @@ class Events(Engine):
                     e.state = "scheduled"
                 if e.state in ("scheduled", "live"):
                     e.announce = "일정 변경"
-            if "포럼" in opts or "장소" in opts:
+            if "포럼" in opts and e.rooms and e.state == "live":
+                target = self.api.forum(opts["포럼"].id, main=True)
+                label = field_text(opts.get("장소", e.place))
+                if target.id != e.rooms[0].forum or place_key(label) != place_key(
+                    e.place
+                ):
+                    queue_relocation(e, target.id, label)
+                    e.announce = "장소 이동"
+            elif "포럼" in opts or "장소" in opts:
                 if e.openings or e.state == "posting":
                     raise Notice(
                         "발행 중인 장소 변경은 /이벤트 장소지정을 사용해 주세요."
@@ -1619,11 +1791,46 @@ class Events(Engine):
                 ranges(opts["접수시간"])
                 e.timers = opts["접수시간"]
             if "장소수" in opts:
-                if opts["장소수"] < len(e.rooms) or e.kind == MINI:
-                    raise Notice(
-                        "현재 포스트 수 이상으로 설정해 주세요. 미니 이벤트는 한 장소에서 진행해요."
-                    )
-                e.cap = opts["장소수"]
+                e.cap = line_limit(opts["장소수"])
+            if "턴방식" in opts:
+                e.turn_mode = mode_name(opts["턴방식"])
+            if "묶음수" in opts:
+                if opts["묶음수"] < 1:
+                    raise Notice("묶음수는 한 개 이상이어야 해요.")
+                e.batch_size = opts["묶음수"]
+            if "대사줄" in opts:
+                e.speech_lines = line_limit(opts["대사줄"])
+            if "행동줄" in opts:
+                e.action_lines = line_limit(opts["행동줄"])
+            if "지문사진" in opts:
+                e.scene_art = art_option(opts["지문사진"])
+            if "선작성" in opts:
+                e.prewrite = switch(opts["선작성"])
+            if "모집인원" in opts:
+                e.capacity = line_limit(opts["모집인원"])
+            for name, field in (
+                ("보상", "reward"),
+                ("진행방식", "method"),
+                ("참가조건", "conditions"),
+            ):
+                if name in opts:
+                    setattr(e, field, opts[name].strip())
+            if e.state == "live":
+                for room in e.rooms:
+                    room.preview = {}
+                    room.cue = {}
+                if set(opts) & {"접수시간", "턴방식", "묶음수"}:
+                    retime(e, e.suspended_at or now())
+                    e.window_update = True
+                elif timing:
+                    for r in e.rooms:
+                        if r.after and not r.done and not r.source and not r.pending:
+                            r.deadline = (
+                                e.end
+                                if e.turn_mode == "지문" or r.instant
+                                else min(r.deadline, e.end)
+                            )
+                    e.window_update = True
             if "등장인물" in opts:
                 new = cast_of(opts["등장인물"], e.cast)
                 if append:
@@ -1671,15 +1878,16 @@ class Events(Engine):
                     else opts["세계관"]
                 )
             if "사진" in opts:
-                if e.rooms:
-                    raise Notice("장소 사진은 포스트 발행 전만 설정할 수 있어요.")
                 e.picture = backdrop(e.place, opts["사진"])
             if "유동성" in opts:
+                if opts["유동성"] not in FREEDOM:
+                    raise Notice("유동성은 하, 중, 상, 최상 중 하나예요.")
                 e.freedom = opts["유동성"]
             if (
                 e.state in ("scheduled", "live")
                 and not e.announce
-                and set(opts) & {"제목", "소개", "장소"}
+                and set(opts)
+                & {"제목", "소개", "장소", "모집인원", "보상", "진행방식", "참가조건"}
             ):
                 e.announce = "설정 변경"
             if writing and e.kind == STANDARD and e.state == "draft":
@@ -1694,6 +1902,7 @@ class Events(Engine):
             if e.composing and e.state == "draft":
                 e.panel = False
             await save()
+            self.track(e)
         if writing and e.composing and e.state == "draft":
             return await show_writer(i, e, writing)
         if long_field or writing:
@@ -1790,6 +1999,8 @@ class Events(Engine):
             e.warned_hook = False
             for r in e.rooms:
                 r.warned_hook = False
+                r.preview = {}
+                r.cue = {}
             await save()
         await self.ok(
             i,
@@ -1835,6 +2046,7 @@ class Events(Engine):
             e.model_locked = True
         for room in e.rooms:
             room.cue = {}
+            room.preview = {}
 
     @ac.describe(
         번호="기존 이벤트 번호",
@@ -2062,6 +2274,8 @@ class Events(Engine):
                     "tag": 종류,
                     "url": image_url(post.attachments[0].url),
                     "source": "직접 등록",
+                    "channel": i.channel.id,
+                    "message": getattr(post, "id", 0),
                     "artist": "운영진",
                 }
             ]
@@ -2160,7 +2374,7 @@ class Events(Engine):
             "**2 · 기획**  `/이벤트 미니`는 AI가 초안을 써요. 스탠다드는 두 방법 중 하나로 만들어요.\n"
             "• **완성 TXT**  `/이벤트 원고`에서 제목과 파일만 올리면 바로 검토판이 열려요. `/이벤트 스탠다드`의 원고 칸도 같아요. 제목 외 설정은 파일을 따라요.\n"
             "필수 [소개] [시작] [종료] [장소] [등장인물] [스토리]\n"
-            "선택 [기타] [세계관] [유동성] [모델] [포럼] [접수시간] [장소수] [사진] [지문분량] [출력토큰] [모집인원] [참가조건] [진행방식] [보상]\n"
+            "선택 [기타] [세계관] [유동성] [모델] [포럼] [접수시간] [장소수] [턴방식] [묶음수] [행동줄] [대사줄] [선작성] [지문사진] [사진] [지문분량] [출력토큰] [모집인원] [참가조건] [진행방식] [보상]\n"
             "• **즉석 작성**  `/이벤트 스탠다드`에 제목만 넣고 순서대로 답하세요. `/이벤트 장문`에서 이어 쓴 뒤 **제작 완료**를 눌러요.\n"
             "일정은 한국 기준 `2027-01-02 19:30`, 주연은 `가람|교사|0000`처럼 한 줄에 한 명씩 적어요. 소개는 공개돼요.\n"
             "**3 · 모집**  `/이벤트 사진검색` → `사진관리`로 인물 없는 사진을 승인해요. "
@@ -2168,6 +2382,7 @@ class Events(Engine):
             "관리 역할이 필요하고 스탠다드 승인·일정 확정은 서버 관리자만 가능해요.\n"
             "[포럼] 대상 포럼명과 [장소] 자동을 함께 쓰면 시작 시 첫 장소를 정하고 공고에 링크를 붙여요.\n"
             "**4 · 진행**  `/이벤트 일시정지` · `/이벤트 재개`로 같은 회차를 이어 가요. `/이벤트 모델변경`은 이 이벤트에만 적용돼요. 이동은 AI가 결정하며 `/이벤트 이동`으로 직접 경로를 열 수도 있어요. 문제가 생기면 `포럼정책`과 `장소지정`을 확인하고 `재시도`하세요.\n"
+            "진행 중에도 현황의 **진행 설정·지문 설정·참가 설정** 또는 /이벤트 수정으로 조정해요. 시간·지문·혼합 중 선택. 0초는 지문 도착 시 진행, 줄 수 0은 자동이에요. 마감 전 댓글이 바뀌면 선작성 비용이 추가될 수 있어요.\n"
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
             "**자동화**  `/이미지 설정`에서 장면 사진 간격을, `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "

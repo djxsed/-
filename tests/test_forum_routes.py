@@ -434,7 +434,13 @@ class MultiForum(EventCase):
         self.forum.set_permissions.assert_not_awaited()
         self.t = START
         await self.run_one(e.eid)
-        self.assertIn("<@177>", self.news.send.await_args.args[0])
+        self.assertEqual(self.news.send.await_count, 1)
+        self.assertIn(
+            "<@177>",
+            " ".join(
+                m.content for m in self.chans[e.rooms[0].thread].messages.values()
+            ),
+        )
 
     async def test_bot_already_can_mention_and_discord_command_options(self):
         self.role.mentionable = False
@@ -526,7 +532,7 @@ class MultiForum(EventCase):
         self.assertEqual(e.rooms[0].forum, f.id)
         self.forum.create_thread.assert_not_awaited()
 
-    async def test_403_keeps_leads_and_other_branch_running(self):
+    async def test_403_creates_alternate_and_keeps_other_branch_running(self):
         city = self.add_forum(22, "도시")
         hospital = self.add_forum(23, "대병원")
         create = city.create_thread.side_effect
@@ -544,23 +550,21 @@ class MultiForum(EventCase):
         )
         self.t = START
         e = await self.run_one(e.eid)
-        self.assertEqual(len(e.deferred), 1)
+        self.assertFalse(e.deferred)
         self.assertFalse(e.openings)
         self.assertEqual(
             [(r.forum, r.leads) for r in e.rooms],
-            [(18, ["정호"]), (hospital.id, ["가람"])],
+            [(18, []), (18, ["정호"]), (hospital.id, ["가람"])],
         )
-        self.assertGreater(e.rooms[0].deadline, START)
-        self.assertFalse(e.rooms[0].done)
-        self.rp.free._request.side_effect = lambda p: result(OUTPUT)
+        self.assertNotEqual(e.rooms[0].thread, e.rooms[1].thread)
+        self.assertEqual(e.rooms[1].place, "야시장")
+        self.assertTrue(e.rooms[1].linked)
+        self.assertTrue(e.rooms[0].done)
         city.create_thread.side_effect = create
         await self.en.open()
-        await self.en.retry(self.i, e.eid)
-        e = await self.run_one(e.eid)
-        self.assertFalse(e.deferred)
-        self.assertEqual([r.leads for r in e.rooms], [[], ["가람"], ["정호"]])
-        self.assertEqual([r.forum for r in e.rooms], [18, 23, 22])
+        self.assertEqual((await self.db.get(e.eid)).rooms[1].thread, e.rooms[1].thread)
         self.assertEqual(hospital.create_thread.await_count, 1)
+        self.assertEqual(city.create_thread.await_count, 1)
 
     async def test_partial_link_failure_does_not_duplicate_post_or_move_early(self):
         city = self.add_forum(24, "도시")
@@ -806,7 +810,8 @@ class MultiForum(EventCase):
         e = await self.run_one(e.eid)
         self.assertEqual(e.state, "live")
         self.assertGreater(e.rooms[0].deadline, self.t)
-        self.assertIn(
+        self.assertEqual(self.news.send.await_count, 1)
+        self.assertNotIn(
             "신청자 공지", "\n".join(m.content for m in self.staff.messages.values())
         )
 
@@ -836,3 +841,46 @@ class MultiForum(EventCase):
         self.assertTrue((await self.db.get(e.eid)).retry)
         self.forum.create_thread.assert_not_awaited()
         self.intact(c)
+
+    async def test_school_alias_cannot_be_selected_opens_in_origin(self):
+        self.forum.name = "헌티드-아카데미"
+        school = self.add_forum(23, "하람고등학교")
+        school.permissions_for.side_effect = lambda u: (
+            discord.Permissions.none() if u is self.role else discord.Permissions.all()
+        )
+        e = await self.accept(await self.draft())
+        self.t = START
+        self.rp.free._request.side_effect = lambda p: result(dict(OUTPUT, branches=[]))
+        e = await self.run_one(e.eid)
+        await self.en.move(
+            self.i, e.eid, e.rooms[0].place, "하람고등학교 정문 앞", 주연="가람"
+        )
+        n = await self.run_one(e.eid)
+        self.assertFalse(n.deferred)
+        self.assertEqual(len(n.rooms), 2)
+        self.assertEqual(n.rooms[1].forum, self.forum.id)
+        self.assertEqual(n.rooms[1].leads, ["가람"])
+        school.create_thread.assert_not_called()
+        self.assertEqual(self.news.send.await_count, 1)
+
+    async def test_no_writable_alternative_preserves_leads_and_deferred(self):
+        city = self.add_forum(22, "도시")
+        city.create_thread.side_effect = denied()
+        e = await self.accept(await self.draft())
+        self.forum.permissions_for.return_value.send_messages = False
+        self.t = START
+        self.rp.free._request.side_effect = lambda p: result(
+            dict(OUTPUT, branches=[dict(MOVE, forum="F2", place="도시 정문")])
+        )
+        e = await self.run_one(e.eid)
+        self.assertEqual(len(e.rooms), 1)
+        self.assertEqual(len(e.deferred), 1)
+        self.assertIn("정호", e.rooms[0].leads)
+        self.assertFalse(e.rooms[0].done)
+        self.forum.permissions_for.return_value.send_messages = True
+        await self.en.retry(self.i, e.eid)
+        n = await self.run_one(e.eid)
+        self.assertFalse(n.deferred)
+        self.assertEqual(n.rooms[1].leads, ["정호"])
+        self.assertEqual(len(n.rooms), 2)
+        self.assertTrue(n.rooms[1].alternative)

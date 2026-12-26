@@ -77,7 +77,8 @@ async def release_deleted_source(api, e):
         await api.bot.fetch_channel(room.source["thread"])
     except discord.NotFound:
         room.source = {}
-        room.after = room.deadline = 0
+        room.after = room.deadline = room.cursor = 0
+        room.preview = {}
         room.cue = {}
         return
     except discord.HTTPException:
@@ -210,12 +211,14 @@ async def ensure_location(engine, e, save, t):
         failures=0,
         failed_at=0,
         cue={},
+        preview={},
+        check_at=0,
     )
     if old.after and not old.pending and origin:
         new.source = {"thread": old.thread, "forum": old.forum, "hook": old.hook}
         new.deadline = min(old.deadline, t)
     elif not origin and not old.pending:
-        new.after = new.deadline = 0
+        new.after = new.deadline = new.cursor = 0
     e.rooms.remove(dest)
     e.rooms[0] = new
     for pending in e.deferred:

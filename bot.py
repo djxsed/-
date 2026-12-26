@@ -213,6 +213,7 @@ class AcademyBot(discord.Client):
                 getattr(message, "application_id", None),
             ):
                 return
+            self.events.signal(message)
             try:
                 if await self.ops.message(message):
                     return

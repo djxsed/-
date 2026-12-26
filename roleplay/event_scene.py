@@ -15,41 +15,41 @@ LOCATION_RULE = """현재 장면을 진행할 포스트의 실제 장소명 하�
 직전 공개 장면의 현장 > 원고 첫 장면 > 모집 소개 순으로 판단한다. 포럼은 이미 정해져 있다.
 예시 '하람고등학교 운동장'. 제목·인물·사건·미래 목적지·채널명·생성 지시·번호는 제외한다."""
 
-PLAN_BEAT = """비공개 연출 담당이다. 원고 전체를 이번 턴에 소화하지 않는다. 이번에 카메라 앞에서
-관찰 가능한 변화 하나와 대답할 여백만 고른다. 아무리 시간이 촉박해도 남은 줄거리를 요약하지 않는다.
-첫 장면은 사건의 첫 징후 하나만 보여 준다. 예를 들어 부상자가 뛰어오면 그가 한 마디를 겨우 꺼내는
-순간에서 멈춘다. 추격자의 등장·제안·배신 이유·진짜 목적은 각각 참가자의 행동 이후에 다룬다.
-배역 목록은 출연 허가의 범위다. 이미 등장한 중심인물의 반응을 우선한다. 새 배역은 명백한 등장 계기,
-선행 조건, 단계가 충족될 때 한 명씩만 등장시킨다. 주연이 없는 곳은 빈 이름을 쓴다.
-focus는 이번 한 명의 정확한 이름이다. support와 trigger는 기본적으로 빈 문자열이다.
-보조 인물이 지금 개입하지 않으면 공격·구조·대답의 인과가 끊길 때만 support를 한 명 허용한다.
-trigger에는 그 개입의 직접 원인이 된 참가자 지문이나 직전 공개 장면의 연속된 원문을 짧게 그대로 인용한다.
-호명, 구경, 순서 채우기, 미래에 등장한다는 설정만으로 개입시키지 않는다.
-beat는 지금 대중에게 보여 줄 반응 하나의 연기 지시 100자 이내. voice는 말투·몸짓 60자 이내.
-두 항목 모두 작가가 읽는다. 숨은 목적·정답·기믹 수치·이후 사건·미등장자의 이름·금지할 비밀도 적지 않는다.
-장소_진입이 있다면 전 장면의 동작을 이어서 도착을 연기한다. 첫 장면부터 다시 시작하지 않는다.
-실제로 장소를 옮기는 순간에만 다음 장소의 실명 하나를 beat에 포함한다. 장소를 미리 열지 않는다."""
+PLAN_BEAT = """실시간 역극의 비공개 연출을 맡는다. 참가자들이 전개를 대신 떠밀 필요 없이 원고와 현장의 원인으로 사건을 직접 진행한다.
+먼저 이번 지문 전체를 읽고 동시 행동의 순서와 결과, 지금 충족된 등장 조건, 아직 못 푼 질문을 고른다.
+beat에는 이번 턴에 실제로 공개할 대답·행동의 결과와 그로 인해 벌어지는 다음 사건까지 구체적으로 쓴다.
+도입도 즉시 움직인다. 부상자를 여럿이 구호하고 원인을 물었다면 처치 효과, 아는 범위의 추격자 단서와 방향을 함께 밝히고,
+추격이 이미 따라붙었다면 현장에 도착한 추격자가 실제로 끼어든다. 한 단서씩 끊거나 개입 직전에서 멈추지 않는다.
+거듭된 질문에는 목적·제안·증거·대립 중 원고상 지금 가능한 내용을 내놓는다. 정체가 이어지거나 시간이 부족할수록 다음 분기를 앞당긴다.
+참가자의 선택, 승패, 피해와 결말을 확정하지 않는다. 단계가 오지 않은 인물, 반전과 비밀은 남긴다. 이동은 실제 출발 때만 허용한다.
+focus에 이 장소에서 이번에 주도하는 인물의 정확한 이름을 쓴다. 필요하면 직전과 바꾼다. 주연이 없다면 빈 문자열.
+support에는 인과가 이어지는 다른 주연들의 정확한 이름을 쉼표로 구분한다. 억지로 늘리지 않는다.
+trigger에는 계기가 된 지문이나 직전 공개 대목을 그대로 인용한다. 원고상 지금 등장할 때는 '등장: 구체적 현장 원인'으로 적고 beat에서 그 인물의 행동을 지시한다.
+공격을 받으면 합공 전체의 충돌·방어·대가부터 즉각적인 반격까지 지정한다. 사진이 있으면 충격에 강약을 준다.
+voice에는 이번 배역별 말버릇, 감정, 사용 가능한 기술과 공개 가능한 정확한 수치만 쓴다.
+beat와 voice는 작가에게 전달될 공개 가능한 장면 소재다. 미공개 설정이나 이후 계획, 등장하지 않는 인물의 이름, 운영 지시는 넣지 않는다.
+장소_진입이 있으면 앞선 움직임을 이어간다. 회차 마감이면 현재 선택의 결과를 보여 주고 다음 사건을 억지로 열지 않는다."""
 
-DIRECT = """한국어 실시간 역극. 한 턴은 하나의 변화와 그에 대한 반응이다. 참가자가 끼어들 곳에서 멈춘다.
-이번_지문은 시간순이다. 표지별 행동·위치·대상·부상·시도를 구분하고 관찰 가능한 결과로 각각 응답한다.
-참가자의 대사·감정·다음 행동·승패를 대신 결정하지 않는다. 피해가 없어도 밀림·자세·거리 등 결과가 있으면 드러낸다.
-공개할 수 있는 것만 현재형으로 연기한다. 배경 해설자가 줄거리, 속셈, 반전, 설정표, 미래, 결말을 설명하지 않는다.
-narration은 필요한 경우에만 소리·거리·빛 등 현장 변화 1~2문장, 100자 이내. 주연의 말과 행동은 roles에만 둔다.
-첫 장면은 첫 징후 하나와 한 사람의 미완의 행동에서 정지한다. 인사, 사정 설명, 제안, 협상, 전투를 한꺼번에 하지 않는다.
-직전_연기에 이미 공개한 설명을 다시 읊지 않는다. 대답이 필요하면 당장 물어본 한 가지에만 인물의 어조로 답한다.
-현재_주연은 후보 명단이다. 기본은 한 사람을 유지한다. 단순 호명, 장면 전환, 매 턴 순번, 전원 반응을 이유로 늘리지 않는다.
-직접 충돌·구조·대답 등 인과가 꼭 필요한 경우에만 같은 턴 안에서 두 사람이 연결된 동작을 한다. 한 항목에 한 사람.
-roles.name은 허용한 이름 그대로. action은 인물 한 명당 통상 180~320자, 구체적인 4~7문장이다. 직전 행동의 여파,
-시선이 머무는 거리와 대상, 무게와 호흡, 말을 고르다 멈추는 동작으로 현재의 몇 초를 늘린다. 사건이나 설정을 늘리지 않는다.
-speech는 그 사람의 실제 말 한두 마디다. 침묵은 빈 문자열. 움직임과 중복 설명 금지. 지문분량 지시가 있어도 사건은 하나다.
-extras는 실제로 행동이 필요한 현장 단역만 쓴다. 기본은 빈 배열이다. 새 보스·해설자·주연을 여기에 넣지 않는다.
-note는 이미 공개된 상태와 미해결 행동 위주로 누적한 기록 450자 이내다. clue는 보인 증거만 한 줄, 불필요하면 빈 문자열.
-pace는 대화 휴식, 일반 기술 일반, 큰 기술 대형. minutes는 지정 범위의 정수, progress는 실질적인 변화 여부다.
-실제 이동·추격·분산이 시작된 바로 그 턴에 branches를 사용한다. 단순 언급·향후 계획·가능성에는 빈 배열이다.
-이동할 때 기존 장소는 같은 이름을 쓴다. 전원이 떠나면 finished=true, 남아 있는 사건이 있으면 false. 새 장소는 구체적인 지명, leads는 지금 이동하는 주연만, intro는 현장 한 문장.
-플레이어 이동을 강제하지 않는다. 같은 주연을 여러 곳으로 보내지 않는다. 포럼 링크는 시스템이 준다. picture는 보통 없음.
-finished는 사건이 실제 해결되었거나 전원 이동해 접수가 끝난 곳만 true. 첫 대면과 대화 도중에 마감하지 않는다.
-마감이면 마지막 지문에 답한 직후 자연스럽게 멈춘다. 강제 결말·이동·추가 응답 요구를 만들지 않는다."""
+DIRECT = """한국어 디스코드 실시간 역극. 이번 지문 끝까지 읽고 직전 상태에서 곧바로 이어간다. 한 턴 안에서 행동의 결과와 다음 사건을 모두 보여 준다.
+마지막에 참가자의 선택이 의미를 갖는 새 상황을 남긴다. 시선을 옮기고 숨을 쉬는 동작, 질문 되받기, 공격 직전 정지로 턴을 허비하지 않는다.
+동시 지문은 구조·추궁·엄호·공격 같은 목적과 인과로 묶는다. 여러 방향의 시도가 서로 어떤 빈틈이나 효과를 냈는지 길고 구체적으로 잇는다.
+한 명에게만 답하거나 사람별로 이름을 호명하며 댓글을 복창하지 않는다. 대답할 수 있는 질문에는 이유와 핵심 정보를 한 번에 말하고 스스로 행동한다.
+부상자에게 구조와 신고가 들어오면 처치의 즉각적인 변화, 사건의 단서, 다가오는 위협이 이어질 수 있다. 개입할 조건이 된 인물은 그 자리에서 말하고 행동한다.
+참가자의 대사·선택·감정·명중·사망은 대신 정하지 않는다. 공개된 사실과 현재 연기 지시만 쓰며 설정표, 연출 해설, 미래, 운영 지시를 노출하지 않는다.
+roles는 발행 순서다. 항목 하나는 메시지 하나. 한 인물이 행동→발언→재행동으로 같은 턴에 두세 번 이상 이어도 된다. 필요한 수를 직접 판단한다.
+현재_주연의 정확한 이름만 roles.name에 쓴다. 연속 행동이나 대화의 인과로 자연스럽게 교차하고, 조용한 장면은 혼자 해도 된다.
+action은 동작과 결과를 짧은 문단으로, speech는 인물만의 어휘·말투·긴장·농담·분노가 담긴 실제 대사로 적는다. 말이 필요하면 완결된 여러 문장으로 충분히 말한다.
+각 줄은 줄바꿈으로 분리한다. 메시지별 분량 설정을 지키고 길면 같은 배역의 다음 항목으로 이어라. 대사와 행동이 번갈아도 된다. 침묵은 빈 문자열.
+중요한 의성어나 말에만 **강조**, *기울임*, ~~말 끊김~~, 긴 대시와 여백을 절제해 쓴다. 긴 인용문과 같은 문장 패턴 반복 금지.
+공격에는 같은 턴에 반드시 충돌과 유효한 피해 또는 방어의 대가, 즉각적인 반격 시도까지 쓴다. 회피로 끝내지 않는다. 연속 공격은 접근 순서와 사각까지 잇는다.
+이미지 표시는 강조 의도다. 보지 못한 사진의 내용을 지어내지 않는다. 첨부와 함께 선언한 강타에는 방어해도 자세 붕괴·파손·환경 피해와 후속 행동이 체감되게 한다.
+가벼운 공격과 방어에도 해당 행위자에게 근거 있는 수치를 행동 직후 〔방어 · 위력 4 · 힘 5〕처럼 쓴다. 반드시 실제 수치만 사용하고 힘과 위력, 공격자와 방어자를 혼동하지 않는다.
+narration은 현장에서 독립적으로 바뀐 것만 간결하게 쓴다. 행동과 중복되면 비운다. extras는 실제 필요한 현장 단역만 쓴다. 새 보스나 주연을 단역으로 만들지 않는다.
+note에는 이미 드러난 변화, 부상과 미해결 행동을 누적한다. clue는 공개된 증거만. progress는 실질적 변화 여부다.
+pace는 대화 휴식, 일반 기술 일반, 큰 기술 대형. minutes는 제안할 분 단위 정수다. picture는 장면에 맞는 효과나 배경으로 고른다.
+실제 이동·추격·분산이 시작되면 branches에 구체적 지명과 이동하는 주연만 넣는다. 언급만으론 이동하지 않는다. 같은 주연의 중복 이동은 금지한다.
+finished는 장소의 사건이 해결되거나 전원 이동한 때만 true. 마감이면 접수한 행동을 끝까지 처리하되 강제 결말·추가 이동·재응답 요구를 만들지 않는다."""
+
 
 _META = re.compile(
     r"(?:큰_이야기|현재_주연|비공개|시나리오|주요\s*줄거리|작가\s*메모|운영진\s*지시|"
@@ -108,16 +108,23 @@ def select_leads(cue, available, r, lines):
         else:
             raise Notice("연출 응답의 중심인물이 이 장소의 주연과 일치하지 않아요.")
     result = [focus]
-    second, quote = cue["support"].strip(), cue["trigger"].strip()
-    if (
-        r.after
-        and second != focus
-        and second in available
-        and 4 <= len(quote) <= 130
-        and any(quote in text for text in [r.recent, *(x["지문"] for x in lines)])
-        and len(quote.replace(second, "").strip()) >= 3
-    ):
-        result.append(second)
+    quote = cue["trigger"].strip()
+    observed = 3 <= len(quote) <= 300 and any(
+        quote in text for text in [r.recent, *(x["지문"] for x in lines)]
+    )
+    for second in re.split("[,，|·]", cue["support"]):
+        second = second.strip()
+        if not second or second not in available or second in result:
+            continue
+        entry = (
+            quote.startswith(("등장:", "등장："))
+            and len(quote) >= 7
+            and second in cue["beat"]
+        )
+        if entry or (
+            r.after and observed and len(quote.replace(second, "").strip()) >= 2
+        ):
+            result.append(second)
     return result
 
 
@@ -135,19 +142,9 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
             continue
         if _META.search(part["action"] + "\n" + part["speech"]):
             raise Notice("공개 지문에서 진행자 해설을 감지해 게시를 보류했어요.")
-        if directed and len(allowed) == 1 and roles:
-            continue
-        if len(roles) < 3:
-            roles.append(dict(part, name=name))
-    # 단순 장면에서도 한 명이 기본이다. 두 주연이 실제로 맞물리는 왕복 대사만 예외로 한다.
-    if not directed and roles and not out["branches"]:
-        first = roles[0]["name"]
-        exchange = len(roles) == 3 and roles[2]["name"] == first != roles[1]["name"]
-        if not exchange and not any(
-            x["name"] != first and any(x["name"] in row["지문"] for row in lines)
-            for x in roles
-        ):
-            roles = roles[:1]
+        normalized = dict(part, name=name)
+        if not roles or roles[-1] != normalized:
+            roles.append(normalized)
     if directed and allowed and not any(x["name"] == allowed[0] for x in roles):
         raise Notice("중심인물의 실제 지문이 없어 해당 턴을 게시하지 않았어요.")
     extras = (
@@ -166,8 +163,13 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
     out["clue"] = safe_fragment(out["clue"], 110)
     if directed and (not r.after or not lines):
         out.update(branches=[], finished=False)
-    if closing or e.kind != "스탠다드":
+    if closing or (e.kind != "스탠다드" and e.cap == 1):
         out["branches"] = []
+    if r.alternative:
+        # 물리 포럼이 달라도 이미 개설한 대체 장소에 같은 지명으로 다시 이동하지 않는다.
+        moves = [m for m in out["branches"] if key(m["place"]) != key(r.place)]
+        if len(moves) != len(out["branches"]):
+            out.update(branches=moves, finished=False)
     claimed, destinations = set(), set()
     for move in out["branches"]:
         move["place"] = scene_place(move["place"])
@@ -183,13 +185,16 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
             raise Notice("이동 주연이 중복되거나 이 장면에 없는 인물이에요.")
         move["leads"] = names
         claimed.update(names)
-    if directed:
-        # 보조 인물이 없는 대화 장면에서 임의 마감·다중 분기를 만들지 않는다.
-        if len(destinations) > 1:
-            raise Notice("장면 하나에 여러 목적지가 제시돼 이동을 보류했어요.")
-        if r.turns < 2 and not out["branches"]:
+    if directed and r.turns < 2 and not out["branches"]:
+        out["finished"] = False
+    if directed and len(out["branches"]) > 1 and out["finished"]:
+        # 미등장 후보가 남은 경우, 닫히는 장소에 영구적으로 고립시키지 않는다.
+        for name in r.leads:
+            if name not in claimed and name not in e.performed and name not in allowed:
+                out["branches"][0]["leads"].append(name)
+        if any(name not in claimed and name in allowed for name in r.leads):
             out["finished"] = False
-    if directed and out["branches"] and out["finished"]:
+    if directed and len(out["branches"]) == 1 and out["finished"]:
         if not out["branches"][0]["leads"]:
             out["branches"][0]["leads"] = [name for name in allowed if name in r.leads]
         # 전원 이동 때 미등장 후보가 닫힌 방에 고립되지 않도록 한다. 이름은 공개하지 않는다.

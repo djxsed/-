@@ -25,6 +25,9 @@ from .event_scene import (
     staged,
     visible_previous,
 )
+from .event_style import combat_parts, quality_issue, signals, stats
+from .event_timing import PACE, ranges
+from .event_timing import minutes as minutes  # noqa: PLC0414 - 구버전 import 호환
 from .play import WORLD
 from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
@@ -37,7 +40,7 @@ FREEDOM = {
     "상": "인과가 있으면 큰 사건, 동맹과 결말도 바꿀 수 있다.",
     "최상": "플레이어 선택에 따라 원래 목표와 결말까지 새로 구성한다. 세계관은 유지한다.",
 }
-PACE = ["휴식", "일반", "대형"]
+
 PLACES = {
     "학교": "empty school corridor",
     "교실": "empty classroom",
@@ -158,31 +161,6 @@ def weekends(t):
     ]
 
 
-def ranges(text):
-    items = text.replace("~", "-").replace(" ", "").split(",")
-    if len(items) != 3:
-        raise Notice(
-            "접수시간은 `3-7,5-9,10-15`처럼 쉬는 장면, 일반 전투, 큰 기술 순으로 적어 주세요."
-        )
-    values = []
-    for item in items:
-        if not re.fullmatch(r"[0-9]+(-[0-9]+)?", item):
-            raise Notice("분 단위로 `3-7,5-9,10-15` 또는 `5,8,12`처럼 입력해 주세요.")
-        try:
-            parts = [int(x) for x in item.split("-")]
-        except ValueError:
-            raise Notice("시간을 분 단위의 정수로 입력해 주세요.") from None
-        if not 1 <= parts[0] <= parts[-1]:
-            raise Notice("각 시간은 1분 이상, 최솟값부터 적어 주세요.")
-        values.append((parts[0], parts[-1]))
-    return values
-
-
-def minutes(timers, pace, suggestion):
-    low, high = ranges(timers)[PACE.index(pace)]
-    return min(max(suggestion, low), high)
-
-
 def valid_name(text):
     name = text.strip()
     if not re.fullmatch(r"[가-힣A-Za-z0-9ぁ-ヿ一-龥 .·_-]{1,80}", name) or re.search(
@@ -243,11 +221,7 @@ def cast_of(text, previous=None):
 
 
 def models(rp):
-    return {
-        m: MODELS.get(m, m)
-        for m in rp.clients
-        if m == FREE_MODEL or m in MODELS
-    }
+    return {m: MODELS.get(m, m) for m in rp.clients if m == FREE_MODEL or m in MODELS}
 
 
 def choose(rp, label=None, *, feature="event"):
@@ -267,9 +241,7 @@ def choose(rp, label=None, *, feature="event"):
     for mid, title in choices.items():
         if label in (mid, title, title.removesuffix(" 모델")):
             return mid
-    raise Notice(
-        "모델에 맞는 API 키와 NPC_MODELS, Supabase 연결을 확인하세요."
-    )
+    raise Notice("모델에 맞는 API 키와 NPC_MODELS, Supabase 연결을 확인하세요.")
 
 
 def fixed_model(rp, label):
@@ -533,6 +505,8 @@ class Director:
         return place
 
     async def turn(self, e, r, lines, closing, remaining, catalog=None):
+        original = lines
+        profile = signals(lines)
         data = context(e)
         available = [name for name in r.leads if name in e.cast]
         if len(available) > 1:
@@ -573,7 +547,7 @@ class Director:
                     e.model,
                     e.world,
                     "inputs",
-                    "이번 접수의 일부다. 각 화자 표지와 순서를 보존해 시도, 대상, 대사, 조건을 빠짐없이 간추린다. 판정하지 않는다.",
+                    "이번 접수의 일부다. 각 화자 표지와 순서를 보존해 시도, 대상, 대사, 사진 첨부 여부, 수치와 조건을 빠짐없이 간추린다. 판정하지 않는다.",
                     {"장소": r.place, "댓글": chunk},
                     COMPRESS,
                     2000,
@@ -591,14 +565,28 @@ class Director:
                 "첫_장면": not r.after and not r.turns and not r.entry,
                 "장소_진입": r.entry,
                 "이번_지문": lines,
+                "장면_단서": profile
+                if lines is original
+                else {**signals(lines), "원본_화자수": profile["화자수"]},
+                "메시지별_줄수": {
+                    "대사": e.speech_lines or "자동",
+                    "행동": e.action_lines or "자동",
+                },
+                "지문_사진": e.scene_art,
+                "경과초": max(0, e.end - remaining - e.start - e.paused_seconds),
+                "공개된_배역": [n for n in available if n in e.performed],
                 "접수시간_분": dict(zip(PACE, ranges(e.timers))),
                 "회차_남은초": remaining,
                 "마감": closing,
                 "연속정체": r.slow,
                 "이번턴": r.turns + 1,
                 "힌트필요": r.slow >= 1,
-                "추가가능장소": max(0, e.cap - len(e.rooms))
-                if e.kind == "스탠다드"
+                "추가가능장소": (
+                    "제한 없음"
+                    if not e.cap
+                    else max(0, e.cap - sum(not x.done for x in e.rooms))
+                )
+                if e.kind == "스탠다드" or e.cap != 1
                 else 0,
             }
         )
@@ -618,6 +606,12 @@ class Director:
                         e.world,
                         e.cast,
                         e.writing,
+                        e.freedom,
+                        e.speech_lines,
+                        e.action_lines,
+                        e.timers,
+                        e.end,
+                        r.recent,
                         r.note,
                         r.place,
                         available,
@@ -637,11 +631,11 @@ class Director:
                     PLAN_BEAT,
                     data,
                     BEAT,
-                    1150,
+                    1850,
                     locked=e.model_locked,
                 )
             allowed = select_leads(cue, available, r, lines)
-            beat = safe_fragment(cue["beat"], 150)
+            beat = safe_fragment(cue["beat"], 1400)
             if not beat or (
                 not r.after
                 and any(
@@ -662,6 +656,10 @@ class Director:
                     "장소_진입",
                     "첫_장면",
                     "이번_지문",
+                    "장면_단서",
+                    "메시지별_줄수",
+                    "지문_사진",
+                    "연속정체",
                     "접수시간_분",
                     "포럼_목록",
                     "현재_포럼",
@@ -677,30 +675,96 @@ class Director:
             data.update(
                 {
                     "현재_주연": allowed,
-                    "지금_연기할_한_순간": beat,
+                    "이번_장면의_진행": beat,
                     "직전_연기": visible_previous(r),
-                    "말투와_동작": safe_fragment(cue["voice"], 100),
+                    "말투와_동작": safe_fragment(cue["voice"], 600),
                     "공개된_장소": [room.place for room in e.rooms if room.linked],
                     "공개_기억": r.public_log[-1600:],
                 }
             )
+        # 작가에게는 원고 전체 대신 수치 표기용으로 공개 허용된 자료만 전달한다.
+        actor_stats = {
+            name: stats(e.cast[name]["info"])
+            for name in allowed
+            if not directed and stats(e.cast[name]["info"])
+        }
+        if actor_stats:
+            data["배역별_기재수치"] = actor_stats
         focus = (
-            "첫 번째 주연이 중심이다. 나머지는 직접적인 인과가 있는 경우만 개입시킨다."
+            "이번 장면의 등장과 인과에 맞춰 허용된 배역을 선택한다."
             if allowed
             else "이 장소에는 주연이 없다. roles를 비우고 현장 상황에 집중한다."
         )
         if not catalog:
             focus += " 이번에는 branches를 빈 배열로 둔다."
-        out = await self.ask(
-            e.model,
-            "" if directed else e.world,
-            "turn",
-            DIRECT + focus + (ROUTE_RULES if catalog else ""),
-            data,
-            routed(TURN, catalog),
-            e.output_tokens or (4800 if len(r.leads) > 4 else 3300),
-            locked=e.model_locked,
+        if profile["화자수"] >= 3:
+            focus += " 동시 지문이 많다. 마지막 행동을 빼먹지 말고 여러 메시지에 걸쳐 한 장면으로 수습한다."
+        if r.slow:
+            focus += " 이전 전개가 정체됐다. 즉시 인물의 목적과 구체적인 다음 사건을 행동으로 보여 준다."
+        schema = routed(TURN, catalog)
+        if profile["공격후보_행번호"] and allowed:
+            schema = deepcopy(schema)
+            schema["properties"]["combat"] = obj(
+                actor=STR,
+                state=enum(("반격", "반격불가", "대상아님")),
+                impact=STR,
+                counter=STR,
+            )
+            schema["required"].append("combat")
+            focus += (
+                " combat.actor는 공격받은 현재 주연의 이름. combat.impact에 첫 충돌과 연계 공격 전부의 방어·피격 결과를, "
+                "combat.counter에 즉시 실제로 날린 반격의 경로와 대상을 담는다. 두 항목은 각각 처음과 끝에 별도 메시지로 게시된다. "
+                "roles는 둘 사이의 대사와 연계 행동이며 중복시키지 않는다. 각 행동에 〔방어 · 힘 5〕 같은 확인된 수치를 덧붙인다. "
+                "state는 반격이 기본. 무력화된 때만 반격불가, 공격 자체가 아니거나 다른 대상이면 대상아님과 빈 문자열을 쓴다."
+            )
+        system = DIRECT + focus + (ROUTE_RULES if catalog else "")
+        budget = e.output_tokens or (
+            5600 if len(allowed) > 2 or profile["화자수"] >= 3 else 3900
         )
+
+        async def write(payload):
+            return await self.ask(
+                e.model,
+                "" if directed else e.world,
+                "turn",
+                system,
+                payload,
+                schema,
+                budget,
+                locked=e.model_locked,
+            )
+
+        out = await write(data)
+        # 무료 자동 순환에서 반복·정지한 초안만 한 번 다시 쓴다. 유료 대체가 있으면 호출을 늘리지 않는다.
+        ops = getattr(self.rp, "ops", None)
+        free_only = e.model == FREE_MODEL and (
+            not ops
+            or e.model_locked
+            or (
+                ops.router.default("event", e.model) == FREE_MODEL
+                and not ops.router.config("event").get("backup")
+            )
+        )
+        issue = (
+            quality_issue(out, r.recent, profile)
+            if lines and allowed and not closing
+            else ""
+        )
+        if issue and free_only:
+            try:
+                async with asyncio.timeout(18):
+                    candidate = await write({**data, "재작성_필수": issue})
+                if not quality_issue(candidate, r.recent, profile):
+                    out, issue = candidate, ""
+            except (Notice, TimeoutError, OSError):
+                log.info("이벤트 지문 보완 요청 지연 · 최초 응답 검증 계속")
+        if issue:
+            out["progress"] = False
+        combat_parts(
+            out, allowed, profile, original, closing=closing, safe=safe_fragment
+        )
+        if issue and profile["공격후보_행번호"] and not out.get("short_window"):
+            out["progress"] = True
         if not catalog:
             out["branches"] = []
         for move in out["branches"]:

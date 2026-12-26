@@ -85,14 +85,18 @@ def location_forum(guild, forum_id):
     return f
 
 
+class AccessIssue(Notice):
+    """명백한 접근 불가만 새 글 대체 대상으로 분류한다."""
+
+
 def check_access(guild, f, *, main=False, new=False):
     p = f.permissions_for(guild.me)
     if not (p.view_channel and p.read_message_history and p.send_messages_in_threads):
-        raise Notice(
+        raise AccessIssue(
             f"<#{f.id}>에서 채널 보기, 기록 보기, 스레드 전송 권한을 확인해 주세요."
         )
     if new and not p.send_messages:
-        raise Notice(
+        raise AccessIssue(
             f"<#{f.id}>에 새 게시물을 작성할 수 없어요. 기존 글을 지정하거나 포럼을 바꿔 주세요."
         )
     return p
@@ -132,14 +136,14 @@ def valid_thread(guild, f, t):
     ):
         raise Notice("지정한 서버와 포럼의 공개 게시글인지 확인해 주세요.")
     if t.locked:
-        raise Notice(f"<#{t.id}> 글은 잠겨 있어요. 잠금을 변경하지 않았어요.")
+        raise AccessIssue(f"<#{t.id}> 글은 잠겨 있어요. 잠금을 변경하지 않았어요.")
     perms = t.permissions_for(guild.me)
     if not (
         perms.view_channel
         and perms.read_message_history
         and perms.send_messages_in_threads
     ):
-        raise Notice(f"<#{t.id}>의 보기·기록 보기·답장 권한이 부족해요.")
+        raise AccessIssue(f"<#{t.id}>의 보기·기록 보기·답장 권한이 부족해요.")
 
 
 class Routing:
@@ -202,13 +206,38 @@ class Routing:
                 )
             hint = hint if hint in best else best[0]
         if hint and hint not in eligible and hint != default:
-            raise Notice(
+            raise AccessIssue(
                 "해당 포럼을 자동으로 사용할 수 없어요. 관리실에서 대상 포럼과 권한을 확인해 주세요."
             )
         fid = hint or default
         if not fid:
             raise Notice("장소에 맞는 포럼을 지정해 주세요.")
         return self.forum(fid, main=main).id
+
+    def alternatives(self, e, parent, place, preferred):
+        """이벤트에 이미 쓰는 공개 범위 안에서만 별도 장소 글을 연다."""
+        spec = e.routes.get(key(place), {})
+        if spec.get("thread") or spec.get("mode") in (REUSE, OFF):
+            return
+        visible = {f.id: f for f in self.catalog(e.notify).values()}
+        ids = (
+            (spec["forum"],)
+            if spec.get("forum")
+            else (preferred, parent.forum, e.forum)
+        )
+        for fid in dict.fromkeys(ids):
+            f = visible.get(fid)
+            if not f or self.policy(f) not in (CREATE, PREFER):
+                continue
+            try:
+                check_access(self.guild, f, new=True)
+            except Notice:
+                continue
+            if f.flags.require_tag and not any(
+                not t.moderated for t in f.available_tags
+            ):
+                continue
+            yield f
 
     async def primary_forum(self, place, default, notify):
         """접두어와 기본값이 모두 없을 때는 기존 장소가 유일하게 일치하는 포럼만 고른다."""

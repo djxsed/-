@@ -13,6 +13,8 @@ from pathlib import Path
 
 from ai import Notice
 
+from .event_timing import room_alarm
+
 
 def now():
     return int(time.time())
@@ -50,6 +52,14 @@ class Room:
     public_log: str = ""
     entry: str = ""
     cue: dict = field(default_factory=dict)
+    # 공지 ID와 실제로 처리한 댓글 경계는 분리한다.
+    cursor: int = 0
+    check_at: int = 0
+    pace: str = "일반"
+    span: int = 0
+    instant: bool = False
+    preview: dict = field(default_factory=dict)
+    alternative: bool = False
 
 
 @dataclass
@@ -125,6 +135,13 @@ class Event:
     relocation: dict = field(default_factory=dict)
     auto_scene: bool = False
     active_thread: int = 0
+    prewrite: bool = True
+    turn_mode: str = "시간"
+    batch_size: int = 3
+    speech_lines: int = 0
+    action_lines: int = 0
+    scene_art: str = "자동"
+    window_update: bool = False
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)
@@ -164,11 +181,7 @@ class Event:
             return self.start
         if self.state == "live":
             return min(
-                (
-                    r.retry or (0 if r.pending else min(r.deadline, self.end) + 3)
-                    for r in self.rooms
-                    if not r.done and r.linked
-                ),
+                (room_alarm(self, r) for r in self.rooms if not r.done and r.linked),
                 default=0,
             )
         return None
