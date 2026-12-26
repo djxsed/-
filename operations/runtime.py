@@ -1,0 +1,471 @@
+"""한 서버의 운영 주기와 상태. 외부 API 장애와 재연결 시 중복 실행을 제한한다."""
+
+from __future__ import annotations
+import asyncio
+import json
+import logging
+import time
+from collections import Counter
+from dataclasses import asdict
+
+import discord
+from ai import Notice
+from service import NO_PINGS
+from roleplay.event_store import dump
+from roleplay.play import Actor, Scene
+from roleplay import recruitment
+from .commands import Commands
+from .models import Router
+from .knowledge import Knowledge
+from .tickets import Tickets
+from . import actions
+
+log = logging.getLogger("academy")
+BUMP = 1360220346942226465
+
+
+class Operations(Commands):
+    def __init__(self, bot):
+        self.bot = bot
+        self.gid = bot.server.id
+        self.staff = bot.service.cfg.staff
+        self.cfg = {}
+        self.db = self.pool = self.worker = None
+        self.action_lock = asyncio.Lock()
+        self.config_lock = asyncio.Lock()
+        self.router = Router(self)
+        self.kb = Knowledge(self)
+        self.tickets = Tickets(self)
+        self.hits = Counter()
+        self.warnings = {}
+        self.next_sync = 0
+        self.install()
+        bot.rp.ops = self
+        bot.rp.engine.ops = self
+
+    @property
+    def guild(self):
+        return self.bot.get_guild(self.gid)
+
+    def staff_channel(self):
+        ch = self.guild.get_channel(self.staff)
+        if (
+            not isinstance(ch, discord.TextChannel)
+            or ch.guild.id != self.gid
+            or (
+                hasattr(self.guild, "default_role")
+                and ch.permissions_for(self.guild.default_role).view_channel
+            )
+        ):
+            raise Notice(
+                "STAFF_CHANNEL_ID는 일반 유저가 볼 수 없는 관리실로 지정해 주세요."
+            )
+        return ch
+
+    def is_admin(self, i):
+        return (
+            i.guild_id == self.gid
+            and i.channel_id == self.staff
+            and i.user.guild_permissions.administrator
+        )
+
+    def guard(self, i, scope=None):
+        if i.guild_id != self.gid or i.channel_id != self.staff:
+            raise Notice("지정된 서버의 관리실 전용이에요.")
+        if not self.is_admin(i):
+            allowed = self.cfg.get("managers", {}).get(scope)
+            if not allowed or not any(r.id == allowed for r in i.user.roles):
+                raise Notice("지정한 담당자 또는 서버 관리자만 사용할 수 있어요.")
+        self.staff_channel()
+        if not self.pool:
+            raise Notice(
+                "운영 DB가 잠겨 있어요. DATABASE_URL과 시작 로그를 확인하세요."
+            )
+
+    async def begin(self, i, scope=None):
+        self.guard(i, scope)
+        await i.response.defer(ephemeral=True, thinking=True)
+
+    async def open(self):
+        if self.bot.events.db:
+            try:
+                db = self.bot.rp.db
+                cfg = await db.pool.fetchval(
+                    "SELECT config FROM academy_events.ops WHERE guild=$1", self.gid
+                )
+                self.cfg = json.loads(cfg or "{}")
+                self.db, self.pool = db, db.pool
+            except Exception as exc:
+                log.error("운영 설정 로드 보류 · %s", type(exc).__name__)
+                return
+            self.kb.invalidate()
+
+    def ready(self):
+        if self.bot.rp.db and (not self.worker or self.worker.done()):
+            self.worker = asyncio.create_task(self.run())
+
+    async def close(self):
+        tasks = [t for t in [self.worker, *self.tickets.work.values()] if t]
+        for t in tasks:
+            t.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if self.pool:
+            try:
+                await self.flush()
+            except Exception:
+                log.warning("종료 집계 저장 실패")
+
+    async def warn(self, msg):
+        if self.warnings.get(msg, 0) > time.monotonic():
+            return
+        self.warnings[msg] = time.monotonic() + 900
+        log.warning("운영 경고 · %s", msg[:50].split("FAQ")[0])
+        try:
+            await self.staff_channel().send(msg[:1550], allowed_mentions=NO_PINGS)
+        except Exception:
+            log.warning("관리실 전송 권한 확인")
+
+    async def audit(self, actor, action, detail, job=None, conn=None):
+        await (conn or self.pool).execute(
+            "INSERT INTO academy_events.audit(guild,actor,job,action,detail) VALUES($1,$2,$3,$4,$5)",
+            self.gid,
+            actor,
+            job,
+            action,
+            dump(detail),
+        )
+
+    async def configure(self, actor, patch):
+        if not patch:
+            return
+        async with self.config_lock:
+            async with self.db.tx() as c:
+                raw = await c.fetchval(
+                    "SELECT config FROM academy_events.ops WHERE guild=$1 FOR UPDATE",
+                    self.gid,
+                )
+                current = json.loads(raw)
+                if any(self.cfg.get(k) != current.get(k) for k in patch):
+                    self.cfg = current
+                    raise Notice("다른 관리자가 설정을 바꿨어요. 최신 값을 확인하세요.")
+                result = {**current, **patch}
+                await c.execute(
+                    "UPDATE academy_events.ops SET config=$2,bump_due=CASE WHEN $3 THEN $4 ELSE bump_due END WHERE guild=$1",
+                    self.gid,
+                    dump(result),
+                    "bump" in patch,
+                    int(time.time()) + 7200,
+                )
+                await self.audit(
+                    actor,
+                    "설정 변경",
+                    {"전": {k: current.get(k) for k in patch}, "후": patch},
+                    conn=c,
+                )
+            self.cfg = result
+            if "category" in patch and patch["category"]:
+                for ch in self.guild.text_channels:
+                    if self.tickets.valid(ch):
+                        await self.tickets.new(ch, baseline=True)
+            self.kb.invalidate()
+            self.next_sync = 0
+
+    async def application(self, tid, status):
+        if self.pool:
+            await self.pool.execute(
+                """INSERT INTO academy_events.applications(guild,tid,status) VALUES($1,$2,$3)
+               ON CONFLICT(guild,tid) DO UPDATE SET status=$3,updated=now()""",
+                self.gid,
+                tid,
+                status,
+            )
+
+    async def school(self, i, *, tier=None, question=None):
+        f = "review" if tier else "qa"
+        if tier:
+            await i.response.edit_message(
+                content="신청서를 확인하고 있어요…",
+                view=None,
+                allowed_mentions=NO_PINGS,
+            )
+        else:
+            await i.response.defer(thinking=True, ephemeral=True)
+        try:
+            client = self.router.school_ai(f)
+            if tier:
+                text = await self.bot.service.review(i, tier, publish=True, ai=client)
+                await self.application(
+                    i.channel_id,
+                    "passed" if i.channel_id in self.bot.service.passed else "pending",
+                )
+            else:
+                text = await self.bot.service.ask(i, question, publish=True, ai=client)
+        except Notice as exc:
+            if any(
+                k in str(exc)
+                for k in (
+                    "OpenAI",
+                    "OpenRouter",
+                    "API_KEY",
+                    "GPT",
+                    "모델",
+                    "응답 검증",
+                    "연결 지연",
+                    "허용 목록",
+                    "운영자 API",
+                )
+            ):
+                await self.warn(f"{f} 자동 응답 실패 · {exc}")
+                text = "지금 응답할 수 없어요. 운영진에게 알렸어요."
+            else:
+                text = str(exc)
+        except Exception as exc:
+            await self.warn(f"{f} · {type(exc).__name__} · 채널 및 DB 권한 확인")
+            text = "처리 결과를 확인할 수 없어요. 운영진에게 알렸어요."
+        await i.edit_original_response(
+            content=text, view=None, allowed_mentions=NO_PINGS
+        )
+
+    async def message(self, m):
+        if not self.pool:
+            return False
+        if await self.tickets.accept(m):
+            return True
+        if m.author.bot or m.webhook_id:
+            return False
+        if m.channel.id != self.staff:
+            self.hits[m.channel.id] += 1
+        if (
+            m.channel.id == m.id
+            and getattr(m.channel, "parent_id", None) == self.bot.service.cfg.forum
+        ):
+            await self.application(m.id, "pending")
+        await self.changed(m.channel.id)
+        return False
+
+    async def changed(self, cid):
+        if self.pool and str(cid) in self.cfg.get("sources", {}):
+            await self.pool.execute(
+                "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current",
+                self.gid,
+                cid,
+            )
+            self.kb.invalidate()
+            await self.kb.refresh(cid)
+
+    async def flush(self):
+        data = self.hits
+        self.hits = Counter()
+        if data:
+            try:
+                await self.pool.executemany(
+                    """INSERT INTO academy_events.activity AS a(guild,channel,hits) VALUES($1,$2,$3)
+                 ON CONFLICT(guild,channel,day) DO UPDATE SET hits=a.hits+excluded.hits""",
+                    [(self.gid, k, v) for k, v in data.items()],
+                )
+            except Exception:
+                self.hits.update(data)
+                raise
+
+    async def auto_review(self):
+        if not self.cfg.get("review"):
+            return
+        row = await self.pool.fetchrow(
+            """SELECT p.eid,p.episode FROM academy_events.episodes p
+           WHERE p.guild=$1 AND p.saved_at>=now()-interval '1 day'
+           AND NOT EXISTS(SELECT FROM academy_events.audit a WHERE a.guild=p.guild AND a.action='자동 회고 시작'
+               AND a.detail->>'번호'=p.eid::text AND a.detail->>'회차'=p.episode::text)
+           ORDER BY p.saved_at LIMIT 1""",
+            self.gid,
+        )
+        if row:
+            from .records import review
+            from roleplay.event_ai import clip
+
+            eid, ep = row["eid"], row["episode"]
+            key = f"recap:{eid}:{ep}"
+            if not await self.pool.fetchval(
+                """INSERT INTO academy_events.tasks(guild,job) VALUES($1,$2)
+                     ON CONFLICT DO NOTHING RETURNING job""",
+                self.gid,
+                key,
+            ):
+                return
+            await self.audit(
+                self.bot.user.id, "자동 회고 시작", {"번호": eid, "회차": ep}
+            )
+            try:
+                body = await review(self, eid)
+                await self.staff_channel().send(
+                    clip(f"**#{eid} · {ep}화 회고 · 정사 미확정**\n{body}", 1900),
+                    allowed_mentions=NO_PINGS,
+                )
+            except Exception as exc:
+                await self.warn(
+                    f"#{eid} 회고 실패 · {type(exc).__name__} · /운영 회고로 다시 확인하세요."
+                )
+
+    async def bump(self):
+        if not self.cfg.get("bump"):
+            return
+        now = int(time.time())
+        ch = self.guild.get_channel(BUMP)
+        if not isinstance(ch, discord.TextChannel):
+            return
+        due = await self.pool.fetchval(
+            """UPDATE academy_events.ops SET bump_due=$2+7200 WHERE guild=$1 AND bump_due<=$2 RETURNING bump_due""",
+            self.gid,
+            now,
+        )
+        if due:
+            await ch.send(
+                "**홍보 시간이에요.** 디코리스트의 /bump 와 홍보서버의 /up 을 직접 실행해 주세요.",
+                allowed_mentions=NO_PINGS,
+            )
+
+    async def save_scene(self, s):
+        if not self.pool or not s.active:
+            return
+        data = {
+            k: getattr(s, k)
+            for k in (
+                "owner",
+                "start",
+                "model",
+                "place",
+                "setting",
+                "group",
+                "length",
+                "note",
+                "pinned",
+                "spent",
+                "turns",
+                "last_id",
+                "batch",
+                "distinct",
+                "revision",
+                "rid",
+                "record_channel",
+                "performed",
+                "guests",
+                "automatic",
+            )
+        }
+        data["participants"] = [[list(k), v] for k, v in s.participants.items()]
+        data["cast"] = [asdict(a) for a in s.cast]
+        data["bot_ids"] = list(s.bot_ids)
+        await self.pool.execute(
+            """INSERT INTO academy_events.scenes(guild,tid,body) VALUES($1,$2,$3)
+          ON CONFLICT(guild,tid) DO UPDATE SET body=$3,updated=now()""",
+            self.gid,
+            s.channel.id,
+            dump(data),
+        )
+
+    async def forget(self, s):
+        if self.pool:
+            await self.pool.execute(
+                "DELETE FROM academy_events.scenes WHERE guild=$1 AND tid=$2 AND body->>'rid'=$3",
+                self.gid,
+                s.channel.id,
+                str(s.rid),
+            )
+
+    async def recover_scenes(self):
+        rp = self.bot.rp
+        for r in await self.pool.fetch(
+            "SELECT tid,body FROM academy_events.scenes WHERE guild=$1", self.gid
+        ):
+            try:
+                tid = r["tid"]
+                if tid in rp.engine.scenes or tid in rp.event_threads:
+                    continue
+                ch = self.bot.get_channel(tid) or await self.bot.fetch_channel(tid)
+                if (
+                    not isinstance(ch, discord.Thread)
+                    or ch.guild.id != self.gid
+                    or ch.parent_id not in rp.opts.forums
+                ):
+                    continue
+                attrs = json.loads(r["body"])
+                attrs["cast"] = [Actor(**a) for a in attrs["cast"]]
+                attrs["bot_ids"] = set(attrs["bot_ids"])
+                attrs["participants"] = {tuple(k): v for k, v in attrs["participants"]}
+                s = Scene(ch, **attrs)
+                if tid in rp.engine.scenes or tid in rp.event_threads:
+                    continue
+                if ch.archived or ch.locked:
+                    await rp.engine.end(s, rp.event_archive)
+                else:
+                    rp.engine.scenes[tid] = s
+            except Exception as exc:
+                await self.warn(f"역극 {r['tid']} 복원 보류 · {type(exc).__name__}")
+
+    async def startup(self):
+        await self.recover_scenes()
+        if self.cfg.get("category"):
+            for ch in self.guild.text_channels:
+                if self.tickets.valid(ch):
+                    await self.tickets.new(ch)
+        await self.tickets.recover(scan=True)
+        for e in await self.bot.events.db.active():
+            if e.recruitment and e.migrated and e.state in recruitment.OPEN:
+                try:
+                    async with self.bot.events.db.claim(e.eid) as (event, save):
+                        await recruitment.refresh(self.bot.events.api, event, save)
+                except Notice:
+                    pass
+                except Exception as exc:
+                    await self.warn(f"#{e.eid} 모집 갱신 보류 · {type(exc).__name__}")
+        # 최초 연결에서도 읽기 실패한 채널의 구 규정으로 답하지 않는다.
+        if self.cfg.get("sources"):
+            await self.pool.execute(
+                "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source>0 AND current",
+                self.gid,
+            )
+            self.kb.invalidate()
+            await self.kb.refresh()
+            self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
+
+    async def run(self):
+        first = True
+        while not self.bot.is_closed():
+            if self.bot.is_ready():
+                try:
+                    if not self.bot.events.db:
+                        await self.bot.events.open()
+                        self.bot.events.ready()
+                    if not self.pool:
+                        await self.open()
+                    if not self.pool:
+                        await asyncio.sleep(60)
+                        continue
+                    if first:
+                        await self.startup()
+                        first = False
+                    await self.flush()
+                    await self.tickets.recover()
+                    await self.bump()
+                    await self.auto_review()
+                    mins = self.cfg.get("refresh")
+                    if mins and time.monotonic() >= self.next_sync:
+                        self.next_sync = time.monotonic() + mins * 60
+                        await self.kb.refresh()
+                    stale = await self.pool.fetch(
+                        """UPDATE academy_events.jobs SET state='uncertain',rev=rev+1
+                        WHERE guild=$1 AND state='running' AND updated<now()-interval '10 minutes' RETURNING *""",
+                        self.gid,
+                    )
+                    for j in stale:
+                        await actions.display(self, actions.unpack(j))
+                    missing = await self.pool.fetch(
+                        """SELECT * FROM academy_events.jobs WHERE guild=$1 AND message IS NULL AND updated<now()-interval '2 minutes' LIMIT 3""",
+                        self.gid,
+                    )
+                    for j in missing:
+                        await actions.display(self, actions.unpack(j))
+                except Exception as exc:
+                    await self.warn(
+                        f"운영 동기화 보류 · {type(exc).__name__} · 60초 후 재시도"
+                    )
+            await asyncio.sleep(60)

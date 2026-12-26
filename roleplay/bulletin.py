@@ -197,6 +197,13 @@ class Bulletins:
         ideas = guild.get_channel(cfg["ideas"]) if cfg["count"] else None
         check_record_channel(guild, dest)
         if cfg["count"]:
+            if (
+                hasattr(guild, "default_role")
+                and ideas
+                and ideas.permissions_for(guild.default_role).view_channel
+            ):
+                # 공개 제안은 /운영 제안에서 별도 검토 후 게시한다.
+                ideas = self.events.bot.ops.staff_channel()
             check_record_channel(guild, ideas)
         return dest, ideas
 
@@ -351,7 +358,7 @@ class Bulletins:
                 (
                     ideas,
                     "제안",
-                    f"## 업데이트 제안 {len(report['ideas'])}건\n<t:{stamp}:f> · 운영진 검토용\n\n{body}",
+                    f"## 업데이트 제안 {len(report['ideas'])}건\n<t:{stamp}:f> · 운영진 검토용\n/운영 제안에서 번호와 작업을 선택하면 검토판을 만들어요.\n\n{body}",
                 )
             )
         for channel, kind, body in posts:
@@ -503,14 +510,17 @@ class Bulletins:
                 "filter": 수집방식,
                 "changes": 변경시에만,
                 "share": 역극반영,
-                "model": choose(self.events.rp, 모델) if 모델 else None,
+                "model": choose(self.events.rp, 모델, feature="meeting")
+                if 모델
+                else None,
             }
             cfg = {**old, **{k: v for k, v in opts.items() if v is not None}}
             if cfg["enabled"] or 원본 or 요약채널 or 제안채널:
                 self.channels(cfg)
                 self.targets(cfg)
                 if cfg["enabled"]:
-                    choose(self.events.rp, cfg["model"])
+                    router = self.events.bot.ops.router
+                    router.client("meeting", router.default("meeting", cfg["model"]))
             due = 0
             if cfg["enabled"]:
                 due = (

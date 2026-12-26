@@ -1,0 +1,87 @@
+-- archive.install()의 트랜잭션 및 advisory lock 안에서 한 번에 설치된다.
+CREATE TABLE IF NOT EXISTS academy_events.drafts
+  (LIKE academy_events.runs INCLUDING CONSTRAINTS INCLUDING INDEXES);
+ALTER TABLE academy_events.drafts ALTER COLUMN lease SET DEFAULT 0;
+CREATE OR REPLACE VIEW academy_events.work_items AS
+  SELECT * FROM academy_events.runs UNION ALL SELECT * FROM academy_events.drafts;
+WITH moved AS (
+  DELETE FROM academy_events.runs r
+    WHERE r.guild=current_setting('academy.install_guild')::bigint AND r.state IN ('draft','rejected') AND r.lease=0
+    AND coalesce(r.body->'rooms','[]')='[]'
+    AND NOT EXISTS (SELECT FROM academy_events.episodes p WHERE p.guild=r.guild AND p.eid=r.eid)
+    AND NOT EXISTS (SELECT FROM academy_events.thread_claims t WHERE t.guild=r.guild AND t.eid=r.eid)
+    RETURNING *
+) INSERT INTO academy_events.drafts SELECT * FROM moved;
+CREATE TABLE IF NOT EXISTS academy_events.ops (
+    guild bigint PRIMARY KEY, config jsonb NOT NULL DEFAULT '{}', bump_due bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS academy_events.jobs (
+    guild bigint NOT NULL, id bigserial NOT NULL, kind text NOT NULL,
+    requester bigint NOT NULL, actor bigint, state text NOT NULL DEFAULT 'pending',
+    rev int NOT NULL DEFAULT 1, body jsonb NOT NULL, message bigint, origin text,
+    updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(guild,id), UNIQUE(guild,origin)
+);
+CREATE INDEX IF NOT EXISTS ops_job_state ON academy_events.jobs(guild,state,updated DESC);
+CREATE TABLE IF NOT EXISTS academy_events.audit (
+    guild bigint NOT NULL, actor bigint NOT NULL, job bigint, action text NOT NULL,
+    detail jsonb NOT NULL DEFAULT '{}', created timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS academy_events.tickets (
+    guild bigint NOT NULL, channel bigint NOT NULL, paused boolean NOT NULL DEFAULT false,
+    seen bigint NOT NULL DEFAULT 0, pending bigint NOT NULL DEFAULT 0,
+    lease bigint NOT NULL DEFAULT 0, topic text NOT NULL DEFAULT '', updated timestamptz DEFAULT now(),
+    PRIMARY KEY(guild,channel)
+);
+CREATE TABLE IF NOT EXISTS academy_events.docs (
+    guild bigint NOT NULL, source bigint NOT NULL, mid bigint NOT NULL, scope text NOT NULL,
+    label text NOT NULL, body text NOT NULL, stamp bigint NOT NULL, current boolean DEFAULT true,
+    PRIMARY KEY(guild,source,mid,stamp)
+);
+CREATE INDEX IF NOT EXISTS ops_docs ON academy_events.docs(guild,scope,stamp DESC) WHERE current;
+CREATE TABLE IF NOT EXISTS academy_events.metrics (
+    guild bigint NOT NULL, day date NOT NULL DEFAULT current_date, feature text NOT NULL, model text NOT NULL,
+    calls bigint DEFAULT 0, failures bigint DEFAULT 0, in_tok bigint DEFAULT 0, out_tok bigint DEFAULT 0,
+    millis bigint DEFAULT 0, cost bigint DEFAULT 0, last_error text DEFAULT '', PRIMARY KEY(guild,day,feature,model)
+);
+CREATE TABLE IF NOT EXISTS academy_events.record_flags (
+    guild bigint NOT NULL, eid bigint NOT NULL, canon boolean DEFAULT false, world boolean DEFAULT false,
+    sequel boolean DEFAULT NULL, important boolean DEFAULT false, review text DEFAULT '', PRIMARY KEY(guild,eid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.trash (
+    guild bigint NOT NULL, eid bigint NOT NULL, title text NOT NULL, payload jsonb NOT NULL,
+    reason text NOT NULL, actor bigint NOT NULL, created timestamptz NOT NULL DEFAULT now(),
+    receipt bigint NOT NULL, PRIMARY KEY(guild,eid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.scenes (
+    guild bigint NOT NULL, tid bigint NOT NULL, body jsonb NOT NULL, updated timestamptz DEFAULT now(),
+    PRIMARY KEY(guild,tid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.tasks (
+    guild bigint NOT NULL, job text NOT NULL, PRIMARY KEY(guild,job)
+);
+CREATE TABLE IF NOT EXISTS academy_events.activity (
+    guild bigint NOT NULL, channel bigint NOT NULL, day date NOT NULL DEFAULT current_date, hits bigint NOT NULL,
+    PRIMARY KEY(guild,channel,day)
+);
+CREATE TABLE IF NOT EXISTS academy_events.applications (
+    guild bigint NOT NULL, tid bigint NOT NULL, status text NOT NULL, updated timestamptz DEFAULT now(),
+    PRIMARY KEY(guild,tid)
+);
+CREATE INDEX IF NOT EXISTS ops_recruit ON academy_events.runs(guild,(body->>'recruitment'));
+DO $lock$
+DECLARE t text;
+BEGIN
+  FOREACH t IN ARRAY ARRAY['ops','jobs','audit','tickets','docs','metrics','record_flags','trash','scenes','tasks','drafts','activity','applications']
+  LOOP
+    EXECUTE format('ALTER TABLE academy_events.%I ENABLE ROW LEVEL SECURITY', t);
+  END LOOP;
+END $lock$;
+REVOKE ALL ON ALL TABLES IN SCHEMA academy_events FROM PUBLIC;
+DO $priv$
+DECLARE n text;
+BEGIN
+  FOR n IN SELECT rolname FROM pg_roles WHERE rolname IN ('anon','authenticated','service_role')
+  LOOP
+    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA academy_events FROM %I',n);
+  END LOOP;
+END $priv$;

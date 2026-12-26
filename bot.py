@@ -12,6 +12,8 @@ from aiohttp import web
 from discord import app_commands
 
 from ai import AI, Notice
+from operations.runtime import Operations
+from roleplay.recruitment import reaction
 from roleplay.commands import Roleplay
 from roleplay.events import Events
 from roleplay.settings import Options
@@ -81,9 +83,11 @@ class LevelView(discord.ui.View):
         self.stop()
         if tier != "오리진":
             try:
-                return await self.rp.select_school(interaction, tier=tier)
+                return await self.rp.ops.school(interaction, tier=tier)
             except Notice as exc:
-                return await interaction.response.edit_message(content=str(exc), view=None)
+                return await interaction.response.edit_message(
+                    content=str(exc), view=None
+                )
         await interaction.response.edit_message(content="관리실로 전달하고 있어요…", view=None)
         try:
             result = await self.service.review(interaction, tier, publish=True)
@@ -129,9 +133,15 @@ class AcademyBot(discord.Client):
         self.rp = rp
         rp.install(self.tree, self.server)
         self.events = Events(self)
+        self.ops = Operations(self)
         self.tree.error(self.report_error)
 
     async def on_thread_delete(self, thread):
+        if (
+            thread.parent_id == self.service.cfg.forum
+            and thread.guild.id == self.server.id
+        ):
+            await self.ops.application(thread.id, "deleted")
         if thread.id in self.service.manual:
             await self.service.clear_manual(thread.id)
         if scene := self.rp.engine.scenes.get(thread.id):
@@ -144,6 +154,7 @@ class AcademyBot(discord.Client):
 
     async def setup_hook(self):
         await self.events.open()
+        await self.ops.open()
         await self.tree.sync(guild=self.server)
         log.info(
             "명령어 등록 완료 · 무료 %s · 지갑 %s · GPT %d종 · NPC 포럼 %d개",
@@ -156,6 +167,7 @@ class AcademyBot(discord.Client):
     async def on_ready(self):
         self.connected = True
         self.events.ready()
+        self.ops.ready()
         log.info("디스코드 연결 완료 · 단체 역극 및 웹훅 지원 · /무료진단 사용 가능")
         cfg = self.service.cfg
         for name, cid, expected in (
@@ -201,6 +213,13 @@ class AcademyBot(discord.Client):
                 getattr(message, "application_id", None),
             ):
                 return
+            try:
+                if await self.ops.message(message):
+                    return
+            except Exception as exc:
+                await self.ops.warn(f"메시지 처리 지연 · {type(exc).__name__}")
+                if self.ops.tickets.valid(message.channel):
+                    return
             await self.rp.engine.message(message)
         # 새 댓글은 이미 통과한 글에서만 확인한다. 자동으로 AI를 호출하지 않는다.
         approved = self.service.passed.get(message.channel.id)
@@ -210,7 +229,14 @@ class AcademyBot(discord.Client):
         if thread and message.id != thread.id and author_comment(message, thread.owner_id):
             await self.check_post_change(thread)
 
+    async def on_guild_channel_create(self, channel):
+        await self.ops.tickets.new(channel)
+
+    async def on_raw_reaction_remove(self, payload):
+        await reaction(self.events, payload)
+
     async def on_raw_reaction_add(self, payload):
+        await reaction(self.events, payload)
         # 오리진 요청과 일치하는 첫 글을 관리실 운영진이 직접 승인한 경우에 한한다.
         if (
             payload.message_id != payload.channel_id
@@ -238,10 +264,13 @@ class AcademyBot(discord.Client):
                 and await self.service.clear_manual(thread.id)
             ):
                 await self.service.grant_review_roles(thread.guild, first)
+                await self.ops.application(thread.id, "passed")
         except discord.HTTPException as exc:
             log.warning("오리진 승인 확인 실패 (%s)", exc.code)
 
     async def on_raw_message_edit(self, payload):
+        if payload.guild_id == self.server.id and "content" in payload.data:
+            await self.ops.changed(payload.channel_id)
         if "content" not in payload.data:
             return
         thread = self.forum_thread(payload.guild_id, payload.channel_id)
@@ -261,6 +290,7 @@ class AcademyBot(discord.Client):
     async def check_post_deletion(self, payload, deleted):
         if payload.guild_id != self.service.cfg.guild:
             return
+        await self.ops.changed(payload.channel_id)
         self.rp.engine.deleted(payload.channel_id, deleted)
         approved = self.service.passed.get(payload.channel_id)
         if not approved or approved.message_ids.isdisjoint(deleted):
@@ -286,7 +316,7 @@ class AcademyBot(discord.Client):
             return await respond(interaction, str(exc))
         note = (
             "**어느 등급으로 검사할까요?**\n"
-            "하위·중위·상위는 본문과 **원글 작성자의 댓글**을 순서대로 합쳐 다음 화면에서 고른 모델에 보내요.\n"
+            "하위·중위·상위는 본문과 **원글 작성자의 댓글**을 순서대로 합쳐 서버 지정 AI로 바로 검사해요.\n"
             "**통과 결과와 수정 요청은 이 게시글에 공개돼요.**\n"
             "뒷부분 대화를 빼려면 캐신 마지막에 `[캐신끝]`을 한 줄로 적어 주세요.\n"
             "오리진은 관리실에 링크만 보내요. 2분 안에 등급을 선택해 주세요."
@@ -298,23 +328,23 @@ class AcademyBot(discord.Client):
         )
 
     @app_commands.rename(question="내용")
-    @app_commands.describe(question="공개할 질문을 입력해 주세요. 질문은 선택한 모델에 전송돼요")
+    @app_commands.describe(
+        question="공개할 질문을 입력해 주세요. 서버 지정 AI로 바로 답해요"
+    )
     async def ask(
-        self, interaction: discord.Interaction, question: app_commands.Range[str, 1, 1000]
+        self,
+        interaction: discord.Interaction,
+        question: app_commands.Range[str, 1, 1000],
     ):
         if interaction.channel_id != self.service.cfg.qa or interaction.guild_id != self.server.id:
             return await respond(interaction, "질의응답방에서 `/질문`을 사용해 주세요.")
-        if not self.service.ai.rules.qa:
-            return await respond(
-                interaction, "질문 기준표가 아직 준비 중이에요. 운영진에게 문의해 주세요."
-            )
         if not question.strip():
             return await respond(interaction, "질문 내용을 입력해 주세요.")
         try:
             self.service.quota.check(interaction.user.id, "qa")
         except Notice as exc:
             return await respond(interaction, str(exc))
-        await self.rp.select_school(interaction, question=question)
+        await self.ops.school(interaction, question=question)
 
     async def report_error(self, interaction, error):
         message = error_text(getattr(error, "original", error))
@@ -353,7 +383,7 @@ async def main():
     if not rules.review:
         log.warning("캐검 기준이 비어 있어 기본 양식만 검사합니다.")
     if not rules.qa:
-        log.warning("질문 기준이 비어 있어 /질문은 준비 중으로 응답합니다.")
+        log.warning("질문 기준 미등록 · 공개 세계관과 서버 자료를 사용합니다.")
     async with aiohttp.ClientSession() as session:
         service = Service(cfg, AI(session, cfg.api_key, cfg.model, rules))
         opts = Options.startup(cfg)
@@ -367,6 +397,7 @@ async def main():
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
                 await bot.start(cfg.token)
             finally:
+                await bot.ops.close()
                 await bot.events.close()
                 await runner.cleanup()
                 await rp.close()

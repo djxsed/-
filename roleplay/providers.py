@@ -342,7 +342,7 @@ class OpenRouter(AI):
     async def _route(self, payload, operation):
         schema = payload["text"]["format"]["schema"]
         last_status = None
-        for position, model in enumerate(FREE_MODELS, 1):
+        for position, model in enumerate(getattr(self, "order", FREE_MODELS), 1):
             if self._retry_at.get(model, 0) > self.clock():
                 continue
             log.info(
@@ -362,6 +362,7 @@ class OpenRouter(AI):
                 if not error:
                     result = normalize(data, schema)
                     log.info("무료 모델 응답 성공 · %s · %s", operation, model)
+                    result["_model"] = model
                     return result
                 status = _code(error)
 

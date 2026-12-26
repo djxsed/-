@@ -1,4 +1,4 @@
-"""포럼 입출력. 신청은 알림을 보낼 때 ✅ 명단을 조회하고, 지문은 각 마감 구간에 한해 조회한다."""
+"""포럼에서 지문을 읽고 모집 채널의 버튼·체크 신청자를 동기화한다."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import asyncio
 import logging
 import random
 import re
-import secrets
+from . import recruitment as signup_board
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -61,6 +61,8 @@ def check_news(guild, news, role):
     p = news.permissions_for(guild.me)
     if not (p.view_channel and p.send_messages and p.read_message_history):
         raise Notice("공지 채널의 보기·메시지 보내기·기록 보기 권한을 확인해 주세요.")
+    if not p.add_reactions:
+        raise Notice("모집 채널에서 봇의 반응 추가 권한을 확인해 주세요.")
     return p
 
 
@@ -84,13 +86,13 @@ def user_pings(ids):
 
 
 def caption(e):
+    if e.state in ("closed", "rejected"):
+        state = "종료" if e.state == "closed" else "취소"
+        return f"**{plain(e.title, 100)} · {e.episode}화 {state}**"
     return (
-        f"# {plain(e.title, 115)}\n**역극 #{e.eid} · {e.kind} · {e.episode}화**  {schedule(e)}\n"
-        f"{clean(e.brief, 980)}\n\n"
-        "이 안내의 ✅를 누르면 시작과 다음 일정 알림을 받아요. 반응을 빼면 알림이 꺼져요.\n"
-        "신청 없이도 중간 참여할 수 있어요. **접수 시작 공지 다음부터 마감까지** 댓글로 지문을 남겨 주세요.\n"
-        "-# 일반 댓글·Tupperbox 지문은 OpenRouter 또는 OpenAI로 전송되고 요약이 저장돼요. "
-        "기록 채널 설정 시 회차 줄거리·배역명이 게시돼요. 제외할 글은 // 또는 (( 로 시작해 주세요."
+        f"**{plain(e.title, 100)} · {e.episode}화**\n"
+        "접수 시작 뒤 댓글로 지문을 남겨 주세요. 잡담은 // 로 시작해 주세요.\n"
+        "-# 참여 지문은 AI로 처리되며 회차 요약에 반영될 수 있어요."
     )
 
 
@@ -314,6 +316,11 @@ class Forum(Routing):
         staff = self.guild.get_channel(self.cfg.staff)
         if not staff:
             raise Notice("관리실 채널을 확인해 주세요.")
+        if (
+            hasattr(self.guild, "default_role")
+            and staff.permissions_for(self.guild.default_role).view_channel
+        ):
+            raise Notice("관리실이 공개되어 있어요. 비공개 채널을 지정하세요.")
         return staff
 
     async def warn(self, text):
@@ -353,27 +360,38 @@ class Forum(Routing):
                 return rec["id"]
             after = discord.Object(id=rec["after"])
             async for m in ch.history(after=after, oldest_first=False, limit=None):
-                if self.mine(m) and m.content.endswith(rec["marker"]):
+                if self.mine(m) and (
+                    (rec.get("marker") and m.content.endswith(rec["marker"]))
+                    or (
+                        digest(m.content.strip()) == rec.get("fingerprint")
+                        and (
+                            kind != "recruit"
+                            or any(
+                                getattr(btn, "custom_id", "")
+                                == f"academy-join:{e.eid}:join"
+                                for row in getattr(m, "components", [])
+                                for btn in row.children
+                            )
+                        )
+                    )
+                ):
                     rec["id"] = m.id
                     await save()
                     return m.id
         else:
             rec = {
-                "marker": f"-# EV{e.eid} · {secrets.token_hex(5)}",
+                "fingerprint": digest(content.strip()),
                 "after": discord.utils.time_snowflake(
                     discord.utils.utcnow() - timedelta(seconds=10)
                 ),
             }
-            if kind.startswith("report-"):
-                _, ep, page = kind.split("-")
-                rec["marker"] = f"-# /역극조회 · #{e.eid} · {ep}화 · {int(page) + 1}쪽"
-            if kind.startswith("brief-"):
-                rec["marker"] = (
-                    f"-# 서버 정보 · {kind.removeprefix('brief-')} · {secrets.token_hex(4)}"
-                )
             e.receipts[token] = rec
             await save()
-        msg = await ch.send(content + "\n" + rec["marker"], **opts)
+        # 이전 버전의 미확정 전송을 이어받을 때도 새 전송에는 표식을 붙이지 않는다.
+        if rec.get("fingerprint") != digest(content.strip()):
+            rec["fingerprint"] = digest(content.strip())
+            await save()
+        msg = await ch.send(content, **opts)
         rec["id"] = msg.id
         await save()
         return msg.id
@@ -424,17 +442,12 @@ class Forum(Routing):
         opts = {"allowed_mentions": NO_PINGS}
         ping = False
         if primary:
-            _, _, role = self.targets(e)
+            self.targets(e)
             text = caption(e)
-            if e.kind == MINI and can_ping(f, self.guild, role):
-                text = role.mention + "\n" + text
-                opts["allowed_mentions"] = role_pings(role)
-                ping = True
         else:
             text = (
-                f"# {plain(place, 64)}\n**{plain(e.title, 70)} · {e.episode}화**\n{clean(intro, 420)}\n"
-                f"[출발 장소]({link(self.cfg.guild, parent.thread, parent.anchor)}) · [알림 신청]({link(self.cfg.guild, e.rooms[0].thread, e.signup)})\n"
-                "-# 신청 없이 참여 가능 · 접수 공지 다음 댓글부터 AI 전송 및 요약 저장 · 잡담은 //"
+                f"**{plain(place, 64)} · {e.episode}화**\n{clean(intro, 420)}\n"
+                f"[출발 장소]({link(self.cfg.guild, parent.thread, parent.anchor)})"
             )
         if existing:
             if not room:
@@ -459,7 +472,12 @@ class Forum(Routing):
                 matches = await self.candidates(
                     f,
                     lambda t: (
-                        t.name.startswith(ticket["prefix"])
+                        (
+                            t.name == ticket["prefix"]
+                            if "fingerprint" in ticket
+                            else t.name.startswith(ticket["prefix"])
+                        )
+                        and t.id > ticket.get("after", 0)
                         and t.owner_id == self.bot.user.id
                     ),
                 )
@@ -469,7 +487,11 @@ class Forum(Routing):
                     )
                 thread = matches[0]
                 first = await thread.fetch_message(thread.id)
-                if not self.mine(first) or ticket["prefix"] not in first.content:
+                if not self.mine(first) or (
+                    digest(first.content.strip()) != ticket["fingerprint"]
+                    if "fingerprint" in ticket
+                    else ticket["prefix"] not in first.content
+                ):
                     raise Notice("복구 대상의 봇 작성자와 생성 표식이 일치하지 않아요.")
                 ping = ticket["ping"]
             else:
@@ -481,13 +503,21 @@ class Forum(Routing):
                             f"<#{f.id}>에서 사용할 수 있는 일반 태그가 없어요."
                         )
                     opts["applied_tags"] = [tag]
-                prefix = f"〔이벤트 {e.eid}·{secrets.token_hex(4)}〕"
-                e.openings[k] = {"prefix": prefix, "forum": f.id, "ping": ping}
+                prefix = signup_board.heading(e, place)
+                e.openings[k] = {
+                    "prefix": prefix,
+                    "forum": f.id,
+                    "ping": ping,
+                    "fingerprint": digest(text.strip()),
+                    "after": discord.utils.time_snowflake(
+                        discord.utils.utcnow() - timedelta(minutes=2)
+                    ),
+                }
                 await save()
                 try:
                     post = await f.create_thread(
-                        name=clip(f"{prefix} {place} · {e.title}", 98),
-                        content=text + f"\n-# {prefix}",
+                        name=prefix,
+                        content=text,
                         **opts,
                         **self.art(f, picture),
                     )
@@ -539,14 +569,9 @@ class Forum(Routing):
         return post
 
     async def roster(self, e):
-        post = await self.signup(e)
-        ids = set()
-        for rx in post.reactions:
-            if str(rx.emoji) == CHECK:
-                async for user in rx.users(limit=None):
-                    if not user.bot:
-                        ids.add(user.id)
-        return sorted(ids)
+        post = await signup_board.get_post(self, e)
+        signup_board.reconcile(e, await signup_board.voters(post))
+        return sorted(e.participants)
 
     async def publish(self, e, save):
         _, news, role = self.targets(e)
@@ -558,17 +583,9 @@ class Forum(Routing):
             ticket = e.openings.pop(key(e.place), {})
             e.role_alerted = ticket.get("ping", False)
             await save()
-        post = await self.signup(e)
-        await self.long_intro(
-            e, await self.thread(e, e.rooms[0]), "intro", e.brief, save, 980
-        )
-        await post.add_reaction(CHECK)
+        await self.signup(e)
         if not e.recruitment:
-            text = (
-                f"# {plain(e.title, 115)}\n**역극 #{e.eid} · {e.kind} 모집** · {schedule(e)}\n{clean(e.brief, 980)}\n"
-                f"[장소 열기 · 이 안내 댓글에 ✅로 알림 신청]({post.jump_url})\n"
-                "-# 미신청자도 중간 참여 가능 · 지문은 외부 AI에 전송되며 요약 저장"
-            )
+            text = signup_board.board(e)
             pings = NO_PINGS
             if not e.role_alerted and can_ping(news, self.guild, role):
                 text = role.mention + "\n" + text
@@ -581,10 +598,18 @@ class Forum(Routing):
                         f"이벤트 #{e.eid} · 알림 역할을 멘션할 수 없어 역할 알림 없이 공지만 게시해요. 역할 및 채널 권한은 그대로 유지해요."
                     )
             e.recruitment = await self.once(
-                e, news, "recruit", text, save, allowed_mentions=pings
+                e,
+                news,
+                "recruit",
+                text,
+                save,
+                allowed_mentions=pings,
+                view=signup_board.view(e, self.cfg.guild),
             )
             await save()
-        await self.long_intro(e, news, "intro", e.brief, save, 980)
+        post = await signup_board.get_post(self, e)
+        await post.add_reaction(CHECK)
+        e.migrated = True
         e.change("scheduled")
         await save()
 
@@ -598,48 +623,31 @@ class Forum(Routing):
         main = e.rooms[0]
         news = self.guild.get_channel(e.news)
         target = link(self.cfg.guild, main.thread, e.signup)
-        text = f"## #{e.eid} {plain(e.title, 100)} · {e.episode}화 {reason}\n[이벤트 안내]({target})"
+        text = f"**{plain(e.title, 100)} · {e.episode}화 {reason}**\n[진행 장소 열기]({target})"
         if not terminal:
             text += f"\n{schedule(e)}"
-        if reason in ("일정 확정", "설정 변경", "일정 변경", "종료", "모집 취소"):
-            try:
+        try:
+            await signup_board.refresh(self, e, save)
+            if reason in ("일정 확정", "설정 변경", "모집 취소", "종료"):
                 ch = await self.thread(e, main)
-                if e.signup and not ch.archived:
+                if not ch.archived:
                     first = await self.signup(e)
-                    body = (
-                        caption(e)
+                    await first.edit(
+                        content=caption(e)
                         if not terminal
-                        else f"# {reason} · {plain(e.title, 75)}\n{clean(e.brief, 350)}"
+                        else f"**{plain(e.title, 100)} · {reason}**",
+                        allowed_mentions=NO_PINGS,
                     )
-                    await first.edit(content=body, allowed_mentions=NO_PINGS)
-                    if reason == "설정 변경":
-                        await self.long_intro(
-                            e, ch, f"intro-{e.version}", e.brief, save, 980
-                        )
-                if e.recruitment and isinstance(news, discord.TextChannel):
-                    msg = await news.fetch_message(e.recruitment)
-                    if self.mine(msg):
-                        await msg.edit(
-                            content=text
-                            + "\n"
-                            + clean(e.brief, 980)
-                            + ("" if terminal else "\n-# 링크한 안내에 ✅로 알림 신청"),
-                            allowed_mentions=NO_PINGS,
-                        )
-                        if reason == "설정 변경":
-                            await self.long_intro(
-                                e, news, f"intro-{e.version}", e.brief, save, 980
-                            )
-            except DELIVERY_ERRORS:
-                await self.warn(
-                    f"이벤트 #{e.eid} · 기존 안내를 갱신하지 못했어요. 원래 장소 글은 그대로 유지돼요."
-                )
+        except DELIVERY_ERRORS:
+            await self.warn(
+                f"이벤트 #{e.eid} · 공고 갱신 실패. /운영 공고수정으로 복구하세요."
+            )
         if reason in ("시작", "일정 확정", "일정 변경", "모집 취소") and e.signup:
             try:
                 if not isinstance(news, discord.TextChannel):
                     raise Notice("공지 채널을 확인해 주세요.")
-                ids = await self.roster(e)
-                chunks = [ids[i : i + 50] for i in range(0, len(ids), 50)] or [[]]
+                ids = sorted(e.participants)
+                chunks = [ids[i : i + 50] for i in range(0, len(ids), 50)]
                 for index, group in enumerate(chunks):
                     if index < e.sent:
                         continue
@@ -657,30 +665,6 @@ class Forum(Routing):
                 # 신청 댓글 또는 공지 채널의 권한이 사라져도 다른 장소와 회차의 진행은 계속한다.
                 await self.warn(
                     f"이벤트 #{e.eid} · {reason} 신청자 공지를 전달하지 못했어요. 공지 채널과 신청 댓글의 권한을 확인해 주세요."
-                )
-        for room in e.rooms:
-            if (
-                not room.linked
-                or not room.anchor
-                or (room.thread != main.thread and reason == "설정 변경")
-            ):
-                continue
-            try:
-                ch = await self.thread(e, room)
-                # 이미 보관된 장소를 종료 안내만 보내기 위해 다시 열지 않는다.
-                if terminal and ch.archived:
-                    continue
-                await self.once(
-                    e,
-                    ch,
-                    f"announce-{e.version}",
-                    text,
-                    save,
-                    allowed_mentions=NO_PINGS,
-                )
-            except DELIVERY_ERRORS:
-                await self.warn(
-                    f"이벤트 #{e.eid} · <#{room.thread}>에 {reason} 안내를 보내지 못했어요."
                 )
         e.announce = ""
         e.sent = 0

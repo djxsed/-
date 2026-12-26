@@ -882,6 +882,8 @@ class AI:
     ) -> Verdict | str:
 
         prefix = self.rules.instructions(kind)
+        if hasattr(self, "enrich"):
+            data = await self.enrich(kind, data)
 
         numeric_tier = (
             tier
@@ -1067,35 +1069,65 @@ class AI:
             "Authorization": f"Bearer {self.key}"
         }
 
-        async with self.session.post(
-            URL,
-            json=payload,
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=55),
-            allow_redirects=False,
-        ) as res:
-
-            if res.status != 200:
-
-                log.warning(
-                    "OpenAI HTTP %d · 키, 결제, 모델 사용 권한, 요청 한도를 확인하세요.",
-                    res.status,
-                )
-
-                if res.status == 429:
-                    raise Notice(
-                        "AI 사용 한도에 도달했어요. "
-                        "잠시 후 다시 시도하거나 운영진에게 알려 주세요."
-                    )
-
-                if res.status in (400, 401, 403, 404):
-                    raise Notice(
-                        "AI 설정을 확인해야 해요. 운영진에게 알려 주세요."
-                    )
-
-                raise Notice(
-                    "AI 서비스에 연결할 수 없어요. "
-                    "잠시 후 다시 시도해 주세요."
-                )
-
-            return await res.json()
+        # 원본 요청과 정산 상한을 변경하지 않는다. 진단에는 HTTP 상태와 공개 오류 분류만 노출한다.
+        try:
+            async with self.session.post(
+                URL,
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=78, connect=10),
+                allow_redirects=False,
+            ) as res:
+                status = res.status
+                try:
+                    data = await res.json(content_type=None)
+                except (ValueError, RecursionError):
+                    data = {}
+        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+            raise Notice("OpenAI 연결 지연 또는 시간 초과") from exc
+        if not isinstance(data, dict):
+            raise Notice("OpenAI 응답 형식 오류")
+        if status != 200 or data.get("error"):
+            err = data.get("error")
+            code = err.get("code") if isinstance(err, dict) else ""
+            param = err.get("param") if isinstance(err, dict) else ""
+            reason = {
+                400: "요청 형식 또는 입력 길이",
+                401: "API 키 인증",
+                403: "프로젝트 사용 권한",
+                404: "모델 접근 또는 모델명",
+                429: "사용 한도 또는 API 잔액",
+            }.get(status, "서비스 장애")
+            if code == "insufficient_quota":
+                reason = "프로젝트 API 잔액 또는 사용 한도"
+            if isinstance(param, str) and re.fullmatch(r"[a-z_.]{1,64}", param):
+                reason += " · " + param
+            log.warning("OpenAI %s HTTP %d · %s", payload["model"], status, reason)
+            raise Notice(f"OpenAI HTTP {status} · {reason} 확인이 필요해요.")
+        if data.get("status") == "incomplete":
+            raise Notice(
+                "OpenAI 응답 미완료 · 출력 토큰 한도 또는 콘텐츠 필터를 확인하세요."
+            )
+        # 추론 항목을 건너뛰고 여러 조각으로 분리된 단일 JSON을 재조립한다. 거절 응답은 거부한다.
+        blocks = [
+            p
+            for item in data.get("output", [])
+            if item.get("type") == "message"
+            for p in item.get("content", [])
+        ]
+        if blocks and all(
+            p.get("type") == "output_text" and isinstance(p.get("text"), str)
+            for p in blocks
+        ):
+            data["output"] = [
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "".join(p["text"] for p in blocks),
+                        }
+                    ],
+                }
+            ]
+        return data

@@ -316,7 +316,7 @@ class Events(Engine):
             ("찾기", "제목·주연·상태로 이벤트 번호 검색 · 완결과 취소 포함", self.find),
             (
                 "삭제",
-                "관리자 · 완결 또는 취소한 이벤트의 DB 기록을 확인 후 영구 삭제",
+                "관리자 · 요약을 먼저 남기고 이벤트를 휴지통으로 이동",
                 self.delete,
             ),
             (
@@ -383,7 +383,9 @@ class Events(Engine):
             if cmd.get_parameter("번호"):
                 cmd.autocomplete("번호")(self.event_numbers)
         bot.tree.add_command(group, guild=bot.server)
-        bot.add_dynamic_items(Control)
+        from .recruitment import Signup
+
+        bot.add_dynamic_items(Control, Signup)
         for name, desc, handler in (
             (
                 "역극조회",
@@ -435,6 +437,7 @@ class Events(Engine):
             raise Notice(
                 "이벤트 DB가 연결되지 않았어요. DATABASE_URL과 기존 Supabase 연결을 확인해 주세요."
             )
+        self.api.staff()
         cfg, rev = await self.db.config()
         if (configure or admin) and not i.user.guild_permissions.administrator:
             raise Notice("Discord 관리자 권한과 이벤트 관리 역할이 필요해요.")
@@ -476,6 +479,14 @@ class Events(Engine):
             f"**주연** {clip(cast, 250)}\n**유동성** {e.freedom} · **접수(분)** {clip(e.timers, 110)} · 최대 {e.cap}곳",
             f"**모집 소개** {clean(e.brief, 220)}",
             f"**장소 사진** {e.picture}",
+            f"**참가** {len(e.participants)}명 / {e.capacity or '제한 없음'} · {clean(e.conditions, 55) or '조건 없음'}",
+            f"**방식** {clean(e.method, 60) or '댓글 역극'} · **보상** {clean(e.reward, 70) or '미정'}",
+            (
+                f"[모집 글](https://discord.com/channels/{self.api.cfg.guild}/{e.news}/{e.recruitment}) · "
+                if e.recruitment
+                else ""
+            )
+            + "/운영 공고수정",
         ]
         if e.state == "draft" and e.composing:
             parts.append(
@@ -568,7 +579,19 @@ class Events(Engine):
                 text = ""
             text += block + "\n"
         text += "\n-# 상세·최신 버튼은 /이벤트 현황 번호 · 설정은 /이벤트 수정 · 주연 사진은 /이벤트 프로필"
-        await channel.send(text, view=controls(e), allowed_mentions=NO_PINGS)
+        if e.panel_id and channel.id == self.api.cfg.staff:
+            try:
+                previous = await channel.fetch_message(e.panel_id)
+                if self.api.mine(previous):
+                    await previous.edit(
+                        content=text, view=controls(e), allowed_mentions=NO_PINGS
+                    )
+                    return
+            except (discord.NotFound, discord.Forbidden):
+                pass
+        panel = await channel.send(text, view=controls(e), allowed_mentions=NO_PINGS)
+        if channel.id == self.api.cfg.staff:
+            e.panel_id = panel.id
 
     @ac.describe(
         관리역할="기존 이벤트 관리 역할 선택. 추가 역할은 지정한 것만 허용",
@@ -1092,6 +1115,9 @@ class Events(Engine):
                 raise
         try:
             selected_model = choose(self.rp, 모델 or cfg["model"])
+            if hasattr(self.rp, "ops") and self.rp.ops.router.auto("event"):
+                active = self.rp.ops.router.default("event")
+                selected_model = active if active in MODELS else FREE_MODEL
         except Notice as exc:
             raise Notice(f"[모델] {exc}") from None
         e = new_event(
@@ -1102,6 +1128,10 @@ class Events(Engine):
             plot=스토리 or "",
             cast=cast,
             place=place,
+            capacity=file_number(fields, "모집인원", 0) if from_file else 0,
+            method=fields.get("진행방식", "") if from_file else "",
+            conditions=fields.get("참가조건", "") if from_file else "",
+            reward=fields.get("보상", "") if from_file else "",
             model=selected_model,
             forum=fid,
             extra=기타,
@@ -1869,7 +1899,7 @@ class Events(Engine):
             "**2 · 기획**  `/이벤트 미니`는 AI가 초안을 써요. 스탠다드는 두 방법 중 하나로 만들어요.\n"
             "• **완성 TXT**  `/이벤트 원고`에서 제목과 파일만 올리면 바로 검토판이 열려요. `/이벤트 스탠다드`의 원고 칸도 같아요. 제목 외 설정은 파일을 따라요.\n"
             "필수 [소개] [시작] [종료] [장소] [등장인물] [스토리]\n"
-            "선택 [기타] [세계관] [유동성] [모델] [포럼] [접수시간] [장소수] [사진] [지문분량] [출력토큰]\n"
+            "선택 [기타] [세계관] [유동성] [모델] [포럼] [접수시간] [장소수] [사진] [지문분량] [출력토큰] [모집인원] [참가조건] [진행방식] [보상]\n"
             "• **즉석 작성**  `/이벤트 스탠다드`에 제목만 넣고 순서대로 답하세요. `/이벤트 장문`에서 이어 쓴 뒤 **제작 완료**를 눌러요.\n"
             "일정은 한국 기준 `2027-01-02 19:30`, 주연은 `가람|교사|0000`처럼 한 줄에 한 명씩 적어요. 소개는 공개돼요.\n"
             "**3 · 모집**  `/이벤트 사진검색` → `사진관리`로 인물 없는 사진을 승인해요. "
@@ -1879,7 +1909,7 @@ class Events(Engine):
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
             "**자동화**  `/이미지 설정`에서 장면 사진 간격을, `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "
-            "참여자는 `/역극조회`로 게시된 기록을 검색해요. `/이벤트 삭제`는 완결·취소한 DB 기록만 지워요.",
+            "참여자는 `/역극조회`로 게시된 기록을 검색해요. `/이벤트 삭제`는 종료 건을 휴지통에 넣어요. /운영 공고수정으로 기존 공고를 갱신해요.",
             ephemeral=True,
             allowed_mentions=NO_PINGS,
         )
@@ -1920,26 +1950,9 @@ class Events(Engine):
     async def delete(self, i: discord.Interaction, 번호: Number, 확인: str = ""):
         await self.guard(i, admin=True)
         await i.response.defer(thinking=True, ephemeral=True)
-        e = await self.db.get(번호)
-        if e.state not in ("closed", "rejected"):
-            raise Notice(
-                f"#{번호} · {NAMES[e.state]} 상태예요. 다음 화 대기를 포함한 미완결 이벤트는 삭제할 수 없어요."
-            )
-        confirm = f"삭제 {번호}"
-        if 확인.strip() != confirm:
-            return await self.ok(
-                i,
-                f"## 영구 삭제 전 확인\n**#{번호} · {plain(e.title, 90)}** {NAMES[e.state]} · {e.episode}화\n"
-                "이벤트 설정·배역·모든 회차 요약·장소 기록과 미전송 글이 DB에서 사라져요. "
-                "이미 게시한 Discord 글, 공용 사진과 지갑은 유지돼요. 봇에서 되돌릴 수 없어요.\n"
-                f"계속하려면 같은 명령의 확인 칸에 `{confirm}`를 입력하세요.",
-            )
-        removed = await self.db.delete_event(번호)
-        self.track(e)
-        await self.ok(
-            i,
-            f"**#{번호} · {plain(e.title, 80)}** DB 기록과 회차 {removed}건을 삭제했어요. Discord 글은 유지했어요.",
-        )
+        from operations.records import remove
+
+        await remove(self.bot.ops, i, 번호, "이벤트 기록 정리", 확인, event_only=True)
 
     @ac.describe(
         채널="게시할 텍스트 채널 선택 · 비우면 현재 설정 확인",

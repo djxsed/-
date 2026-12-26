@@ -132,7 +132,12 @@ def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
     intro = clean(out["narration"])
-    header = f"## {plain(r.place, 65)} · {e.episode}화" if not r.after else ""
+    from .recruitment import public_place
+
+    place = e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
+    header = (
+        f"## {plain(public_place(place), 65)} · {e.episode}화" if not r.after else ""
+    )
     if intro or header:
         messages.append(["", (header + "\n" + intro).strip()])
     for part in out["roles"]:
@@ -247,6 +252,8 @@ class Engine:
         self.run_mini = asyncio.Lock()
         self.rp.event_threads = set()
         self.held = {}
+        self.recruit_ids = {}
+        self.dirty = set()
         self.pictures = Pictures(self)
         self.bulletins = Bulletins(self)
 
@@ -254,6 +261,11 @@ class Engine:
         ids = {r.thread for r in e.rooms}
         if not e.holds_threads():
             ids = set()
+        if e.recruitment:
+            if e.holds_threads():
+                self.recruit_ids[e.news, e.recruitment] = e.eid
+            else:
+                self.recruit_ids.pop((e.news, e.recruitment), None)
         previous = self.held.pop(e.eid, set())
         self.rp.event_threads.difference_update(previous - ids)
         if ids:
@@ -267,6 +279,7 @@ class Engine:
             db = Archive(self.rp.db)
             await db.install()
             self.held.clear()
+            self.recruit_ids.clear()
             self.rp.event_threads.clear()
             for e in await db.active():
                 self.track(e)
@@ -473,9 +486,10 @@ class Engine:
         if e.state == "scheduled" and now() >= e.start:
             if now() >= e.end:
                 e.change("missed")
-                e.announce = ""
+                e.announce = "일정 재조정"
             else:
-                choose(self.rp, e.model)
+                if not hasattr(self.rp, "ops") or not self.rp.ops.router.auto("event"):
+                    choose(self.rp, e.model)
                 e.change("live")
                 e.announce = "시작"
             await save()
@@ -545,6 +559,15 @@ class Engine:
         e.closing = False
         e.change("waiting")
         await save(summary=True)
+        if e.recruitment:
+            from .recruitment import refresh
+
+            try:
+                await refresh(self.api, e, save)
+            except DELIVERY_ERRORS:
+                await self.api.warn(
+                    f"#{e.eid} 모집 마감 표시 갱신 실패 · /운영 공고수정"
+                )
 
     async def prepare(self, e, r):
         ch = await self.api.thread(e, r)
@@ -560,6 +583,7 @@ class Engine:
         )
         out = await self.ai.turn(e, r, lines, bool(closing), max(0, e.end - t), catalog)
         pending = event_dialogue(e, r, out, closing)
+        pending["checks"] = len(lines)
         pending["guests"] = list(
             dict.fromkeys(
                 m[1]
@@ -828,5 +852,6 @@ class Engine:
             )
             r.after = m.id
             r.deadline = deadline
+        e.checks += p.get("checks", 0)
         r.turns += 1
         r.idle = 0

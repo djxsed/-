@@ -119,7 +119,10 @@ class Config:
         if not port.isdigit() or not 0 < int(port) < 65536:
             raise ValueError("PORT를 지우고 Render 기본값을 사용하세요.")
 
-        paid = env.get("OPENAI_API_KEY","").strip()
+        # Render에 따옴표 또는 Authorization 헤더 값을 붙여 넣어도 Bearer가 중복되지 않게 한다.
+        paid = env.get("OPENAI_API_KEY", "").strip().strip(chr(34) + chr(39)).strip()
+        if paid.lower().startswith("bearer "):
+            paid = paid[7:].strip()
         free = env.get("OPENROUTER_API_KEY","").strip()
         if not paid and not free:
             raise ValueError("OPENROUTER_API_KEY 또는 OPENAI_API_KEY를 등록하세요.")

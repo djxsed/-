@@ -333,6 +333,7 @@ class EventCase(IsolatedAsyncioTestCase):
         )
         self.en = self.bot.events
         await self.en.open()
+        await self.bot.ops.open()
         self.db = self.en.db
         self.assertIsNotNone(self.db)
         await self.en.setup(
@@ -385,7 +386,10 @@ class EventCase(IsolatedAsyncioTestCase):
             if isinstance(c, discord.Thread):
                 c.archived = False
                 m.jump_url = f"https://discord.com/channels/{self.g.id}/{c.id}/{m.id}"
-                m.add_reaction = AsyncMock()
+            m.add_reaction = AsyncMock()
+            m.clear_reaction = AsyncMock()
+            m.components = [NS(children=kw["view"].children)] if kw.get("view") else []
+            if c is self.news:
                 m.reactions = [NS(emoji="✅", users=lambda **kw: items(self.subs))]
             c.messages[m.id] = m
             return m
@@ -555,7 +559,10 @@ class Flow(EventCase):
         await self.en.click(self.i, eid, e.version, "accept")
         e = await self.run_one(eid)
         self.assertEqual((e.title, e.state), ("교실", "live"))
-        self.assertIn("<@&52>", self.forum.create_thread.await_args.kwargs["content"])
+        self.assertNotIn(
+            "<@&52>", self.forum.create_thread.await_args.kwargs["content"]
+        )
+        self.assertIn("<@&52>", self.news.messages[e.recruitment].content)
         self.assertEqual((e.end - e.start) // 60, 35)
         self.assertEqual(self.payloads[-1]["기타"], "복선")
         self.t = e.rooms[0].deadline + 4
@@ -1280,7 +1287,7 @@ class LongWriting(EventCase):
         await self.submit("장소", "학교 정문")
         self.assertEqual((await self.db.get(eid)).forum, self.forum.id)
 
-    async def test_long_intro_in_both_channels(self):
+    async def test_long_intro_button_only_on_news(self):
         body = "겨울의 학교에서\n" * 1600 + "마지막 장면"
         await self.en.standard(
             self.i,
@@ -1297,7 +1304,19 @@ class LongWriting(EventCase):
         e = await self.run_one(e.eid)
         for ch in (self.news, self.chans[e.rooms[0].thread]):
             text = "".join(m.content for m in ch.messages.values())
-            self.assertIn("마지막 장면", text)
+            self.assertNotIn("마지막 장면", text)
+            if ch is self.news:
+                self.assertIn(
+                    "소개 전문",
+                    [
+                        b.item.label
+                        for b in ch.messages[e.recruitment].kw["view"].children
+                        if hasattr(b, "item")
+                    ],
+                )
+                self.assertIn("마지막 장면", e.brief)
+            else:
+                self.assertNotIn("겨울의 학교에서", text)
             self.assertNotIn("관리자만 아는 결말", text)
 
     async def test_selected_forum_and_split_export(self):
@@ -1540,7 +1559,9 @@ class TxtImport(EventCase):
         self.assertEqual(mini.notify, 52)
         await self.en.click(self.i, eid, mini.version, "accept")
         await self.run_one(eid)
-        post = self.forum.create_thread.await_args.kwargs
+        self.assertNotIn("<@&", self.forum.create_thread.await_args.kwargs["content"])
+        m = self.news.messages[(await self.db.get(eid)).recruitment]
+        post = dict(m.kw, content=m.content)
         self.assertIn("<@&52>", post["content"])
         self.assertNotIn("<@&82>", post["content"])
         self.assertEqual(post["allowed_mentions"].roles, [self.role])

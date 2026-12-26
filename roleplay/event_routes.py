@@ -16,7 +16,7 @@ PREFER = "기존 우선"
 REUSE = "기존 전용"
 CREATE = "신규 전용"
 OFF = "제외"
-EVENT_TITLE = re.compile(r"^〔(?:스탠다드|미니|이벤트)\s*\d+")
+EVENT_TITLE = re.compile(r"^(?:〔(?:스탠다드|미니|이벤트)\s*\d+|【(?:스탠다드|미니)】)")
 
 
 def key(s):
@@ -91,8 +91,6 @@ def check_access(guild, f, *, main=False, new=False):
         raise Notice(
             f"<#{f.id}>에서 채널 보기, 기록 보기, 스레드 전송 권한을 확인해 주세요."
         )
-    if main and not p.add_reactions:
-        raise Notice(f"<#{f.id}>의 대표 장소에서 반응 추가 권한이 필요해요.")
     if new and not p.send_messages:
         raise Notice(
             f"<#{f.id}>에 새 게시물을 작성할 수 없어요. 기존 글을 지정하거나 포럼을 바꿔 주세요."

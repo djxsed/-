@@ -171,6 +171,7 @@ class Scene:
     reply_end: int = 0
     rid: int = 0
     record_channel: int = 0
+    automatic: bool = False
     performed: list[str] = field(default_factory=list)
     guests: list[str] = field(default_factory=list)
 
@@ -472,10 +473,27 @@ class Engine:
         payload = s.payload(lines, self.background)
         if self.pictures:
             self.pictures.plan(s, payload)
+        ops = getattr(self, "ops", None)
+        if ops:
+            payload = await ops.kb.enrich(payload, "npc")
+        if s.automatic and ops:
+            response = await ops.router.request("npc", payload)
+            answer, note = s.render(response)
+            if s.active:
+                art = await self.pictures.npc(s, response) if self.pictures else {}
+                await publish(s, answer, art)
+                s.remember(lines, answer, note, Cost(0, 0))
+            return
         if s.model == FREE_MODEL:
             if not self.free:
                 raise Notice("무료 모델이 준비되지 않았어요.")
-            response = await self.free._request(payload)
+            response = (
+                await ops.router.request(
+                    "npc", payload, exact=FREE_MODEL, personal=True
+                )
+                if ops
+                else await self.free._request(payload)
+            )
             answer, note = s.render(response)
             if s.active:
                 art = await self.pictures.npc(s, response) if self.pictures else {}
@@ -495,7 +513,11 @@ class Engine:
         try:
             if not s.active:
                 return
-            r = await self.ai._request(payload)
+            r = (
+                await ops.router.request("npc", payload, exact=s.model, personal=True)
+                if ops
+                else await self.ai._request(payload)
+            )
             answer, note = s.render(r)
             if not s.active:
                 return
@@ -642,11 +664,27 @@ class Engine:
                         )
                         async with asyncio.timeout(110):
                             await self.turn(s, anchor, lines)
+                        if hasattr(self, "ops"):
+                            await self.ops.save_scene(s)
                         s.progress = "응답 전송 완료"
                 except Notice as exc:
                     s.progress = "요청 중단 · 직전 안내 확인"
                     # 유료 계정의 잔액이나 예상 결제액은 포럼에 표시하지 않는다.
                     notice = str(exc)
+                    if hasattr(self, "ops") and any(
+                        x in notice
+                        for x in (
+                            "API_KEY",
+                            "OpenAI",
+                            "OpenRouter",
+                            "모델 접근",
+                            "허용 목록",
+                            "응답 검증",
+                            "OPS_ALLOW_PAID",
+                        )
+                    ):
+                        await self.ops.warn(f"역극 <#{s.channel.id}> · {notice}")
+                        notice = "AI 응답을 완료하지 못했어요. 운영진에게 알렸어요."
                     if isinstance(exc, WalletNotice):
                         notice = "유료 응답을 진행할 수 없어요. 시작자가 /캐시 에서 확인해 주세요."
                     await self.warn(s, notice)
@@ -684,7 +722,7 @@ class Engine:
         except discord.HTTPException:
             pass
 
-    async def end(self, s, archive=None):
+    async def end(self, s, archive=None, *, shutdown=False):
         if not s.active:
             return "이미 종료한 장면이에요."
         s.active = False
@@ -695,7 +733,7 @@ class Engine:
             s.task.cancel()
             await asyncio.gather(s.task, return_exceptions=True)
         status = ""
-        if archive and s.record_channel and s.rid:
+        if archive and s.record_channel and s.rid and s.turns:
             from .event_ai import clean
 
             names = list(dict.fromkeys([*s.performed, *(a.name for a in s.cast)]))
@@ -728,6 +766,9 @@ class Engine:
             except Exception as exc:  # noqa: BLE001 - 기록 장애 시에도 장면 정리
                 log.warning("NPC 종료 기록 저장 실패 (%s)", type(exc).__name__)
                 status = "DB 연결 오류로 종료 기록을 저장하지 못했어요."
+        # 재배포 시에는 마지막으로 성공한 턴을 남긴다. /종료와 구분해야 한다.
+        if not shutdown and hasattr(self, "ops"):
+            await self.ops.forget(s)
         s.note = s.pinned = s.setting = ""
         s.recent.clear()
         s.participants.clear()
@@ -739,4 +780,6 @@ class Engine:
         return status
 
     async def close(self):
-        await asyncio.gather(*(self.end(s) for s in list(self.scenes.values())))
+        await asyncio.gather(
+            *(self.end(s, shutdown=True) for s in list(self.scenes.values()))
+        )

@@ -103,6 +103,8 @@ class Roleplay:
             )
 
     async def select_school(self, command, *, tier=None, question=None):
+        if hasattr(self, "ops"):
+            return await self.ops.school(command, tier=tier, question=question)
         kind = "review" if tier else "qa"
         heading = (
             f"**{tier} 검사** · 신청서 본문과 작성자 댓글을 전송해요. 결과는 이 글에 공개돼요."
@@ -169,7 +171,7 @@ class Roleplay:
         for name, description, callback in (
             (
                 "역극",
-                "이 글에서 NPC 역극 시작 · 무료 또는 유료 모델과 답변 분량을 버튼으로 고릅니다",
+                "이 글에서 NPC 역극 시작 · 서버 설정에 따라 자동 또는 직접 모델 선택",
                 self.start,
             ),
             (
@@ -178,7 +180,11 @@ class Roleplay:
                 self.revise,
             ),
             ("종료", "이 글의 NPC 역극과 대기 중인 응답을 종료합니다", self.end),
-            ("기억", "진행 중인 장면의 기억 노트를 보거나 고정 메모를 바꿉니다", self.memory),
+            (
+                "기억",
+                "진행 중인 장면의 기억 노트를 보거나 고정 메모를 바꿉니다",
+                self.memory,
+            ),
             ("요금", "모델별 캐시 단가와 사용 방법을 확인합니다", self.prices),
             (
                 "무료진단",
@@ -187,13 +193,21 @@ class Roleplay:
             ),
             ("캐시", "내 잔액·충전 주문·사용 내역을 확인합니다", self.wallet),
             ("충전", "내 계정에 유료 모델용 캐시를 충전합니다", self.order),
-            ("입금확인", "관리실 전용 · 은행 앱에서 입금 확인 후 충전을 승인합니다", self.approve),
+            (
+                "입금확인",
+                "관리실 전용 · 은행 앱에서 입금 확인 후 충전을 승인합니다",
+                self.approve,
+            ),
             (
                 "입금반환",
                 "관리실 전용 · 직접 전액 반환한 계좌 주문의 캐시를 회수합니다",
                 self.reverse,
             ),
-            ("운영비", "관리실 전용 · 역극 원가와 캐검·질문 운영비를 확인합니다", self.totals),
+            (
+                "운영비",
+                "관리실 전용 · 역극 원가와 캐검·질문 운영비를 확인합니다",
+                self.totals,
+            ),
         ):
             tree.command(name=name, description=description, guild=server)(callback)
         if self.pay:
@@ -272,6 +286,24 @@ class Roleplay:
                 button, model, cast, setting.strip(), group, length, batch, distinct
             )
 
+        if hasattr(self, "ops") and self.ops.router.auto("npc"):
+            await i.response.defer(thinking=True)
+            chosen = self.ops.router.default("npc")
+            self.ops.router.client("npc", chosen)
+            text = await self.begin(
+                i,
+                chosen if chosen in MODELS else FREE_MODEL,
+                cast,
+                setting.strip(),
+                group,
+                "중",
+                batch,
+                distinct,
+                automatic=True,
+            )
+            return await i.edit_original_response(
+                content=text, allowed_mentions=NO_PINGS
+            )
         view = Panel(self, i, "npc", heading, run, group=group)
         await i.response.send_message(
             view.text(), view=view, ephemeral=False, allowed_mentions=NO_PINGS
@@ -291,7 +323,18 @@ class Roleplay:
         if ch.id in self.opening or ch.id in self.engine.scenes:
             raise Notice("이 글에는 진행 중인 역극이 있어요. 먼저 /종료 해 주세요.")
 
-    async def begin(self, i, model, cast, setting, group, length, batch=None, distinct=False):
+    async def begin(
+        self,
+        i,
+        model,
+        cast,
+        setting,
+        group,
+        length,
+        batch=None,
+        distinct=False,
+        automatic=False,
+    ):
         self.check_forum(i)
         ch = i.channel
         if model not in self.clients:
@@ -301,7 +344,7 @@ class Roleplay:
             if self.event_archive and await self.event_archive.owner(ch.id):
                 raise Notice("이벤트에서 사용 중인 장소예요.")
             free = model == FREE_MODEL
-            if not free:
+            if not free and not automatic:
                 self.require_wallet()
                 if await wallet_call(self.db.balance(i.user.id)) <= 0:
                     raise WalletNotice(
@@ -318,7 +361,13 @@ class Roleplay:
                 else ""
             )
             place = self.opts.forums[ch.parent_id] or ch.parent.name
-            provider = "OpenRouter와 모델 제공사" if free else "OpenAI"
+            provider = (
+                "서버 지정 AI"
+                if automatic
+                else "OpenRouter와 모델 제공사"
+                if free
+                else "OpenAI"
+            )
             info = cast_summary(cast, batch, distinct)
             scope = (
                 "모든 참여자와 Tupperbox 등 웹훅의 새 지문에 답해요."
@@ -328,7 +377,12 @@ class Roleplay:
             posted = await ch.send(
                 f"**NPC 역극 시작** · #{rid}\n{info}\n{recording}"
                 f"{scope} 지문은 {provider}로 전송돼요. 제외할 글은 //로 시작하세요.\n"
-                f"시작자 <@{i.user.id}> · /기억 공개 · /역극수정 으로 변경 · /종료 로 끝내세요.",
+                + (
+                    "진행 설정과 기억은 재시작을 위해 종료 전까지 저장해요.\n"
+                    if self.event_archive
+                    else ""
+                )
+                + f"시작자 <@{i.user.id}> · /기억 공개 · /역극수정 으로 변경 · /종료 로 끝내세요.",
                 allowed_mentions=NO_PINGS,
             )
             start_id = posted.id if type(getattr(posted, "id", None)) is int else i.id
@@ -346,6 +400,7 @@ class Roleplay:
                 length=length,
                 rid=rid,
                 record_channel=record_channel,
+                automatic=automatic,
             )
             scene.track(posted)
             for ident in (
@@ -354,6 +409,8 @@ class Roleplay:
             ):
                 if type(ident) is int:
                     scene.bot_ids.add(ident)
+            if hasattr(self, "ops"):
+                await self.ops.save_scene(scene)
             self.engine.scenes[ch.id] = scene
             name = FREE_MODEL if free else MODELS[model]
             log.info(
@@ -361,7 +418,9 @@ class Roleplay:
                 name,
                 "전체" if group else "혼자",
             )
-            payment = "0 캐시" if free else "시작자 부담"
+            payment = (
+                "개인 차감 없음" if automatic else "0 캐시" if free else "시작자 부담"
+            )
             mode = interval(batch, distinct)
             return f"**{name} · 분량 {LENGTH_LABELS[length]} · {payment}**\n{mode} · NPC 답변은 세지 않아요. /역극수정 으로 바꿀 수 있어요."
         finally:
@@ -434,7 +493,7 @@ class Roleplay:
                 check_current()
                 if model not in self.clients or length not in LENGTH_LABELS:
                     raise Notice("사용 가능한 모델과 분량을 다시 골라 주세요.")
-                if model != FREE_MODEL:
+                if model != FREE_MODEL and not scene.automatic:
                     self.require_wallet()
                     if await wallet_call(self.db.balance(button.user.id)) <= 0:
                         raise WalletNotice(
@@ -450,6 +509,8 @@ class Roleplay:
                 scene.setting, scene.group = next_setting, group
                 scene.batch, scene.distinct = batch, distinct
                 scene.revision += 1
+                if hasattr(self, "ops"):
+                    await self.ops.save_scene(scene)
                 scene.progress = scene.progress_text()
                 self.engine.schedule(scene)
                 name = FREE_MODEL if model == FREE_MODEL else MODELS[model]
@@ -459,6 +520,12 @@ class Roleplay:
                     f"{cast_summary(cast, batch, distinct)}\n{scope} · {status} · {pending}"
                 )
 
+        if scene.automatic:
+            await i.response.defer(thinking=True)
+            text = await apply(i, scene.model, scene.length)
+            return await i.edit_original_response(
+                content=text, allowed_mentions=NO_PINGS
+            )
         view = Panel(self, i, "npc", heading, apply, group=group, editing=scene)
         await i.response.send_message(
             view.text(), view=view, ephemeral=False, allowed_mentions=NO_PINGS
@@ -483,6 +550,8 @@ class Roleplay:
         s = self.scene(i)
         if note is not None:
             s.pinned = "" if note.strip() == "삭제" else note.strip()
+            if hasattr(self, "ops"):
+                await self.ops.save_scene(s)
         await i.response.send_message(
             f"**고정 메모**\n{plain(s.pinned, 660) or '없음'}\n\n**자동 기억**\n{plain(s.note, 660) or '첫 답변 후 기록해요.'}\n"
             f"\n응답 {s.turns}회 · 분량 {LENGTH_LABELS[s.length]}"
@@ -494,7 +563,10 @@ class Roleplay:
 
     async def prices(self, i: discord.Interaction):
         self.check(i)
-        lines = ["**모델별 요금 · 검사 / 질문 / NPC**"]
+        lines = [
+            "**직접 선택 역극 요금**",
+            "검사와 질문은 서버 지정 모델로 즉시 처리되며 개인 차감이 없어요.",
+        ]
         if self.free:
             lines.append(f"{FREE_MODEL} · 0 캐시 · 혼잡하면 다른 무료 모델로 자동 전환해요.")
         if not self.db or not self.cfg.api_key:
@@ -510,7 +582,7 @@ class Roleplay:
             )
             if self.opts.sponsor:
                 lines.append(
-                    f"{MODELS[self.opts.sponsor]} 검사·질문은 운영자가 부담해요. NPC는 유료예요."
+                    f"{MODELS[self.opts.sponsor]} 검사·질문은 운영자가 부담해요."
                 )
         await i.response.send_message("\n".join(lines), ephemeral=False, allowed_mentions=NO_PINGS)
 
@@ -675,12 +747,13 @@ class Roleplay:
         await i.response.defer(ephemeral=True, thinking=True)
         t = await self.db.totals()
         event_cost = t.get("event", 0)
-        left = t["support"] - t["qa"] - t["review"] - event_cost
+        other = t.get("operations", 0)
+        left = t["support"] - t["qa"] - t["review"] - event_cost - other
         flag = "보호 중" if self.opts.wallet_lock else "Render에 등록 권장"
         await i.edit_original_response(
             content=f"**기록 시작부터 누적한 예상 운영비**\n"
             f"역극 원가 {cash(t['npc'])} · 유료 검사·질문 원가 {cash(t['paid_help'])}\n전체 가산분 {cash(t['support'])}\n"
-            f"운영자 지원 검사 {cash(t['review'])} · 질문 {cash(t['qa'])} · 이벤트 {cash(event_cost)} · 차액 {cash(left)}\n"
+            f"운영자 지원 검사 {cash(t['review'])} · 질문 {cash(t['qa'])} · 이벤트 {cash(event_cost)} · 기타 운영 {cash(other)} · 차액 {cash(left)}\n"
             f"가격 미확인 {t['unknown']}건 · 결제 수수료, 세금, 실패 호출 등은 별도예요."
             + f"\n지갑 보호 코드 WALLET_LOCK_ID · {flag}\n{self.db.lock_id}"
             + (

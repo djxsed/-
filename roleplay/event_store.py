@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 import json
 import logging
 import secrets
@@ -101,6 +102,16 @@ class Event:
     output_tokens: int = 0
     # 작성 도중 재시작해도 마지막 저장분을 유지하고 승인 버튼을 숨긴다.
     composing: bool = False
+    capacity: int = 0
+    conditions: str = ""
+    place_label: str = ""
+    reward: str = ""
+    method: str = ""
+    participants: list[int] = field(default_factory=list)
+    checked: list[int] = field(default_factory=list)
+    migrated: bool = False
+    panel_id: int = 0
+    checks: int = 0
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)
@@ -241,6 +252,18 @@ class Archive:
         async with self.db.tx() as c:
             await c.execute("SELECT pg_advisory_xact_lock(461323481)")
             await c.execute(DDL)
+            await c.fetchval(
+                "SELECT set_config('academy.install_guild',$1,true)", str(self.guild)
+            )
+            await c.execute(
+                (
+                    Path(__file__).resolve().parents[1] / "operations" / "schema.sql"
+                ).read_text(encoding="utf8")
+            )
+            await c.execute(
+                "INSERT INTO academy_events.ops(guild) VALUES($1) ON CONFLICT DO NOTHING",
+                self.guild,
+            )
             await c.execute(
                 "INSERT INTO academy_events.automation(guild) VALUES($1) ON CONFLICT DO NOTHING",
                 self.guild,
@@ -418,7 +441,7 @@ class Archive:
 
     async def active(self):
         rows = await self.db.pool.fetch(
-            """SELECT body FROM academy_events.runs
+            """SELECT body FROM academy_events.work_items
             WHERE guild=$1 AND (state NOT IN ('closed','rejected') OR coalesce(body->>'announce','')<>'') ORDER BY eid DESC""",
             self.guild,
         )
@@ -427,7 +450,7 @@ class Archive:
     async def recent_titles(self):
         rows = await self.db.pool.fetch(
             """SELECT body->>'title' AS title FROM academy_events.runs
-               WHERE guild=$1 ORDER BY eid DESC LIMIT 12""",
+               WHERE guild=$1 AND state IN ('live','waiting','finishing','closed') ORDER BY eid DESC LIMIT 12""",
             self.guild,
         )
         return [r["title"] for r in rows]
@@ -435,7 +458,7 @@ class Archive:
     async def due(self):
         rows = await self.db.pool.fetch(
             # 양수는 진행할 이벤트, -1은 보낼 요약이다. 대기 중에는 추가 DB 왕복이 없다.
-            """(SELECT eid FROM academy_events.runs
+            """(SELECT eid FROM academy_events.work_items
                  WHERE guild=$1 AND wake <= $2 AND lease <= $2 ORDER BY wake LIMIT 20)
                UNION ALL SELECT -1::bigint WHERE EXISTS (
                    SELECT FROM academy_events.episodes
@@ -528,7 +551,7 @@ class Archive:
     async def choices(self, prefix, completed):
         return await self.db.pool.fetch(
             """SELECT eid, state, left(body->>'title', 80) AS title
-               FROM academy_events.runs WHERE guild=$1 AND starts_with(eid::text,$2)
+               FROM academy_events.work_items WHERE guild=$1 AND starts_with(eid::text,$2)
                AND (NOT $3::boolean OR state IN ('closed','rejected'))
                ORDER BY (state NOT IN ('closed','rejected')) DESC, eid DESC LIMIT 25""",
             self.guild,
@@ -540,7 +563,7 @@ class Archive:
         return await self.db.pool.fetch(
             """SELECT r.eid,r.state,r.body->>'title' AS title,r.body->>'episode' AS episode,
                       ARRAY(SELECT jsonb_object_keys(r.body->'cast')) AS names
-               FROM academy_events.runs r
+               FROM academy_events.work_items r
                WHERE r.guild=$1 AND ($2::text IS NULL OR r.state=$2)
                AND ($3='' OR strpos(lower(r.body->>'title'),lower($3))>0
                        OR EXISTS (SELECT 1 FROM jsonb_object_keys(r.body->'cast') n
@@ -560,7 +583,7 @@ class Archive:
                    COALESCE(p.title,r.body->>'title') AS title,
                    COALESCE(p.kind,r.body->>'kind') AS kind, p.names IS NULL AS legacy,
                    COALESCE(p.names,ARRAY(SELECT jsonb_object_keys(r.body->'cast'))) AS names
-                 FROM academy_events.episodes p LEFT JOIN academy_events.runs r USING(guild,eid)
+                 FROM academy_events.episodes p LEFT JOIN academy_events.work_items r USING(guild,eid)
                  WHERE p.guild=$1 AND ($2::bigint IS NULL OR p.eid=$2)
                    AND ($3::int IS NULL OR p.episode=$3)
                    AND ($4::bigint[] IS NULL OR (p.message<>0 AND p.channel=ANY($4)))
@@ -577,45 +600,18 @@ class Archive:
         )
 
     async def delete_event(self, eid):
-        async with self.db.tx() as c:
-            row = await c.fetchrow(
-                """SELECT state,lease,body->>'announce' AS announcement
-                   FROM academy_events.runs WHERE guild=$1 AND eid=$2 FOR UPDATE""",
-                self.guild,
-                eid,
-            )
-            if not row or row["state"] not in ("closed", "rejected"):
-                raise Notice(
-                    "완결 확정 또는 취소·반려가 끝난 이벤트만 삭제할 수 있어요. 다음 화 대기 중인 기록은 보호돼요."
-                )
-            if row["announcement"] or row["lease"] > now():
-                raise Notice(
-                    "종료 안내 처리 중이에요. 작업이 끝난 뒤 다시 시도해 주세요."
-                )
-            episodes = await c.fetch(
-                "SELECT lease FROM academy_events.episodes WHERE guild=$1 AND eid=$2 FOR UPDATE",
-                self.guild,
-                eid,
-            )
-            if any(p["lease"] > now() for p in episodes):
-                raise Notice(
-                    "요약을 보내는 중이에요. 전송이 끝나면 다시 시도해 주세요."
-                )
-            for table in ("thread_claims", "episodes", "runs"):
-                await c.execute(
-                    f"DELETE FROM academy_events.{table} WHERE guild=$1 AND eid=$2",
-                    self.guild,
-                    eid,
-                )
-            return len(episodes)
+        raise Notice(
+            "기록 삭제는 사전 요약과 보관 절차가 필요해요. /운영 기록삭제 를 이용하세요."
+        )
 
     async def create(self, e):
         async with self.db.tx() as c:
             e.eid = await c.fetchval(
                 "SELECT nextval('academy_events.runs_eid_seq'::regclass)"
             )
+            table = "drafts" if e.state == "draft" and not e.rooms else "runs"
             await c.execute(
-                """INSERT INTO academy_events.runs(guild,eid,body,state,wake)
+                f"""INSERT INTO academy_events.{table}(guild,eid,body,state,wake)
                 VALUES($1,$2,$3,$4,$5)""",
                 self.guild,
                 e.eid,
@@ -629,7 +625,7 @@ class Archive:
 
     async def get(self, eid):
         body = await self.db.pool.fetchval(
-            "SELECT body FROM academy_events.runs WHERE guild=$1 AND eid=$2",
+            "SELECT body FROM academy_events.work_items WHERE guild=$1 AND eid=$2",
             self.guild,
             eid,
         )
@@ -641,14 +637,17 @@ class Archive:
     async def claim(self, eid):
         # API를 기다리는 동안 DB 연결을 점유하지 않는다. 재배포 중 중복 실행 방지.
         key = secrets.token_hex(12)
-        raw = await self.db.pool.fetchval(
-            """UPDATE academy_events.runs SET token=$3,lease=$4+300
-            WHERE guild=$1 AND eid=$2 AND lease <= $4 RETURNING body""",
-            self.guild,
-            eid,
-            key,
-            now(),
-        )
+        for table in ("runs", "drafts"):
+            raw = await self.db.pool.fetchval(
+                f"""UPDATE academy_events.{table} SET token=$3,lease=$4+300
+                WHERE guild=$1 AND eid=$2 AND lease <= $4 RETURNING body""",
+                self.guild,
+                eid,
+                key,
+                now(),
+            )
+            if raw:
+                break
         if not raw:
             raise Notice(
                 "이벤트 처리 중이거나 없는 번호예요. 잠시 뒤 다시 시도해 주세요."
@@ -660,7 +659,7 @@ class Archive:
                 await asyncio.sleep(60)
                 try:
                     ok = await self.db.pool.fetchval(
-                        """UPDATE academy_events.runs SET lease=$4
+                        f"""UPDATE academy_events.{table} SET lease=$4
                         WHERE guild=$1 AND eid=$2 AND token=$3 RETURNING eid""",
                         self.guild,
                         eid,
@@ -680,13 +679,16 @@ class Archive:
             synced = None
 
             async def save(*, summary=False):
-                nonlocal synced
+                nonlocal synced, table
+                promote = table == "drafts" and (
+                    e.state not in ("draft", "rejected") or bool(e.rooms)
+                )
                 claim_ids = (
                     tuple(r.thread for r in e.rooms) if e.holds_threads() else ()
                 )
                 async with self.db.tx() as c:
                     ok = await c.fetchval(
-                        """UPDATE academy_events.runs SET body=$4,state=$5,wake=$6,lease=$7
+                        f"""UPDATE academy_events.{table} SET body=$4,state=$5,wake=$6,lease=$7
                         WHERE guild=$1 AND eid=$2 AND token=$3 RETURNING eid""",
                         self.guild,
                         eid,
@@ -700,9 +702,18 @@ class Archive:
                         raise Notice(
                             "다른 작업이 이벤트를 인계했어요. 현황을 다시 확인해 주세요."
                         )
+                    if promote:
+                        await c.execute(
+                            """WITH promoted AS (DELETE FROM academy_events.drafts
+                            WHERE guild=$1 AND eid=$2 AND token=$3 RETURNING *)
+                            INSERT INTO academy_events.runs SELECT * FROM promoted""",
+                            self.guild,
+                            eid,
+                            key,
+                        )
                     if synced != claim_ids:
                         await self._rooms(c, e)
-                    if summary:
+                    if summary and any(r.turns for r in e.rooms):
                         await c.execute(
                             """INSERT INTO academy_events.episodes
                                (guild,eid,episode,summary,kind,title,names,guests,public_text,notes,channel,next_try)
@@ -734,6 +745,8 @@ class Archive:
                             ),
                         )
 
+                if promote:
+                    table = "runs"
                 synced = claim_ids
 
             yield e, save
@@ -741,7 +754,7 @@ class Archive:
             renewal.cancel()
             await asyncio.gather(renewal, return_exceptions=True)
             await self.db.pool.execute(
-                """UPDATE academy_events.runs SET token=NULL,lease=0
+                f"""UPDATE academy_events.{table} SET token=NULL,lease=0
                 WHERE guild=$1 AND eid=$2 AND token=$3""",
                 self.guild,
                 eid,

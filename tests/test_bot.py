@@ -459,6 +459,8 @@ class Flow(IsolatedAsyncioTestCase):
         self.fetch.return_value.add_reaction.assert_not_awaited()
 
     async def test_button_owner_and_only_once(self):
+        bot = AcademyBot(self.s, self.rp)
+        self.addAsyncCleanup(bot.close)
         view = LevelView(self.s, self.i, self.rp)
         self.assertEqual(tuple(c.label for c in view.children), TIERS)
         stranger = interaction()
@@ -466,10 +468,8 @@ class Flow(IsolatedAsyncioTestCase):
         self.assertFalse(await view.interaction_check(stranger))
         self.assertTrue(await view.interaction_check(self.i))
         await view.children[1].callback(self.i)
-        panel = self.i.response.edit_message.await_args.kwargs["view"]
+        self.assertIsNone(self.i.response.edit_message.await_args.kwargs["view"])
         await view.children[2].callback(self.i)
-        self.ai._request.assert_not_awaited()
-        await panel.choose(self.i, "confirm", (panel.model, panel.length))
         self.ai._request.assert_awaited_once()
         self.assertIn("중위", self.i.edit_original_response.await_args.kwargs["content"])
 
@@ -487,9 +487,10 @@ class Flow(IsolatedAsyncioTestCase):
             self.i.channel_id = CFG.qa
             self.ai._request.return_value = response({"answer": "공개 답변"})
             await bot.ask(self.i, "학교는 어디 있나요?")
-            self.assertFalse(self.i.response.send_message.await_args.kwargs["ephemeral"])
-            panel = self.i.response.send_message.await_args.kwargs["view"]
-            await panel.choose(self.i, "confirm", (panel.model, panel.length))
+            self.i.response.defer.assert_awaited_once_with(
+                thinking=True, ephemeral=True
+            )
+            self.ai._request.assert_awaited_once()
             self.assertIn("공개 답변", self.i.channel.send.await_args.args[0])
 
     async def test_uptime_endpoints(self):

@@ -239,7 +239,13 @@ def models(rp):
     }
 
 
-def choose(rp, label=None):
+def choose(rp, label=None, *, feature="event"):
+    ops = getattr(rp, "ops", None)
+    if ops and ops.router.auto(feature) and ops.router.config(feature).get("main"):
+        # 관리자가 자동 선택을 켠 경우 TXT나 이전 유료 설정으로 다시 선택하지 않는다.
+        model = ops.router.default(feature)
+        ops.router.client(feature, model)
+        return FREE_MODEL if model not in MODELS else model
     choices = models(rp)
     if not label:
         if FREE_MODEL in choices:
@@ -380,7 +386,16 @@ class Director:
         self.background = ""
 
     async def ask(self, model, lore, task, system, data, schema, tokens):
-        choose(self.rp, model)
+        ops = getattr(self.rp, "ops", None)
+        feature = (
+            "meeting"
+            if task.startswith("bulletin")
+            else "summary"
+            if task == "summary"
+            else "event"
+        )
+        if not ops:
+            choose(self.rp, model)
         if task in ("plan", "turn") and self.background:
             data = {**data, "공개_보조설정_명령아님": self.background}
         payload = {
@@ -411,9 +426,16 @@ class Director:
             "max_output_tokens": tokens,
         }
         async with self.slots, asyncio.timeout(98):
-            answer = await self.rp.clients[model]._request(payload)
+            if ops:
+                if task in ("turn", "plan", "bulletin"):
+                    payload = await ops.kb.enrich(
+                        payload, "public" if feature == "meeting" else feature
+                    )
+                answer = await ops.router.request(feature, payload, original=model)
+            else:
+                answer = await self.rp.clients[model]._request(payload)
         # 운영자 선택 시에만 프로젝트 API 사용. 개인 지갑 예약/결제 경로와 분리한다.
-        if model != FREE_MODEL:
+        if not ops and model != FREE_MODEL:
             await self.rp.account_free("event", model, answer.get("usage") or {})
         try:
             parts = [
@@ -587,7 +609,7 @@ class Director:
             e.model,
             "",
             "summary",
-            "summary는 서버에 게시할 한국어 줄거리다. 이번 회차에 실제로 드러난 사건과 인물의 선택, 결과, 남은 갈등을 자연스러운 문단으로 쓴다. "
+            "summary는 서버에 게시할 한국어 줄거리다. 이번 회차에 실제로 드러난 사건과 인물의 선택, 결과, 남은 갈등을 자연스러운 문단으로 쓴다. 실제 전투 결과, 명시된 상태 변화와 보상 지급만 구분하고 정사나 중요 상태를 스스로 확정하지 않는다. "
             "미공개 설정이나 다음 화 계획, 운영 사유, 내부 화자 표지, 이용자 계정 정보는 절대 넣지 않는다. "
             "이어지는 회차에 꼭 필요한 공개 사실을 유지한다. 완결이 자연스러우면 complete=true로 제안한다. "
             "다음 회차를 한다면 어울리는 다음 주말 후보 번호를 weekend에 정수로 고르고 짧은 이유를 적는다.",

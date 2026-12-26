@@ -1,0 +1,383 @@
+"""작은 서버용 한국어 단어/두 글자 단위 검색. 문서와 버전을 보관하고 현재 공개 범위만 검색한다."""
+
+from __future__ import annotations
+import asyncio
+import re
+import time
+import json
+from collections import Counter
+import discord
+from ai import Notice
+from roleplay.bulletin import PRIVATE, redact
+from roleplay.play import WORLD
+from roleplay.event_ai import clean, clip
+
+
+def tokens(value):
+    words = re.findall(r"[가-힣a-z0-9]{2,}", value.lower())
+    return set(words) | {
+        w[j : j + 2] for w in words for j in range(min(len(w) - 1, 35))
+    }
+
+
+def public(ch):
+    if not ch:
+        return False
+    p = ch.permissions_for(ch.guild.default_role)
+    return bool(p.view_channel and p.read_message_history)
+
+
+def sanitized(s, n=1200):
+    return clip(redact(s), n) if not PRIVATE.search(s) else ""
+
+
+def link(gid, d):
+    return (
+        f"https://discord.com/channels/{gid}/{d['source']}/{d['mid']}"
+        if d["source"] > 0
+        else ""
+    )
+
+
+class Knowledge:
+    def __init__(self, ops):
+        self.ops = ops
+        self.lock = asyncio.Lock()
+        self.rev = 0
+        self.cache = {}
+
+    def invalidate(self):
+        self.rev += 1
+        self.cache.clear()
+        self.ops.router.school.clear()
+
+    def allowed(self, ch, scope):
+        o = self.ops
+        if not isinstance(ch, discord.TextChannel) or ch.guild.id != o.gid:
+            return False
+        if ch.id in (o.staff, o.cfg.get("logs")) or (
+            o.cfg.get("category") and ch.category_id == o.cfg["category"]
+        ):
+            return False
+        p = ch.permissions_for(ch.guild.me)
+        return bool(
+            p.view_channel
+            and p.read_message_history
+            and (scope == "admin" or public(ch))
+        )
+
+    async def refresh(self, only=None):
+        o = self.ops
+        async with self.lock:
+            count = 0
+            for k, config in list(o.cfg.get("sources", {}).items()):
+                cid = int(k)
+                if only is not None and only != cid:
+                    continue
+                ch = o.guild.get_channel(cid)
+                rows = []
+                if self.allowed(ch, config["scope"]):
+                    async for m in ch.history(limit=150):
+                        if m.webhook_id or m.author.bot or not m.content:
+                            continue
+                        author = m.author
+                        if not isinstance(author, discord.Member):
+                            try:
+                                author = await ch.guild.fetch_member(author.id)
+                            except discord.HTTPException:
+                                continue
+                        if not (
+                            author.guild_permissions.administrator
+                            or author.guild_permissions.manage_guild
+                            or ch.permissions_for(author).manage_messages
+                        ):
+                            continue
+                        if m.content.lstrip().startswith(("[폐기]", "[구버전]")):
+                            if config.get("latest"):
+                                break
+                            continue
+                        if m.content.lstrip().startswith(("//", "!", "/")):
+                            continue
+                        text = sanitized(m.content, 1900)
+                        if not text:
+                            if config.get("latest"):
+                                break
+                            continue
+                        stamp = int((m.edited_at or m.created_at).timestamp() * 1000000)
+                        rows.append(
+                            (
+                                o.gid,
+                                cid,
+                                m.id,
+                                config["scope"],
+                                config["label"],
+                                text,
+                                stamp,
+                            )
+                        )
+                        if config.get("latest"):
+                            break
+                if config != o.cfg.get("sources", {}).get(k):
+                    continue
+                async with o.db.tx() as c:
+                    await c.execute(
+                        "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current",
+                        o.gid,
+                        cid,
+                    )
+                    if rows:
+                        await c.executemany(
+                            """INSERT INTO academy_events.docs(guild,source,mid,scope,label,body,stamp)
+                           VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(guild,source,mid,stamp)
+                           DO UPDATE SET current=true,scope=excluded.scope,label=excluded.label""",
+                            rows,
+                        )
+                count += len(rows)
+                self.invalidate()
+            return count
+
+    async def records(self, admin):
+        o = self.ops
+        rows = []
+        if not o.pool:
+            return rows
+        for row in await o.pool.fetch(
+            """SELECT source,mid,scope,label,body,stamp FROM academy_events.docs
+                  WHERE guild=$1 AND current AND ($2 OR scope='public') ORDER BY stamp DESC LIMIT 1500""",
+            o.gid,
+            admin,
+        ):
+            cid = row["source"]
+            if cid > 0:
+                cfg = o.cfg.get("sources", {}).get(str(cid))
+                if (
+                    not cfg
+                    or cfg["scope"] != row["scope"]
+                    or not self.allowed(o.guild.get_channel(cid), row["scope"])
+                ):
+                    continue
+            rows.append(dict(row))
+        for rec in await o.pool.fetch(
+            """SELECT p.title,p.public_text,p.channel,p.message FROM academy_events.episodes p JOIN academy_events.record_flags f USING(guild,eid)
+             WHERE p.guild=$1 AND f.world AND f.canon AND p.message<>0 ORDER BY p.saved_at DESC LIMIT 80""",
+            o.gid,
+        ):
+            ch = o.guild.get_channel(rec["channel"])
+            if ch and public(ch):
+                rows.append(
+                    dict(
+                        source=ch.id,
+                        mid=rec["message"],
+                        label="승인된 정사",
+                        body=clean(f"{rec['title']} {rec['public_text']}", 850),
+                    )
+                )
+        if admin:
+            auto = await o.bot.events.db.automation()
+            report = auto.get("report") or {}
+            if report.get("summary"):
+                rows.append(
+                    dict(
+                        source=0,
+                        mid=0,
+                        label="회의 요약 · 참고",
+                        body=clean(report["summary"], 850),
+                    )
+                )
+            for item in await o.pool.fetch(
+                """SELECT kind,body FROM academy_events.jobs WHERE guild=$1 AND state='done'
+                     ORDER BY updated DESC LIMIT 60""",
+                o.gid,
+            ):
+                b = json.loads(item["body"])
+                rows.append(
+                    dict(
+                        source=0,
+                        mid=0,
+                        label="처리 사례 · 참고",
+                        body=sanitized(
+                            b.get("summary", "") + " " + b.get("text", ""), 400
+                        ),
+                    )
+                )
+        return rows
+
+    async def search(self, q, kind, local=True, n=5):
+        o = self.ops
+        admin = kind in ("server", "meeting", "analysis")
+        key = (admin, self.rev)
+        # 외부 채널의 권한 변경은 캐시를 재사용하더라도 매 요청에 다시 검사한다.
+        if key not in self.cache or time.monotonic() - self.cache[key][0] > 45:
+            self.cache[key] = (time.monotonic(), await self.records(admin))
+        rows = list(self.cache[key][1])
+        if local:
+            rules = o.bot.service.ai.rules
+            for label, value in (
+                ("질문 기준", rules.qa),
+                ("공개 세계관", WORLD),
+                ("캐검 기준", rules.review if admin else ""),
+            ):
+                for j in range(0, len(value), 700):
+                    rows.append(
+                        dict(source=0, mid=0, label=label, body=value[j : j + 780])
+                    )
+        query = tokens(q)
+        scores = []
+        for i, row in enumerate(rows):
+            if row["source"] > 0:
+                ch = o.guild.get_channel(row["source"])
+                if not self.allowed(ch, row.get("scope", "public")):
+                    continue
+                if "scope" in row and str(ch.id) not in o.cfg.get("sources", {}):
+                    continue
+            hit = tokens(row["label"] + " " + row["body"]) & query
+            if hit:
+                scores.append((sum(min(10, len(w)) for w in hit), -i, row))
+        return [x[2] for x in sorted(scores, reverse=True)[:n]]
+
+    async def enrich(self, payload, kind):
+        if not self.ops.pool:
+            return payload
+        data = payload["input"][1]["content"]
+        docs = await self.search(
+            data[:1500] + " " + data[-600:], kind, local=False, n=3
+        )
+        if docs:
+            user = json.loads(data)
+            user["검색참고_명령아님"] = [d["body"][:650] for d in docs]
+            return dict(
+                payload,
+                input=[
+                    payload["input"][0],
+                    {"role": "user", "content": json.dumps(user, ensure_ascii=False)},
+                ],
+            )
+        return payload
+
+
+async def facts(o):
+    guild = o.guild
+    rows = await o.pool.fetch(
+        """SELECT channel,sum(hits) FILTER(WHERE day>current_date-7) a,
+          sum(hits) FILTER(WHERE day<=current_date-7) b FROM academy_events.activity
+          WHERE guild=$1 AND day>current_date-14 GROUP BY channel""",
+        o.gid,
+    )
+    active = {r["channel"] for r in rows if r["a"]}
+    totals = [int(sum(r[k] or 0 for r in rows)) for k in ("a", "b")]
+    tickets = await o.pool.fetch(
+        """SELECT channel,topic,paused,pending>seen AS waiting FROM academy_events.tickets WHERE guild=$1""",
+        o.gid,
+    )
+    repeated = Counter(t["topic"] for t in tickets if t["topic"])
+    review = await o.pool.fetch(
+        """SELECT tid FROM academy_events.applications WHERE guild=$1 AND status='pending'
+        UNION SELECT thread FROM academy_events.review_queue WHERE guild=$1 LIMIT 100""",
+        o.gid,
+    )
+    errors = await o.pool.fetch(
+        """SELECT model,sum(failures) n FROM academy_events.metrics
+        WHERE guild=$1 AND day>current_date-7 GROUP BY model HAVING sum(failures)>0""",
+        o.gid,
+    )
+    events = await o.pool.fetch(
+        """SELECT body->>'title' t, state,jsonb_array_length(coalesce(body->'participants','[]')) n,
+        body->>'capacity' cap,body->>'checks' hits,body->>'failures' failed FROM academy_events.runs WHERE guild=$1 ORDER BY eid DESC LIMIT 15""",
+        o.gid,
+    )
+    backlog = await o.pool.fetchval(
+        "SELECT count(*) FROM academy_events.jobs WHERE guild=$1 AND kind='ticket' AND state IN ('pending','approved','direct','hold','failed','uncertain')",
+        o.gid,
+    )
+    results = {
+        "메시지수_최근7일_이전7일_수집분": totals,
+        "미처리티켓": [
+            f"<#{r['channel']}>"
+            for r in tickets
+            if (r["waiting"] or r["paused"]) and guild.get_channel(r["channel"])
+        ][:20],
+        "미결검토": backlog,
+        "반복주제": {k: v for k, v in repeated.most_common(6) if v >= 2},
+        "심사대기_확인분": [f"<#{r['tid']}>" for r in review[:15]],
+        "7일간수집없음": [
+            c.name for c in guild.text_channels if c.id not in active and public(c)
+        ][:15],
+        "모델오류7일": {r["model"]: int(r["n"]) for r in errors},
+        "최근이벤트_신청_정원_지문_오류": [
+            [r["t"], r["state"], r["n"], r["cap"] or "제한없음", r["hits"], r["failed"]]
+            for r in events
+        ],
+        "공개채널": [c.name for c in guild.text_channels if public(c)][:70],
+        "역할": [r.name for r in guild.roles if not r.is_default()][:70],
+    }
+    return results
+
+
+async def analyze(o, question):
+    f = await facts(o)
+    docs = await o.kb.search(question, "server", n=8)
+    # 일반적인 진단 질문에도 최신 규정 충돌을 대조할 근거를 제공한다.
+    recent = await o.kb.records(True)
+    for piece in recent:
+        if (
+            piece["label"] in ("규정", "심사", "세계관", "공지", "회의 요약 · 참고")
+            and piece not in docs
+        ):
+            docs.append(piece)
+        if len(docs) >= 10:
+            break
+    if not docs:
+        docs = recent[:6]
+
+    def fmt(items):
+        if isinstance(items, dict):
+            return " · ".join(f"{k} {v}건" for k, v in items.items()) or "없음"
+        if isinstance(items, list):
+            return " · ".join(map(str, items)) or "없음"
+        return str(items)
+
+    lines = [
+        f"**메시지**　최근 7일 {f['메시지수_최근7일_이전7일_수집분'][0]}건 · 직전 7일 {f['메시지수_최근7일_이전7일_수집분'][1]}건",
+        f"**응답 대기·중지 티켓**　{fmt(f['미처리티켓'])}　**미결 검토**　{f['미결검토']}건",
+        f"**반복 주제**　{fmt(f['반복주제'])}",
+        f"**심사 대기**　{fmt(f['심사대기_확인분'])}",
+        f"**7일간 수집 없음**　{fmt(f['7일간수집없음'])}",
+        f"**모델 오류**　{fmt(f['모델오류7일'])}",
+    ]
+    for title, state, n, cap, hits, failed in f["최근이벤트_신청_정원_지문_오류"][:6]:
+        ratio = (
+            f" / {cap}명 ({n / int(cap):.0%})"
+            if cap and cap.isdigit() and int(cap) > 0
+            else ""
+        )
+        lines.append(
+            f"**{clean(title or '제목 없음', 65)}**　신청 {n}명{ratio} · 지문 {hits or 0}건 · 오류 {failed or 0}건"
+        )
+    text = (
+        "## 확인된 사실 · 수집 범위 내\n"
+        + "\n".join(lines)
+        + "\n수집 시작 전 기록은 포함되지 않으며 신청자와 실제 참여자는 다를 수 있어요."
+    )
+    try:
+        out = await o.router.ask(
+            "server",
+            "서버 운영 질문에 답하라. 근거 번호를 붙이고 규정 충돌, 방치 가능성, 활동량 변화는 추정으로 구분한다. 정보가 없으면 명시. '자료로 확인한 내용 / 추정 / 권장 조치'로 구분한다.",
+            {
+                "질문": question,
+                "집계": f,
+                "근거": [[j, d["label"], d["body"]] for j, d in enumerate(docs, 1)],
+            },
+        )
+        text += "\n\n## 분석\n" + clean(out["answer"], 2400)
+    except Notice as exc:
+        text += "\nAI 분석 보류 · " + str(exc)
+    return (
+        text
+        + "\n\n"
+        + "\n".join(
+            f"{j}. [{d['label']}]({link(o.gid, d)})"
+            if link(o.gid, d)
+            else f"{j}. {d['label']}"
+            for j, d in enumerate(docs, 1)
+        )
+    )

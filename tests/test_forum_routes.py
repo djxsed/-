@@ -184,9 +184,13 @@ class MultiForum(EventCase):
         self.assertEqual(e.rooms[0].anchor, e.signup)
         self.assertIn(
             school.messages[e.signup].jump_url,
-            self.news.messages[e.recruitment].content,
+            [
+                getattr(btn, "url", None)
+                for btn in self.news.messages[e.recruitment].kw["view"].children
+            ],
         )
-        school.messages[e.signup].add_reaction.assert_awaited_once_with("✅")
+        school.messages[e.signup].add_reaction.assert_not_awaited()
+        self.news.messages[e.recruitment].add_reaction.assert_awaited_once_with("✅")
         self.forum.create_thread.assert_not_awaited()
         self.t = START
         self.rp.free._request.side_effect = lambda p: result(
@@ -708,6 +712,10 @@ class MultiForum(EventCase):
             ],
         )
         async with self.db.db.tx() as c:
+            await c.execute(
+                "WITH m AS (DELETE FROM academy_events.drafts WHERE eid=$1 RETURNING *) INSERT INTO academy_events.runs SELECT * FROM m",
+                e.eid,
+            )
             await c.execute(
                 "UPDATE academy_events.runs SET body=$2,state='scheduled' WHERE eid=$1",
                 e.eid,
