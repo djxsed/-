@@ -512,10 +512,9 @@ class Bulletins:
         row = await self.db.automation()
         cfg = {**self.defaults, **row["bulletin"]}
         router = self.events.bot.ops.router
-        reader = (
-            " → ".join(mid.split("/")[1].split(":")[0] for mid in router.readers())
-            or "생략"
-        )
+        from operations.ui import reader_text
+
+        reader = reader_text(self.events.bot.ops)
         ideas = self.events.api.guild.get_channel(cfg["ideas"])
         guild = self.events.api.guild
         idea_id = (
@@ -562,7 +561,7 @@ class Bulletins:
         수집방식="자동선별은 운영 키워드 포함 · 표시만은 [안건] 등 지정 표시가 붙은 줄만 사용",
         변경시에만="기본 켜짐 · 끄면 같은 자료라도 매번 새로 작성",
         역극반영="관리자가 [공개설정]으로 표시한 줄만 일반 역극·이벤트의 공개 배경에 추가",
-        모델="기본 무료 · 유료는 EVENT_ALLOW_PAID=1 필요, 운영자 API 비용 발생",
+        모델="기본 무료 · 유료 선택 시 운영자 API 비용 발생",
     )
     async def setup(
         self,

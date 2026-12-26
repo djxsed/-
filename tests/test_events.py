@@ -162,8 +162,7 @@ class Unit(IsolatedAsyncioTestCase):
     async def test_model_boundary(self):
         rp = rp_for(AsyncMock())
         with patch.dict(os.environ, {"EVENT_ALLOW_PAID": "0"}):
-            with self.assertRaises(Notice):
-                choose(rp, "하위")
+            self.assertEqual(choose(rp, "하위"), "gpt-6-luna")
             self.assertEqual(choose(rp, "무료"), FREE_MODEL)
         self.assertFalse(rp.db.mock_calls)
 
@@ -277,7 +276,6 @@ class EventCase(IsolatedAsyncioTestCase):
         self.t = START - 600
         for mod in ("event_store", "event_engine", "events"):
             self.stack.enter_context(patch("roleplay." + mod + ".now", lambda: self.t))
-        self.stack.enter_context(patch.dict(os.environ, {"EVENT_ALLOW_PAID": "1"}))
         self.seq = 100
         cfg = replace(CONFIG, guild=secrets.randbits(54) + 1000)
         db = await Store.open(cfg.guild, os.environ["TEST_PG_DSN"])
@@ -1504,7 +1502,7 @@ class TxtImport(EventCase):
         with self.assertRaisesRegex(Notice, r"\[소개\].*\[장소\].*\[등장인물\]"):
             await self.en.file_event(self.i, "실패", self.upload("[스토리]\n조각"))
         with (
-            patch.dict(os.environ, {"EVENT_ALLOW_PAID": "0"}),
+            patch.dict(self.rp.clients, {FREE_MODEL: self.rp.free}, clear=True),
             self.assertRaises(Notice),
         ):
             await self.en.file_event(

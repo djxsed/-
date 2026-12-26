@@ -4,6 +4,7 @@ import discord
 from service import NO_PINGS
 from ai import Notice
 from roleplay.event_ai import clip
+from roleplay.rates import MODELS
 from .models import FEATURES
 
 
@@ -55,12 +56,16 @@ def model_text(o):
 
 
 def reader_text(o):
-    order = " → ".join(m.split("/")[1].split(":")[0] for m in o.router.readers())
+    order = o.router.readers()
     if not order:
         return "정리 생략 · 바로 작성"
+    if order[0] in MODELS:
+        return f"{MODELS[order[0]]} · {order[0]} · 운영자 비용 발생"
     if not o.bot.rp.free:
         return "OpenRouter 키 없음 · 바로 작성"
-    return order
+    return (
+        " → ".join(m.split("/")[-1].split(":")[0] for m in order) + " → openrouter/free"
+    )
 
 
 GUIDE = """## 처음 사용하는 관리자

@@ -267,7 +267,7 @@ class Update(EventCase):
         self.o.router.ask = AsyncMock(side_effect=Notice("응답 지연"))
         source = {"회의": "원문"}
         self.assertEqual(await self.o.router.organize("요약", source), source)
-        self.assertEqual(self.o.router.ask.await_count, 3)
+        self.assertEqual(self.o.router.ask.await_count, 4)
         self.staff.send.assert_awaited_once()
 
     async def test_pages_and_permission(self):

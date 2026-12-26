@@ -379,15 +379,17 @@ class Recovery(EventCase):
         self.assertEqual(n.recruitment, e.recruitment)
         self.assertEqual(n.rooms[0].turns, 2)
 
-    async def test_resume_denies_nonadmin_and_paid_without_flag(self):
+    async def test_resume_denies_nonadmin_and_paid_choice_preserves_room(self):
         e = await self.legacy()
         self.i.user.guild_permissions.administrator = False
         with self.assertRaises(Notice):
             await self.en.resume(self.i, e.eid)
         self.i.user.guild_permissions.administrator = True
         with patch.dict("os.environ", {"EVENT_ALLOW_PAID": "0"}):
-            with self.assertRaises(Notice):
-                await self.en.change_model(self.i, e.eid, "하위")
+            await self.en.change_model(self.i, e.eid, "하위")
+            updated = await self.db.get(e.eid)
+            self.assertEqual(updated.model, "gpt-6-luna")
+            self.assertTrue(updated.model_locked)
         self.assertEqual(e.rooms, (await self.db.get(e.eid)).rooms)
 
     async def test_failed_generation_cache_and_move_next_turn(self):

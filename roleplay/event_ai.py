@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -244,11 +243,10 @@ def cast_of(text, previous=None):
 
 
 def models(rp):
-    enabled = os.getenv("EVENT_ALLOW_PAID", "").strip() == "1"
     return {
         m: MODELS.get(m, m)
         for m in rp.clients
-        if m == FREE_MODEL or (enabled and m in MODELS)
+        if m == FREE_MODEL or m in MODELS
     }
 
 
@@ -264,13 +262,13 @@ def choose(rp, label=None, *, feature="event"):
         if FREE_MODEL in choices:
             return FREE_MODEL
         raise Notice(
-            "무료 모델 키가 없어요. 유료 사용 시 EVENT_ALLOW_PAID=1 설정 후 모델을 직접 골라 주세요."
+            "OPENROUTER_API_KEY가 없어요. 운영자 비용으로 사용하려면 GPT를 직접 골라 주세요."
         )
     for mid, title in choices.items():
         if label in (mid, title, title.removesuffix(" 모델")):
             return mid
     raise Notice(
-        "사용할 수 없는 모델이에요. API 키, NPC_MODELS 및 유료 허용 설정을 확인해 주세요."
+        "모델에 맞는 API 키와 NPC_MODELS, Supabase 연결을 확인하세요."
     )
 
 
@@ -287,7 +285,7 @@ def fixed_model(rp, label):
                 rp.ops.router.client("event", mid)
             return mid
     raise Notice(
-        "이벤트에 허용된 모델과 API 키를 확인해 주세요. 유료는 EVENT_ALLOW_PAID=1 및 NPC_MODELS 등록이 필요해요."
+        "무료는 OPENROUTER_API_KEY, 유료는 OPENAI_API_KEY와 NPC_MODELS, Supabase 연결을 확인하세요."
     )
 
 

@@ -1,12 +1,29 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from .rates import MODELS
+
+
+def model_ids(value):
+    value = value.strip().strip("'").strip()
+    if not value:
+        return tuple(MODELS)
+    if value.startswith("["):
+        try:
+            items = json.loads(value)
+        except (ValueError, RecursionError):
+            return ()
+        if not isinstance(items, list) or not all(isinstance(x, str) for x in items):
+            return ()
+    else:
+        items = value.split(",")
+    return tuple(x.strip().strip("'\"").strip() for x in items if x.strip())
 
 
 @dataclass(frozen=True)
@@ -56,7 +73,11 @@ class Options:
                             raise ValueError()
                         dsn = dsn.replace(placeholder, quote(password, safe=""))
                 db = urlsplit(dsn)
-                if db.scheme not in ("postgres", "postgresql") or not db.hostname or db.fragment:
+                if (
+                    db.scheme not in ("postgres", "postgresql")
+                    or not db.hostname
+                    or db.fragment
+                ):
                     raise ValueError()
                 if db.hostname.endswith(".pooler.supabase.com"):
                     if not db.password or not db.username or "." not in db.username:
@@ -84,9 +105,15 @@ class Options:
             and re.fullmatch(mode + r"_ck_[a-zA-Z0-9_-]+", client)
             and re.fullmatch(mode + r"_sk_[a-zA-Z0-9_-]+", secret)
         ):
-            raise ValueError("토스페이먼츠 API 개별 연동 키의 모드 및 HTTPS 주소를 확인하세요.")
-        models = csv("NPC_MODELS") or tuple(MODELS)
-        if not set(models) <= set(MODELS) or len(set(models)) != len(models):
+            raise ValueError(
+                "토스페이먼츠 API 개별 연동 키의 모드 및 HTTPS 주소를 확인하세요."
+            )
+        models = model_ids(get("NPC_MODELS"))
+        if (
+            not models
+            or not set(models) <= set(MODELS)
+            or len(set(models)) != len(models)
+        ):
             raise ValueError("NPC_MODELS 허용 목록을 확인하세요.")
         sponsor = get("SPONSOR_MODEL")
         if sponsor and sponsor not in models:
@@ -109,8 +136,23 @@ class Options:
     @classmethod
     def startup(cls, cfg, env=None):
         env = os.environ if env is None else env
+        # 모델 이름 오타 하나가 이벤트 DB·지갑 보호 ID까지 초기화하지 않게 한다.
+        requested = model_ids(env.get("NPC_MODELS", ""))
+        allowed = tuple(dict.fromkeys(m for m in requested if m in MODELS))
+        sponsor = env.get("SPONSOR_MODEL", "").strip()
+        if not allowed or requested != allowed or (sponsor and sponsor not in allowed):
+            logging.getLogger("academy").warning(
+                "NPC_MODELS 또는 SPONSOR_MODEL 오류 · 유효한 GPT %d종만 사용",
+                len(allowed),
+            )
+            safe = dict(
+                env,
+                NPC_MODELS=",".join(allowed),
+                SPONSOR_MODEL=sponsor if sponsor in allowed else "",
+            )
+            env = safe
         try:
-            return cls.load(cfg, env)
+            return replace(cls.load(cfg, env), models=allowed)
         except ValueError as exc:
             if not cfg.openrouter_key:
                 raise

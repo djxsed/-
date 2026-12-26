@@ -61,7 +61,7 @@ class Commands:
             ("모델", "기능별 모델과 대체 모델 · 유료는 운영자 API 부담", self.models),
             (
                 "진단",
-                "지정한 모델에 짧은 실제 요청 1회 · 유료 모델은 API 비용 발생",
+                "짧은 실제 요청으로 연결 확인 · 무료는 전환 가능 · 유료는 운영자 비용 발생",
                 self.test,
             ),
             ("사용량", "최근 7일 모델별 요청·오류·지연·토큰·추정 원가", self.metrics),
@@ -104,13 +104,17 @@ class Commands:
 
     @ac.choices(
         정리모델=[
-            ac.Choice(name="자동 · 순서대로", value="auto"),
+            ac.Choice(name="무료 자동 · 제공 중인 모델 순서대로", value="auto"),
             *[ac.Choice(name=x + " 우선", value=x) for x in READERS],
+            *[
+                ac.Choice(name=f"{label} · {mid} · 운영자 비용 발생", value=mid)
+                for mid, label in MODELS.items()
+            ],
             ac.Choice(name="끄기 · 바로 작성", value="off"),
         ]
     )
     @ac.describe(
-        정리모델="업데이트·분석·회고를 먼저 읽을 무료 모델 · 작성 모델은 /운영 모델",
+        정리모델="자료 정리 전용 · 유료 선택 시 자동 작업에도 운영자 비용 발생 · 작성은 /운영 모델",
         티켓="티켓 봇이 채널을 만드는 전용 카테고리",
         로그="삭제 전 요약을 보관할 비공개 채널",
         공지="승인한 업데이트를 올릴 채널 · 이벤트 모집은 /이벤트 설정",
@@ -134,6 +138,8 @@ class Commands:
         정리모델: str | None = None,
     ):
         await self.begin(i, shared=True)
+        if 정리모델 in MODELS:
+            self.router.client("reader", 정리모델)
         if 로그 and 로그.permissions_for(i.guild.default_role).view_channel:
             raise Notice("비공개 로그 채널을 선택하세요.")
         if 갱신분 and 갱신분 < 5:
@@ -236,9 +242,21 @@ class Commands:
             + "\n자동 선택의 유료 모델은 운영자 API 비용이며 개인 잔액을 차감하지 않아요.",
         )
 
-    @ac.choices(기능=F, 모델=M)
+    @ac.choices(
+        기능=F + [ac.Choice(name="자료 정리", value="reader")],
+        모델=M + [ac.Choice(name="자료 정리 · " + mid, value=mid) for mid in READERS],
+    )
     async def test(self, i: discord.Interaction, 기능: str, 모델: str | None = None):
         await self.begin(i)
+        if 기능 == "reader":
+            await self.router.read_brief(
+                "연결 진단",
+                {"참고": "테스트 회의에서 일정은 미정으로 결정했다."},
+                model=모델,
+            )
+            return await reply(i, "자료 정리 응답 확인 · " + self.router.last[기능])
+        if 모델 in READERS:
+            raise Notice("자료 정리 전용 모델은 기능에서 자료 정리를 선택하세요.")
         mid = 모델 or self.router.default(기능)
         await self.router.ask(
             기능,

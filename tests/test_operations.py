@@ -281,7 +281,7 @@ class Ops(EventCase):
         with self.assertRaises(Notice):
             await self.o.setup(self.i, 범프알림=False)
         self.i.user.guild_permissions.administrator = True
-        with patch.dict(os.environ, {"OPS_ALLOW_PAID": "1"}):
+        with patch.dict(os.environ, {}, clear=True):
             await self.o.models(self.i, "ticket", "gpt-6-luna", FREE_MODEL)
             self.rp.clients["gpt-6-luna"]._request = AsyncMock(
                 side_effect=Notice("HTTP 429")

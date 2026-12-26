@@ -51,6 +51,21 @@ from .rates import MODELS
 log = logging.getLogger("academy")
 
 
+def permanent_issue(exc):
+    return isinstance(exc, Notice) and any(
+        word in str(exc)
+        for word in (
+            "하루 무료 요청 한도",
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "무료 요청을 허용하지",
+            "NPC_MODELS",
+            "OpenAI HTTP 401",
+            "OpenAI HTTP 403",
+        )
+    )
+
+
 def problem(exc):
     if isinstance(exc, Notice):
         return clip(str(exc), 340)
@@ -470,7 +485,11 @@ class Engine:
                     billable = self.paid_event(e) and (
                         e.relocation or (e.auto_scene and not e.rooms)
                     )
-                    e.retry = now() + 60 if e.failures < 3 and not billable else PAUSED
+                    e.retry = (
+                        now() + 60
+                        if e.failures < 3 and not billable and not permanent_issue(exc)
+                        else PAUSED
+                    )
                     await save()
                     wait = (
                         "1분 뒤 재시도해요."
@@ -653,10 +672,7 @@ class Engine:
             or self.paid_event(e)
             or isinstance(exc, discord.NotFound)
             or (r.failures >= 2 and "무료 응답 검증 실패" in str(exc))
-            or any(
-                word in str(exc)
-                for word in ("하루 무료 요청 한도", "OPENROUTER_API_KEY")
-            )
+            or permanent_issue(exc)
         )
         r.retry = PAUSED if pause else now() + 60
         await save()
@@ -847,42 +863,53 @@ class Engine:
             return
         ch = await self.api.thread(e, r)
         if p.get("idle"):
+            # 수신 확인을 잃어도 같은 공지 ID와 마감 시각으로 이어 간다.
+            notice = SimpleNamespace(eid=e.eid, receipts=p.setdefault("receipts", {}))
             r.idle = p.setdefault("idle_number", 1 if r.source else r.idle + 1)
-            if now() >= e.end:
-                r.done = True
-                await ch.send(
+            if now() >= e.end or e.closing:
+                await self.api.once(
+                    notice,
+                    ch,
+                    "idle-end",
                     "**이번 회차 접수를 마쳤어요.** 다음 일정은 관리실에서 결정해요.",
+                    save,
                     allowed_mentions=NO_PINGS,
                 )
+                r.done = True
                 return
             # 참여자가 없으면 반복 생성·과금하지 않고 접수 구간만 연장한다.
             previous_deadline = r.deadline
             period = ranges(e.timers)[0][1]
+            deadline = p.setdefault("deadline", min(now() + period * 60, e.end))
             if r.idle <= 2:
-                r.deadline = min(now() + period * 60, e.end)
                 hint = (
                     r.clue
                     if r.idle == 1 and r.clue and not staged(e)
                     else "주변을 살피거나 동료와 다음 행동을 정해 보세요."
                 )
-                m = await ch.send(
+                r.after = await self.api.once(
+                    notice,
+                    ch,
+                    "idle-next",
                     ("" if staged(e) else f"**💡 단서** · {hint}\n")
-                    + f"⏳ 지문 접수 · <t:{r.deadline}:T>까지",
+                    + f"⏳ 지문 접수 · <t:{deadline}:T>까지",
+                    save,
                     allowed_mentions=NO_PINGS,
                 )
-                r.after = m.id
+            elif r.idle == 3:
+                r.after = await self.api.once(
+                    notice,
+                    ch,
+                    "idle-open",
+                    f"**자유 참여** · <t:{e.end}:T>까지 지문이 들어오면 최대 {period}분 간격으로 확인해요.",
+                    save,
+                    allowed_mentions=NO_PINGS,
+                )
             else:
-                r.deadline = min(now() + period * 60, e.end)
-                if r.idle == 3:
-                    m = await ch.send(
-                        f"**자유 참여** · <t:{e.end}:T>까지 지문이 들어오면 최대 {period}분 간격으로 확인해요.",
-                        allowed_mentions=NO_PINGS,
-                    )
-                    r.after = m.id
-                else:
-                    r.after = discord.utils.time_snowflake(
-                        datetime.fromtimestamp(previous_deadline, UTC), high=True
-                    )
+                r.after = discord.utils.time_snowflake(
+                    datetime.fromtimestamp(previous_deadline, UTC), high=True
+                )
+            r.deadline = deadline
             return
         while p["index"] < len(p["messages"]):
             name, body = p["messages"][p["index"]]

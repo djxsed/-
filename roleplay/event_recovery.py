@@ -67,6 +67,26 @@ def resume_clock(e, t, minutes=None):
     e.sent = 0
 
 
+async def release_deleted_source(api, e):
+    """이동 후 원본 글의 마지막 구간을 못 읽을 때, 삭제 확인과 Discord의 404가 모두 필요하다."""
+    room = e.rooms[0]
+    if room.pending or not room.source or room.done:
+        raise Notice("기존 전송을 먼저 마쳐 주세요.")
+    await api.thread(e, room)
+    try:
+        await api.bot.fetch_channel(room.source["thread"])
+    except discord.NotFound:
+        room.source = {}
+        room.after = room.deadline = 0
+        room.cue = {}
+        return
+    except discord.HTTPException:
+        raise Notice(
+            "이전 글의 삭제를 확인할 수 없어요. 권한과 연결을 확인하세요."
+        ) from None
+    raise Notice("이전 글이 남아 있어요. 삭제확인을 끄고 현재 글에서 재개하세요.")
+
+
 def queue_relocation(e, forum, place="", missing=False):
     """재개 요청만 먼저 저장하고 시계 작업에서 글·링크 양쪽을 순서대로 확인한다."""
     if e.relocation:

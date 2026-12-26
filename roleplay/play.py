@@ -680,7 +680,7 @@ class Engine:
                             "모델 접근",
                             "허용 목록",
                             "응답 검증",
-                            "OPS_ALLOW_PAID",
+                            "지갑 잠금",
                         )
                     ):
                         await self.ops.warn(f"역극 <#{s.channel.id}> · {notice}")

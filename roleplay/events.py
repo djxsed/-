@@ -55,7 +55,12 @@ from .event_engine import (
     restart,
     shuffle_time,
 )
-from .event_recovery import queue_relocation, resume_clock, stopped
+from .event_recovery import (
+    queue_relocation,
+    release_deleted_source,
+    resume_clock,
+    stopped,
+)
 from .event_routes import (
     AUTO,
     CREATE,
@@ -502,6 +507,16 @@ class Events(Engine):
             content=clip(text, 1900), allowed_mentions=NO_PINGS
         )
 
+    def model_label(self, e):
+        if e.model_locked or not getattr(self.rp, "ops", None):
+            return price(e.model)
+        router = self.rp.ops.router
+        main = router.default("event", e.model)
+        backup = router.config("event").get("backup")
+        return price(main) + (
+            " · 대체 " + price(backup) if backup and backup != main else ""
+        )
+
     async def show(self, e, channel):
         when = "일정 미입력" if e.kind == STANDARD and not e.start else schedule(e)
         forum_label = f"<#{e.forum}>" if e.forum else "포럼 미지정"
@@ -516,7 +531,7 @@ class Events(Engine):
         cast = " · ".join(n + (" 📷" if v["url"] else "") for n, v in e.cast.items())
         parts = [
             f"## {e.kind} #{e.eid} · {plain(e.title, 74)}",
-            f"**{'작성 중' if e.composing and e.state == 'draft' else NAMES[e.state]}** · {e.episode}화 · {price(e.model)}",
+            f"**{'작성 중' if e.composing and e.state == 'draft' else NAMES[e.state]}** · {e.episode}화 · {self.model_label(e)}",
             when,
             f"{forum_label} · <#{e.news}> · 알림 <@&{e.notify}> · {plain(e.place, 64) or '장소 미입력'}",
             f"**주연** {clip(cast, 250)}\n**유동성** {e.freedom} · **접수(분)** {clip(e.timers, 110)} · 최대 {e.cap}곳",
@@ -1249,7 +1264,7 @@ class Events(Engine):
                 "관리실에서 **모집 승인**을 눌러야 공개돼요.\n"
                 f"{schedule(e)} · <#{e.forum}> · {plain(e.place, 80)} · 주연 {len(e.cast)}명\n"
                 f"유동성 {e.freedom} · 접수 {clip(e.timers, 90)}분 · 최대 {e.cap}곳 · 사진 {e.picture}\n"
-                f"{price(e.model)} · 출력 토큰 {e.output_tokens or '기본'} · 모집 <@&{e.notify}>",
+                f"{self.model_label(e)} · 출력 토큰 {e.output_tokens or '기본'} · 모집 <@&{e.notify}>",
             )
         await self.ok(
             i,
@@ -1599,7 +1614,7 @@ class Events(Engine):
                     e.picture = backdrop(name, "자동")
             if "모델" in opts:
                 await self.guard(i, admin=True)
-                self.pin(e, opts["모델"])
+                await self.pin(e, opts["모델"])
             if "접수시간" in opts:
                 ranges(opts["접수시간"])
                 e.timers = opts["접수시간"]
@@ -1669,12 +1684,13 @@ class Events(Engine):
                 e.announce = "설정 변경"
             if writing and e.kind == STANDARD and e.state == "draft":
                 e.composing = True
-            if stopped(e) and (
-                e.suspended_at or e.end <= now() or auto_forum_name(e.place) is not None
-            ):
-                e.version += 1
-            else:
+            # 제목·소개 등 단순 수정으로 실패한 유료 작업이 다시 실행되면 안 된다.
+            if "모델" in opts and not stopped(e):
                 self.unblock(e)
+            else:
+                e.version += 1
+                if not stopped(e):
+                    e.panel = True
             if e.composing and e.state == "draft":
                 e.panel = False
             await save()
@@ -1696,7 +1712,7 @@ class Events(Engine):
             )
         await self.ok(
             i,
-            f"**이벤트 #{eid}** 설정을 저장했어요. {', '.join(opts)} · {price(e.model)}\n"
+            f"**이벤트 #{eid}** 설정을 저장했어요. {', '.join(opts)} · {self.model_label(e)}\n"
             "이전 지문 요약과 참여 알림 신청은 유지돼요. 승인 전 초안은 계속 관리실에만 보여요.",
         )
 
@@ -1768,7 +1784,9 @@ class Events(Engine):
                 사진주소 = record.attachments[0].url
             if 사진주소:
                 e.cast[name]["url"] = "" if 사진주소 == "-" else image_url(사진주소)
-            e.change()
+            e.version += 1
+            if not stopped(e):
+                e.panel = True
             e.warned_hook = False
             for r in e.rooms:
                 r.warned_hook = False
@@ -1806,14 +1824,11 @@ class Events(Engine):
             body += f"\n\n**{plain(r['장소'], 85)}** · {r['요약'] or '기록 없음'}"
         await self.send_pages(i, body)
 
-    def pin(self, e, choice):
+    async def pin(self, e, choice):
         if choice == "서버 기본":
+            cfg, _ = await self.db.config()
             e.model_locked = False
-            e.model = (
-                self.rp.ops.router.default("event")
-                if getattr(self.rp, "ops", None)
-                else FREE_MODEL
-            )
+            e.model = choose(self.rp, cfg.get("model"))
             current_model(self.rp, e)
         else:
             e.model = fixed_model(self.rp, choice)
@@ -1831,7 +1846,7 @@ class Events(Engine):
         await self.guard(i, admin=True)
         async with self.db.claim(번호) as (e, save):
             writable(e)
-            self.pin(e, 모델)
+            await self.pin(e, 모델)
             # 중단 상태와 기존 전송 인덱스를 보존한다. 새 모델로 임의 재호출하지 않는다.
             e.version += 1
             if not stopped(e):
@@ -1842,7 +1857,7 @@ class Events(Engine):
                 if stopped(e)
                 else "새로 생성하는 지문부터 적용돼요."
             )
-        await self.ok(i, f"**#{번호}** · {price(e.model)} · {hint}")
+        await self.ok(i, f"**#{번호}** · {self.model_label(e)} · {hint}")
 
     @ac.describe(번호="회차·신청자·미처리 지문을 보존하고 시계를 정지할 번호")
     async def pause(self, i: discord.Interaction, 번호: Number):
@@ -1902,11 +1917,17 @@ class Events(Engine):
                     "진행·예약·일정 경과 상태에만 쓸 수 있어요. 회차 마감 후에는 현황에서 다음 회차를 선택해 주세요."
                 )
             if 모델:
-                self.pin(e, 모델)
-            mid = current_model(self.rp, e)
+                await self.pin(e, 모델)
+            current_model(self.rp, e)
             label = (장소 or "").strip()
             auto = auto_forum_name(e.place)
-            if label == "그대로":
+            if 삭제확인 and e.rooms and e.rooms[0].source and not e.relocation:
+                if label not in ("", "그대로", e.place) or 포럼:
+                    raise Notice(
+                        "이동은 끝났어요. 포럼과 장소를 비워 현재 글에서 재개하세요."
+                    )
+                await release_deleted_source(self.api, e)
+            elif label == "그대로":
                 if e.relocation or 포럼 or 삭제확인:
                     raise Notice(
                         "그대로는 복구 중인 글이나 포럼 변경과 함께 지정할 수 없어요."
@@ -1947,7 +1968,7 @@ class Events(Engine):
             where = e.relocation.get("place", e.place) or "AI가 현장 선택"
         await self.ok(
             i,
-            f"**#{번호} · {e.episode}화 {action}** · {price(mid)}\n"
+            f"**#{번호} · {e.episode}화 {action}** · {self.model_label(e)}\n"
             f"진행 장소 · {plain(where, 60)} · 종료 <t:{e.end}:F> · 기존 신청 {len(e.participants)}명\n"
             "진행 글과 전송 결과는 /이벤트 현황에서 확인하세요.",
         )
