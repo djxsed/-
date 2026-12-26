@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import logging
 import re
 import secrets
 from typing import Literal
@@ -12,10 +13,11 @@ from typing import Literal
 import discord
 from discord import app_commands as ac
 
-from ai import Notice
+from ai import Notice, digest
 from operations.access import in_management
 from service import NO_PINGS, plain, review_roles
 
+from . import event_ai, event_format, event_scene
 from .event_ai import (
     DEFAULT_TIMERS,
     FREEDOM,
@@ -92,6 +94,9 @@ from .event_writing import (
 from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
+SCENE_REV = "S12-R2"
+log = logging.getLogger("academy")
+
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
 TurnMode = Literal["시간", "지문", "혼합"]
 Freedom = Literal["하", "중", "상", "최상"]
@@ -155,7 +160,11 @@ def price(mid):
 def actions(e):
     items = []
     if e.suspended_at:
-        return []
+        return [
+            ("edit", "내용 수정"),
+            *((k, val[0]) for k, val in SETTINGS.items()),
+            ("detail", "상세 보기"),
+        ]
     if e.state == "draft":
         if not e.composing and not missing(e):
             items.append(("accept", "모집 승인" if e.kind == STANDARD else "미니 승인"))
@@ -175,7 +184,19 @@ def actions(e):
         items.append(("dates", "일정 수정"))
     if e.retry or e.deferred or any(r.failures for r in e.rooms):
         items.append(("retry", "재시도"))
+    if e.state == "live":
+        items.append(("detail", "상세 보기"))
     return items
+
+
+class UpdatedPanel(Notice):
+    """이미 실행한 상태 전환은 반복하지 않고 현시점의 버튼을 바로 건넨다."""
+
+    def __init__(
+        self, e, message="이벤트 상태가 바뀌었어요. 아래에서 다시 선택해 주세요."
+    ):
+        super().__init__(message)
+        self.event = e
 
 
 class Control(
@@ -201,6 +222,21 @@ async def fail(i, exc):
     if isinstance(exc, discord.HTTPException) and exc.code in (40060, 10062):
         return
     try:
+        if isinstance(exc, UpdatedPanel):
+            e = exc.event
+            body = (
+                f"**#{e.eid} · {plain(e.title, 65)} · {e.episode}화**\n{problem(exc)}"
+            )
+            options = {
+                "content": body,
+                "view": controls(e),
+                "allowed_mentions": NO_PINGS,
+            }
+            if i.response.is_done():
+                await i.edit_original_response(**options)
+            else:
+                await i.response.send_message(ephemeral=True, **options)
+            return
         if i.response.is_done():
             await i.edit_original_response(
                 content=problem(exc), allowed_mentions=NO_PINGS
@@ -224,7 +260,10 @@ def controls(e):
             style = discord.ButtonStyle.success
         if action in ("close", "reject", "finish"):
             style = discord.ButtonStyle.danger
+        if action in ("timing", "style"):
+            style = discord.ButtonStyle.primary
         btn = discord.ui.Button(
+            row=(0 if action in ("edit", "dates", *SETTINGS) else 1),
             label=label,
             style=style,
             custom_id=f"academy-event:{e.eid}:{e.version}:{action}",
@@ -284,11 +323,78 @@ def art_option(value):
     return value
 
 
+def edit_snapshot(e):
+    # 다른 설정이 바뀌어도 입력한 항목의 원래 값이 같으면 반영한다.
+    columns = {
+        "제목": "title",
+        "소개": "brief",
+        "등장인물": "cast",
+        "스토리": "plot",
+        "기타": "extra",
+        "시작": "start",
+        "종료": "end",
+    }
+    columns.update(
+        {key: attr for _, fields in SETTINGS.values() for key, attr, _ in fields}
+    )
+    return {
+        key: digest(json.dumps(getattr(e, attr), ensure_ascii=False, sort_keys=True))
+        for key, attr in columns.items()
+    }
+
+
+def live_panel(e, model):
+    state = (
+        "일시정지"
+        if e.suspended_at
+        else "마감 중"
+        if e.closing
+        else "재개 대기"
+        if stopped(e)
+        else "진행 중"
+    )
+    batch = f" {e.batch_size}개" if e.turn_mode == "혼합" else ""
+    rooms = [r for r in e.rooms if not r.done]
+    rows = [
+        f"## #{e.eid} · {plain(e.title, 72)} · {e.episode}화",
+        f"**{state}** · <t:{e.end}:T> 종료 · {model}",
+        f"**진행**  {e.turn_mode}제{batch} · {clip(e.timers, 85)} (기본 분) · 유동성 {e.freedom}",
+        f"**지문**  대사 {e.speech_lines or '자동'} / 행동 {e.action_lines or '자동'} 줄 · 사진 {e.scene_art}"
+        + (" · 30초 전 선작성" if e.prewrite and e.turn_mode != "지문" else ""),
+        f"**장소**  {len(rooms)} / {e.cap or '제한 없음'} · 신청 {len(e.participants)}명",
+    ]
+    for r in sorted(rooms, key=lambda x: not x.failures)[:5]:
+        if r.failures:
+            when = "재개 필요" if r.retry == PAUSED else "재시도 대기"
+        elif not r.linked:
+            when = "연결 중"
+        elif r.pending:
+            when = "전송 중"
+        elif e.suspended_at:
+            when = "접수 유지"
+        elif not r.after:
+            when = "첫 장면 준비"
+        elif e.turn_mode == "지문" or r.instant:
+            when = "댓글 대기"
+        else:
+            when = f"<t:{r.deadline}:T> 마감"
+        rows.append(f"• <#{r.thread}> · {plain(r.place, 48)} · {when}")
+    if len(rooms) > 5:
+        rows.append(f"외 {len(rooms) - 5}곳 · 상세 보기에서 확인")
+    if e.deferred or e.openings or e.relocation:
+        rows.append("**장소 이동 확인** · 상세 보기에서 대기 사유를 확인하세요.")
+    if stopped(e):
+        rows.append(f"이어가기 · `/이벤트 재개 번호:{e.eid}`")
+    rows.append(f"-# 이벤트 패치 {SCENE_REV}")
+    return "\n".join(rows)
+
+
 class SettingsEditor(discord.ui.Modal):
     def __init__(self, e, action):
         title, self.fields = SETTINGS[action]
         super().__init__(title=f"#{e.eid} · {title}", timeout=900)
         self.eid, self.rev = e.eid, e.version
+        self.baseline = edit_snapshot(e)
         self.keep = set()
         for key, attr, label in self.fields:
             value = getattr(e, attr)
@@ -328,7 +434,7 @@ class SettingsEditor(discord.ui.Modal):
             changes[key] = value
         if not changes:
             return await engine.ok(i, "기존 설정을 유지했어요.")
-        await engine.edit(i, self.eid, self.rev, changes)
+        await engine.edit(i, self.eid, self.rev, changes, baseline=self.baseline)
 
     async def on_error(self, i, error):
         await fail(i, error)
@@ -341,6 +447,7 @@ class Editor(discord.ui.Modal):
             timeout=600,
         )
         self.eid, self.rev, self.dater = e.eid, e.version, dater
+        self.baseline = edit_snapshot(e)
         self.keep = set()
         if dater:
             from datetime import datetime
@@ -396,8 +503,8 @@ class Editor(discord.ui.Modal):
 
     async def on_submit(self, i):
         engine = i.client.events
+        await i.response.defer(thinking=True, ephemeral=True)
         await engine.guard(i)
-        await i.response.defer(thinking=True, ephemeral=False)
         keys = (
             ["시작", "종료"]
             if self.dater
@@ -411,7 +518,7 @@ class Editor(discord.ui.Modal):
         }
         if not changes:
             return await engine.ok(i, "변경할 내용이 없어 기존 원고를 유지했어요.")
-        await engine.edit(i, self.eid, self.rev, changes)
+        await engine.edit(i, self.eid, self.rev, changes, baseline=self.baseline)
 
     async def on_error(self, i, error):
         await fail(i, error)
@@ -433,6 +540,17 @@ def apply_cast(e, new):
 class Events(Engine):
     def __init__(self, bot):
         super().__init__(bot)
+        outdated = [
+            m.__name__
+            for m in (event_ai, event_scene, event_format)
+            if getattr(m, "SCENE_REV", None) != SCENE_REV
+        ]
+        if outdated:
+            log.warning(
+                "이벤트 패치 파일 불일치 · %s · %s", SCENE_REV, ", ".join(outdated)
+            )
+        else:
+            log.info("이벤트 패치 %s 로드 완료 · %s", SCENE_REV, event_ai.__file__)
         self.candidates = {}
         self.art_check = {}
         self.auto_photos = False
@@ -621,7 +739,7 @@ class Events(Engine):
             " · 대체 " + price(backup) if backup and backup != main else ""
         )
 
-    async def show(self, e, channel):
+    async def show(self, e, channel, *, detail=None):
         when = "일정 미입력" if e.kind == STANDARD and not e.start else schedule(e)
         forum_label = f"<#{e.forum}>" if e.forum else "포럼 미지정"
         if e.state == "waiting":
@@ -757,13 +875,26 @@ class Events(Engine):
                 parts.append(
                     "사진 후보를 게시하지 못했어요. 링크 첨부 권한을 확인하세요."
                 )
+        if detail is not None:
+            chunks = list(pages("\n".join(parts)))
+            await detail.edit_original_response(
+                content=chunks[0], view=controls(e), allowed_mentions=NO_PINGS
+            )
+            for chunk in chunks[1:]:
+                await detail.followup.send(
+                    chunk, ephemeral=True, allowed_mentions=NO_PINGS
+                )
+            return
+        if e.state == "live":
+            parts = [live_panel(e, self.model_label(e))]
         text = ""
         for block in parts:
             if len((text + block).encode("utf-16-le")) > 3460:
                 await channel.send(text, allowed_mentions=NO_PINGS)
                 text = ""
             text += block + "\n"
-        text += "\n-# 상세·최신 버튼은 /이벤트 현황 번호 · 설정은 /이벤트 수정 · 주연 사진은 /이벤트 프로필"
+        if e.state != "live":
+            text += "\n-# 설정은 /이벤트 수정 · 주연 사진은 /이벤트 프로필"
         if e.panel_id and channel.id == self.api.cfg.staff:
             try:
                 previous = await channel.fetch_message(e.panel_id)
@@ -1453,10 +1584,13 @@ class Events(Engine):
             await self.guard(i, admin=True)
             await i.response.defer(thinking=True, ephemeral=True)
             return await show_writer(i, e)
-        if e.version != rev or action not in dict(actions(e)):
-            raise Notice(
-                "이미 처리되었거나 이전 버튼이에요. `/이벤트 현황`에서 최신 버튼을 열어 주세요."
-            )
+        # 조회와 편집은 언제나 방금 읽은 데이터로 연다. 실행 버튼만 버전을 검사한다.
+        if action not in dict(actions(e)):
+            raise UpdatedPanel(e)
+        if action == "detail":
+            return await self.show(e, i.channel, detail=i)
+        if e.version != rev and action not in ("edit", "dates", *SETTINGS):
+            raise UpdatedPanel(e)
         if e.kind == STANDARD and action in ("accept", "next", "dates"):
             await self.guard(i, admin=True)
         if action in SETTINGS:
@@ -1465,7 +1599,7 @@ class Events(Engine):
             return await i.response.send_modal(Editor(e, action == "dates"))
         async with self.db.claim(eid) as (e, save):
             if e.version != rev or action not in dict(actions(e)):
-                raise Notice("이미 처리된 이벤트 버튼이에요.")
+                raise UpdatedPanel(e)
             if action in ("accept", "next"):
                 if e.kind == STANDARD and (e.composing or missing(e)):
                     raise Notice("필수 항목을 채운 뒤 제작 완료를 눌러 주세요.")
@@ -1526,7 +1660,8 @@ class Events(Engine):
             return await self.send_pages(i, text)
         e = await self.db.get(번호)
         await self.ok(
-            i, f"**#{번호} 상세** · 관리실 공유 · 새 일정은 한국 시간 YYYY-MM-DD HH:MM"
+            i,
+            f"**#{번호} 상세** · {SCENE_REV} · 관리실 공유 · 새 일정은 한국 시간 YYYY-MM-DD HH:MM",
         )
         cast = "\n".join(
             f"**{n}** {'[사진 설정됨]' if v['url'] else ''} {v['info']}"
@@ -1688,7 +1823,18 @@ class Events(Engine):
             long_field=항목,
         )
 
-    async def edit(self, i, eid, rev, opts, *, append=False, writing="", long_field=""):
+    async def edit(
+        self,
+        i,
+        eid,
+        rev,
+        opts,
+        *,
+        append=False,
+        writing="",
+        long_field="",
+        baseline=None,
+    ):
         if not opts:
             raise Notice("변경할 항목을 하나 이상 지정해 주세요.")
         # 관리실 양식은 이미 defer됐다. 방금 작성 중인 턴이 끝나면 새 설정을 원자적으로 적용한다.
@@ -1696,10 +1842,18 @@ class Events(Engine):
         if running and not running.done() and running is not asyncio.current_task():
             await asyncio.wait({running}, timeout=180)
         async with self.db.claim(eid) as (e, save):
-            if rev is not None and rev != e.version:
-                raise Notice(
-                    "다른 운영진이 수정했어요. 최신 검토판을 다시 열어 주세요."
-                )
+            if baseline is not None:
+                latest = edit_snapshot(e)
+                conflicts = [
+                    key for key in opts if baseline.get(key) != latest.get(key)
+                ]
+                if conflicts:
+                    raise UpdatedPanel(
+                        e,
+                        f"같은 항목이 먼저 변경됐어요({', '.join(conflicts)}). 덮어쓰지 않고 최신 버튼을 가져왔어요.",
+                    )
+            elif rev is not None and rev != e.version:
+                raise UpdatedPanel(e)
             writable(e)
             if e.composing:
                 await self.guard(i, admin=True)
@@ -1918,6 +2072,12 @@ class Events(Engine):
             return await self.ok(
                 i,
                 f"**이벤트 #{eid}** 저장 완료 · `/이벤트 장문`에서 번호를 선택해 작성을 계속하세요.",
+            )
+        if e.state == "live":
+            return await i.edit_original_response(
+                content=f"**#{eid} 저장 완료** · {', '.join(opts)}\n기존 접수 유지 · {self.model_label(e)}",
+                view=controls(e),
+                allowed_mentions=NO_PINGS,
             )
         await self.ok(
             i,
@@ -2207,7 +2367,10 @@ class Events(Engine):
                 raise Notice("재시도할 작업이 없어요.")
             self.unblock(e)
             await save()
-        await self.ok(i, f"**이벤트 #{번호}** · 실패한 작업의 재처리를 예약했어요.")
+            self.track(e)
+        await self.ok(
+            i, f"**이벤트 #{번호}** · 실패한 작업의 재처리를 예약했어요. · {SCENE_REV}"
+        )
 
     @ac.describe(
         번호="오류가 표시된 이벤트의 번호",

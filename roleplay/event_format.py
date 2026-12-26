@@ -2,6 +2,27 @@
 
 import re
 
+SCENE_REV = "S12-R2"
+
+
+def actor_name(text, allowed):
+    """공백만 다른 배역은 후보가 정확히 하나일 때만 등록명으로 맞춘다."""
+    text = text.strip()
+    if text in allowed or not text:
+        return text
+    compact = "".join(text.split())
+    matches = [name for name in allowed if "".join(name.split()) == compact]
+    return matches[0] if len(matches) == 1 else text
+
+
+def align_actors(out, allowed):
+    for part in out["roles"]:
+        part["name"] = actor_name(part["name"], allowed)
+    if "combat" in out:
+        out["combat"]["actor"] = actor_name(out["combat"]["actor"], allowed)
+    for move in out["branches"]:
+        move["leads"] = [actor_name(n, allowed) for n in move["leads"]]
+
 
 class EventFormatError(ValueError):
     """내용이나 사용자 입력을 포함하지 않는 오류 분류."""
@@ -95,6 +116,10 @@ def validate_event(data, fmt, request=None):
     if kind == "event_turn":
         repair_turn(data, schema)
     if kind == "event_beat" and isinstance(data, dict):
+        if isinstance(data.get("support"), list) and all(
+            isinstance(name, str) for name in data["support"]
+        ):
+            data["support"] = ", ".join(data["support"])
         for name in ("support", "trigger", "voice"):
             if data.get(name) is None:
                 data[name] = ""
@@ -117,6 +142,7 @@ def validate_event(data, fmt, request=None):
         and ("이번_장면의_진행" in request or "지금_연기할_한_순간" in request)
     ):
         allowed = request.get("현재_주연") or []
+        align_actors(data, allowed)
         combat = data.get("combat", {})
         if (
             allowed

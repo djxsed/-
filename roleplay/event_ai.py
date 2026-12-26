@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from ai import Notice, digest, obj
 
+from .event_format import align_actors
 from .event_routes import key, scene_place
 from .event_scene import (
     BEAT,
@@ -21,6 +22,7 @@ from .event_scene import (
     PLAN_BEAT,
     public_turn,
     safe_fragment,
+    scene_brief,
     select_leads,
     staged,
     visible_previous,
@@ -33,6 +35,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
+SCENE_REV = "S12-R2"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -621,6 +624,13 @@ class Director:
                     sort_keys=True,
                 ),
             )
+            log.info(
+                "%s · 이벤트 #%s · %s턴 · 장면 연출 시작 · 캐시=%s",
+                SCENE_REV,
+                e.eid,
+                r.turns + 1,
+                r.cue.get("signature") == signature,
+            )
             if r.cue.get("signature") == signature:
                 cue = r.cue["beat"]
             else:
@@ -635,17 +645,20 @@ class Director:
                     locked=e.model_locked,
                 )
             allowed = select_leads(cue, available, r, lines)
-            beat = safe_fragment(cue["beat"], 1400)
-            if not beat or (
-                not r.after
-                and any(
-                    len(name) > 1 and name in beat
-                    for name in set(available) - set(allowed)
-                )
-            ):
-                raise Notice(
-                    "장면 지시가 너무 길거나 비공개 해설이 들어 있어 게시를 보류했어요."
-                )
+            reasons = []
+            beat, voice = scene_brief(
+                cue, allowed, e.cast, closing=closing, reasons=reasons
+            )
+            log.info(
+                "%s · 이벤트 #%s · %s턴 · 연출 %s자 · 주연 %s/%s · %s",
+                SCENE_REV,
+                e.eid,
+                r.turns + 1,
+                len(cue["beat"]),
+                len(allowed),
+                len(available),
+                ",".join(reasons) or "정상",
+            )
             r.cue = {"signature": signature, "beat": cue}
             # 화자·배경 묘사 담당에게 원고, 미등장 프로필, 다른 방의 기억을 전달하지 않는다.
             data = {
@@ -677,7 +690,7 @@ class Director:
                     "현재_주연": allowed,
                     "이번_장면의_진행": beat,
                     "직전_연기": visible_previous(r),
-                    "말투와_동작": safe_fragment(cue["voice"], 600),
+                    "말투와_동작": voice,
                     "공개된_장소": [room.place for room in e.rooms if room.linked],
                     "공개_기억": r.public_log[-1600:],
                 }
@@ -723,7 +736,10 @@ class Director:
         )
 
         async def write(payload):
-            return await self.ask(
+            log.info(
+                "%s · 이벤트 #%s · %s턴 · 공개 지문 요청", SCENE_REV, e.eid, r.turns + 1
+            )
+            result = await self.ask(
                 e.model,
                 "" if directed else e.world,
                 "turn",
@@ -733,6 +749,9 @@ class Director:
                 budget,
                 locked=e.model_locked,
             )
+
+            align_actors(result, allowed)
+            return result
 
         out = await write(data)
         # 무료 자동 순환에서 반복·정지한 초안만 한 번 다시 쓴다. 유료 대체가 있으면 호출을 늘리지 않는다.
@@ -783,6 +802,13 @@ class Director:
             )
         ):
             raise Notice("장소의 지문이나 기억이 비어 있어요. 모델을 확인해 주세요.")
+        log.info(
+            "%s · 이벤트 #%s · %s턴 · 공개 지문 검증 완료 · 배역 글 %s개",
+            SCENE_REV,
+            e.eid,
+            r.turns + 1,
+            len(out["roles"]),
+        )
         return out
 
     async def summarize(self, e, slots):

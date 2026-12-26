@@ -6,7 +6,10 @@ import re
 
 from ai import Notice, obj
 
+from .event_format import actor_name
 from .event_routes import key, scene_place
+
+SCENE_REV = "S12-R2"
 
 _TEXT = {"type": "string"}
 LOCATION = obj(place=_TEXT)
@@ -17,13 +20,13 @@ LOCATION_RULE = """현재 장면을 진행할 포스트의 실제 장소명 하�
 
 PLAN_BEAT = """실시간 역극의 비공개 연출을 맡는다. 참가자들이 전개를 대신 떠밀 필요 없이 원고와 현장의 원인으로 사건을 직접 진행한다.
 먼저 이번 지문 전체를 읽고 동시 행동의 순서와 결과, 지금 충족된 등장 조건, 아직 못 푼 질문을 고른다.
-beat에는 이번 턴에 실제로 공개할 대답·행동의 결과와 그로 인해 벌어지는 다음 사건까지 구체적으로 쓴다.
+beat에는 배역 ID나 해설 없이 짧은 문장으로 이번 턴에 실제로 공개할 대답·행동의 결과와 그로 인해 벌어지는 다음 사건까지 구체적으로 쓴다.
 도입도 즉시 움직인다. 부상자를 여럿이 구호하고 원인을 물었다면 처치 효과, 아는 범위의 추격자 단서와 방향을 함께 밝히고,
 추격이 이미 따라붙었다면 현장에 도착한 추격자가 실제로 끼어든다. 한 단서씩 끊거나 개입 직전에서 멈추지 않는다.
 거듭된 질문에는 목적·제안·증거·대립 중 원고상 지금 가능한 내용을 내놓는다. 정체가 이어지거나 시간이 부족할수록 다음 분기를 앞당긴다.
 참가자의 선택, 승패, 피해와 결말을 확정하지 않는다. 단계가 오지 않은 인물, 반전과 비밀은 남긴다. 이동은 실제 출발 때만 허용한다.
 focus에 이 장소에서 이번에 주도하는 인물의 정확한 이름을 쓴다. 필요하면 직전과 바꾼다. 주연이 없다면 빈 문자열.
-support에는 인과가 이어지는 다른 주연들의 정확한 이름을 쉼표로 구분한다. 억지로 늘리지 않는다.
+support에는 인과가 이어지는 다른 주연들의 정확한 이름을 쉼표로 구분한다. 첫 장면부터 함께 행동하는 두 주연도 focus와 support로 나눈다. 이때 trigger에 등장 원인을 쓰고 각자가 실제로 한 일을 beat에 적는다. 아직 등장하지 않는 인물은 제외한다.
 trigger에는 계기가 된 지문이나 직전 공개 대목을 그대로 인용한다. 원고상 지금 등장할 때는 '등장: 구체적 현장 원인'으로 적고 beat에서 그 인물의 행동을 지시한다.
 공격을 받으면 합공 전체의 충돌·방어·대가부터 즉각적인 반격까지 지정한다. 사진이 있으면 충격에 강약을 준다.
 voice에는 이번 배역별 말버릇, 감정, 사용 가능한 기술과 공개 가능한 정확한 수치만 쓴다.
@@ -96,24 +99,112 @@ def safe_fragment(value, limit):
     return text if 0 < len(text) <= limit and not _META.search(text) else ""
 
 
+def scene_brief(cue, allowed, cast, *, closing, reasons=None):
+    """연출 메모를 공개 작가에게 보낼 부분만 남긴다. 원고나 내부 기억을 대체문에 넣지 않는다."""
+    reasons = [] if reasons is None else reasons
+    hidden = set(cast) - set(allowed)
+
+    def visible(value, limit, field):
+        # 모델이 참가자 표지를 인용해도 내부 식별자를 그대로 넘기지 않는다.
+        text = re.sub(r"(?:배역|참여자)[a-f0-9]{10}(?![a-f0-9])", "현장 인물", value)
+        text = " ".join(text.split())
+        # 비공개 표시 뒤에 여러 문장으로 설명이 이어질 수 있어 해당 필드 전체를 버린다.
+        if _META.search(text):
+            reasons.append(field + "-해설제외")
+            return ""
+        if any(len(n) > 1 and n in text for n in hidden):
+            reasons.append(field + "-미등장제외")
+            return ""
+        if len(text) <= limit:
+            return text
+        reasons.append(field + "-길이조정")
+        sentences = re.split(r"(?<=[.!?。！？])\s+", text)
+        if len(sentences) == 1:
+            return ""
+        # 마지막 결과와 첫 동작을 우선 보존하고, 완전한 문장만 사용한다.
+        keep = {}
+        for index in [len(sentences) - 1, *range(len(sentences) - 1)]:
+            piece = sentences[index]
+            if len(piece) <= limit:
+                keep[index] = piece
+                limit -= len(piece) + 1
+        return " ".join(keep[i] for i in sorted(keep))
+
+    beat = visible(cue["beat"], 1400, "연출")
+    if not beat:
+        reasons.append("공개장면으로계속")
+        beat = (
+            "공개된 직전 장면과 지금 들어온 행동의 결과를 보여 주며 회차를 마무리한다."
+            if closing
+            else "직전 공개 장면과 현재 장소에서 이어간다. 접수한 행동을 함께 처리하고 눈앞에서 달라진 상황을 보여 준다. "
+            "도입이라면 현장에 있는 인물의 구체적 행동부터 시작한다. 미공개 인물·사건과 목적지를 추측하지 않는다."
+        )
+    return beat, visible(cue["voice"], 600, "말투")
+
+
+def present_action(name, beat):
+    """등장 인물로 지명된 배역의 현장 행동을 확인한다. 단순 언급·예고는 제외한다."""
+    if _META.search(beat):
+        return False
+    pattern = (
+        r"(?<!\w)"
+        + r"\s*".join(map(re.escape, name.split()))
+        + r"(?:은|는|이|가|도)\s*"
+    )
+    for sentence in re.split(r"[.!?。！？\n]", beat):
+        subject = re.search(pattern, sentence)
+        if not subject or re.search(
+            r"추후|훗날|나중|이후|다음|후반|아직|예정|예고|암시|등장하지|아니|없[는다]|않[는다]|것이다|하게 된다|언급|회상|정체|비밀|숨겨",
+            sentence,
+        ):
+            continue
+        if re.search(
+            r"(?:다|한다|했다|였다|낸다|등장|개입|대답|발언|공격|행동)\s*$",
+            sentence[subject.end() :],
+        ):
+            return True
+    return False
+
+
 def select_leads(cue, available, r, lines):
     if not available:
         return []
-    focus = cue["focus"].strip()
+    # 일부 모델은 두 명을 focus 한 칸에 넣거나 등장 사유를 비운다.
+    focus = actor_name(cue["focus"], available)
+    support = re.split(r"[,，|·/;\n]", cue["support"])
+    if focus not in available:
+        group = [actor_name(n, available) for n in re.split(r"[,，|/;\n]", focus)]
+        if len(group) > 1 and all(n in available for n in group):
+            focus = group[0]
+            support.extend(group[1:])
     if focus not in available:
         if r.focus in available:
             focus = r.focus
         elif len(available) == 1:
             focus = available[0]
         else:
-            raise Notice("연출 응답의 중심인물이 이 장소의 주연과 일치하지 않아요.")
+            # 이름이 틀려도 엉뚱한 미등장 배역을 꺼내지 않는다.
+            known = [n for n in available if n in r.recent or n in r.public_log]
+            matched = [n for n in available if present_action(n, cue["beat"])]
+            if known:
+                focus = known[0]
+            elif matched:
+                focus = matched[0]
+                support.extend(matched[1:])
+            else:
+                return []
+    if not r.after and not any(x.strip() for x in support):
+        # 첫 장면의 support 칸 자체가 비어도 행동 주체가 명확한 경우만 보충한다.
+        support.extend(
+            n for n in available if n != focus and present_action(n, cue["beat"])
+        )
     result = [focus]
     quote = cue["trigger"].strip()
     observed = 3 <= len(quote) <= 300 and any(
         quote in text for text in [r.recent, *(x["지문"] for x in lines)]
     )
-    for second in re.split("[,，|·]", cue["support"]):
-        second = second.strip()
+    for second in support:
+        second = actor_name(second, available)
         if not second or second not in available or second in result:
             continue
         entry = (
@@ -121,8 +212,12 @@ def select_leads(cue, available, r, lines):
             and len(quote) >= 7
             and second in cue["beat"]
         )
-        if entry or (
-            r.after and observed and len(quote.replace(second, "").strip()) >= 2
+        # 명시적 보조 배역이 지금 행동했다면 trigger의 문구 형식에 의존하지 않는다.
+        active = present_action(second, cue["beat"])
+        if (
+            entry
+            or active
+            or (r.after and observed and len(quote.replace(second, "").strip()) >= 2)
         ):
             result.append(second)
     return result
@@ -140,9 +235,13 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
             part["action"].strip() or part["speech"].strip()
         ):
             continue
-        if _META.search(part["action"] + "\n" + part["speech"]):
-            raise Notice("공개 지문에서 진행자 해설을 감지해 게시를 보류했어요.")
+        # 해설이 섞인 필드만 제외하고 다른 대사·행동은 그대로 살린다.
         normalized = dict(part, name=name)
+        for key_name in ("action", "speech"):
+            if _META.search(normalized[key_name]):
+                normalized[key_name] = ""
+        if not (normalized["action"].strip() or normalized["speech"].strip(' "“”\n')):
+            continue
         if not roles or roles[-1] != normalized:
             roles.append(normalized)
     if directed and allowed and not any(x["name"] == allowed[0] for x in roles):
