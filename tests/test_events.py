@@ -171,13 +171,14 @@ class Unit(IsolatedAsyncioTestCase):
         rp = rp_for()
         async with AcademyBot(rp.service, rp) as bot:
             group = bot.tree.get_command("이벤트", guild=bot.server).to_dict(bot.tree)
-            self.assertEqual(len(group["options"]), 22)
+            self.assertEqual(len(group["options"]), 23)
             commands = {c["name"]: c for c in group["options"]}
             self.assertTrue(
                 {"도움말", "찾기", "삭제", "장문", "재개", "일시정지", "모델변경"}
                 <= commands.keys()
             )
             self.assertTrue(commands["현황"]["options"][0]["autocomplete"])
+            self.assertTrue(commands["업데이트"]["options"][0]["autocomplete"])
             self.assertEqual(
                 [o["name"] for o in commands["원고"]["options"]], ["제목", "파일"]
             )
@@ -493,6 +494,47 @@ class EventCase(IsolatedAsyncioTestCase):
 
 
 class Flow(EventCase):
+    async def test_update_existing_event(self):
+        e = await self.begin()
+        async with self.db.claim(e.eid) as (event, save):
+            event.rooms[0].preview = {"result": {"messages": [["가람", "옛 초안"]]}}
+            event.rooms[0].cue = {"signature": "old"}
+            event.rooms[1].pending = {
+                "index": 1,
+                "messages": [["정호", "이미 보냄"]],
+                "sending": 9,
+            }
+            event.participants = [88]
+            await save()
+        # R3 이전처럼 새 설정이 없는 저장본을 만든다.
+        await self.db.db.pool.execute(
+            "UPDATE academy_events.runs SET body=body-'style_mode'-'indent' WHERE guild=$1 AND eid=$2",
+            self.db.guild,
+            e.eid,
+        )
+        self.rp.free._request.reset_mock()
+        self.hook.send.reset_mock()
+        await self.en.update_event(self.i, e.eid)
+        updated = await self.db.get(e.eid)
+        self.assertEqual((updated.style_mode, updated.indent), ("기본", 1))
+        self.assertIn(
+            "-# \u3000", self.i.edit_original_response.await_args.kwargs["content"]
+        )
+        self.assertEqual(updated.participants, [88])
+        self.assertEqual(updated.rooms[0], e.rooms[0])
+        self.assertEqual(updated.rooms[1].pending["sending"], 9)
+        self.assertEqual(updated.rooms[1].pending["index"], 1)
+        self.hook.send.assert_not_awaited()
+        self.rp.free._request.assert_not_awaited()
+        await self.en.pause(self.i, e.eid)
+        await self.en.update_event(self.i, e.eid, 지문양식="자동", 들여쓰기=0)
+        await self.en.update_event(self.i, e.eid)
+        paused = await self.db.get(e.eid)
+        self.assertEqual((paused.style_mode, paused.indent), ("자동", 0))
+        self.assertTrue(paused.suspended_at)
+        self.assertIsNone(paused.alarm())
+        self.assertEqual(paused.rooms, updated.rooms)
+
     async def test_standard_flow(self):
         e = await self.begin()
         async with self.db.claim(e.eid):

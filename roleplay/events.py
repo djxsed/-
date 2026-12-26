@@ -675,6 +675,11 @@ class Events(Engine):
                 "번호만 선택하면 편집창 · 옵션을 지정하면 해당 설정만 바로 저장",
                 self.revise,
             ),
+            (
+                "업데이트",
+                "기존 이벤트에 현재 버전 적용 · 접수·기억·진행 상태를 유지하고 이전 선작성 갱신",
+                self.update_event,
+            ),
             ("프로필", "주연의 프로필 사진·설정·배치 장소를 바꿔요", self.profile),
             ("요약", "종료된 회차의 전체·장소별 기록을 표시해요", self.history),
             (
@@ -1787,6 +1792,86 @@ class Events(Engine):
         await self.show(e, i.channel)
 
     @ac.describe(
+        번호="최신 설정을 적용할 기존 이벤트 번호",
+        지문양식="생략하면 현재 설정 유지 · 예전 이벤트는 기본 극본체",
+        들여쓰기="생략하면 현재 설정 유지 · 0은 끄기, 기본 1칸",
+    )
+    async def update_event(
+        self,
+        i: discord.Interaction,
+        번호: Number,
+        지문양식: Literal["기본", "자동", "직접"] | None = None,
+        들여쓰기: ac.Range[int, 0, 8] | None = None,
+    ):
+        await i.response.defer(thinking=True, ephemeral=True)
+        await self.guard(i)
+        # 재배포 직후 구버전 파일이 섞였을 때 적용 완료로 오인하지 않도록 한다.
+        from . import event_engine, event_style
+
+        if not hasattr(event_engine, "stage_line") or any(
+            getattr(module, "SCENE_REV", None) != SCENE_REV
+            for module in (event_ai, event_scene, event_format)
+        ):
+            raise Notice(
+                "이벤트 파일 버전이 달라요. R3 파일과 업데이트 패치를 같은 배포에 적용해 주세요."
+            )
+
+        task = self.jobs.get(번호)
+        if task and task is not asyncio.current_task() and not task.done():
+            await asyncio.wait({task}, timeout=180)
+        async with self.db.claim(번호) as (e, save):
+            if e.state == "rejected":
+                raise Notice("취소된 이벤트예요. 진행할 이벤트 번호를 확인해 주세요.")
+            if e.composing:
+                await self.guard(i, admin=True)
+            # Event.load가 누락된 필드를 현재 기본값으로 채운다. 명시적으로 바꾼 설정만 덮어쓴다.
+            e.style_mode = layout_mode(지문양식 or e.style_mode or "기본")
+            e.indent = indent_size(
+                들여쓰기
+                if 들여쓰기 is not None
+                else e.indent
+                if e.indent is not None
+                else 1
+            )
+            drafts = pending = 0
+            for room in e.rooms:
+                drafts += bool(room.preview.get("result"))
+                pending += bool(room.pending.get("messages"))
+                room.preview = {}
+                room.cue = {}
+                # pending에는 전송 중인 본문과 중복 방지 정보가 있어 그대로 이어 보낸다.
+            # change()는 오류 대기와 재시도 횟수를 초기화하므로 버전만 올린다.
+            e.version += 1
+            await save()
+            self.track(e)
+
+        state = "일시정지" if e.suspended_at else NAMES[e.state]
+        rows = [
+            f"**이벤트 #{번호} · {SCENE_REV} 업데이트 완료** · {state} 유지",
+            f"지문 양식 **{e.style_mode}** · 들여쓰기 {e.indent}칸 · 기존 접수와 기억 유지",
+        ]
+        if e.state == "closed":
+            rows.append("완결 기록은 그대로 두고 설정만 갱신했어요.")
+        else:
+            rows.append(
+                "다음에 새로 작성하는 지문부터 적용돼요. 이미 게시한 글은 그대로예요."
+            )
+            if drafts:
+                rows.append(
+                    f"이전 선작성 {drafts}건을 비웠어요. 다음 작성 시 모델 사용량이 발생할 수 있어요."
+                )
+            if pending:
+                rows.append(
+                    f"전송 대기 중인 {pending}곳은 기존 지문을 마친 뒤 적용해요."
+                )
+            if e.style_mode != "직접":
+                example = event_style.format_parts(
+                    e, "바닥에 푸른 불꽃이 번진다.", "## 이제 내 차례야!"
+                )
+                rows.append("**양식 예시**\n" + "\n".join(example))
+        await self.ok(i, "\n".join(rows), panel=e if e.state != "closed" else None)
+
+    @ac.describe(
         번호="현황 또는 찾기에서 확인한 역극 번호",
         턴방식="시간은 마감마다, 지문은 댓글 도착 후, 혼합은 묶음수 또는 시간 중 먼저 충족할 때 진행",
         묶음수="혼합 방식에서 마감 전 진행할 유효 댓글 수 · 기본 3개",
@@ -2689,7 +2774,7 @@ class Events(Engine):
             "관리 역할이 필요하고 스탠다드 승인·일정 확정은 서버 관리자만 가능해요.\n"
             "[포럼] 대상 포럼명과 [장소] 자동을 함께 쓰면 시작 시 첫 장소를 정하고 공고에 링크를 붙여요.\n"
             "**4 · 진행**  `/이벤트 일시정지` · `/이벤트 재개`로 같은 회차를 이어 가요. `/이벤트 모델변경`은 이 이벤트에만 적용돼요. 이동은 AI가 결정하며 `/이벤트 이동`으로 직접 경로를 열 수도 있어요. 문제가 생기면 `포럼정책`과 `장소지정`을 확인하고 `재시도`하세요.\n"
-            "진행·정지 중에는 **항목 편집**에서 긴 원문과 인물 설정을 고쳐요. **표현 양식**에서 기본·자동·직접, 들여쓰기와 출력 토큰을 바꿔요. 직접 양식은 지문 설정의 문체와 분량 칸에 적어요. 시간·지문·혼합 중 선택. 0초는 지문 도착 시 진행, 줄 수 0은 자동이에요. 마감 전 댓글이 바뀌면 선작성 비용이 추가될 수 있어요.\n"
+            "기존 이벤트는 /이벤트 업데이트에서 번호를 선택해요. 진행·정지 중에는 **항목 편집**에서 긴 원문과 인물 설정을 고쳐요. **표현 양식**에서 기본·자동·직접, 들여쓰기와 출력 토큰을 바꿔요. 직접 양식은 지문 설정의 문체와 분량 칸에 적어요. 시간·지문·혼합 중 선택. 0초는 지문 도착 시 진행, 줄 수 0은 자동이에요. 마감 전 댓글이 바뀌면 선작성 비용이 추가될 수 있어요.\n"
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
             "**자동화**  `/이미지 설정`에서 장면 사진 범위와 간격을 정해요. 지문사진에 자동·없음·종류·승인 번호·등록 주소를 쓸 수 있어요. `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "
