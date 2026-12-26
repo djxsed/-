@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 import aiohttp
 
+from request_budget import gpt_request, lower_limit
 from rules import TIERS, Rules, backstory_evidence, form_lines, user_json
 
 log = logging.getLogger("academy")
@@ -1070,21 +1071,42 @@ class AI:
         }
 
         # 원본 요청과 정산 상한을 변경하지 않는다. 진단에는 HTTP 상태와 공개 오류 분류만 노출한다.
-        try:
-            async with self.session.post(
-                URL,
-                json=payload,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=78, connect=10),
-                allow_redirects=False,
-            ) as res:
-                status = res.status
-                try:
-                    data = await res.json(content_type=None)
-                except (ValueError, RecursionError):
-                    data = {}
-        except (aiohttp.ClientError, TimeoutError, OSError) as exc:
-            raise Notice("OpenAI 연결 지연 또는 시간 초과") from exc
+        cache, reduced = True, False
+        while True:
+            wire = gpt_request(payload, cache=cache)
+            try:
+                async with self.session.post(
+                    URL,
+                    json=wire,
+                    headers=headers,
+                    timeout=aiohttp.ClientTimeout(total=78, connect=10),
+                    allow_redirects=False,
+                ) as res:
+                    status = res.status
+                    try:
+                        data = await res.json(content_type=None)
+                    except (ValueError, RecursionError):
+                        data = {}
+            except (aiohttp.ClientError, TimeoutError, OSError) as exc:
+                raise Notice("OpenAI 연결 지연 또는 시간 초과") from exc
+            if status not in (400, 422) or not isinstance(data, dict):
+                break
+            error = data.get("error")
+            if not isinstance(error, dict):
+                break
+            if not reduced and (cap := lower_limit(error, wire.get("max_output_tokens", 0))):
+                payload = dict(payload, max_output_tokens=cap)
+                payload.pop("_event_max", None)
+                reduced = True
+                log.info("OpenAI 출력 한도 조정 · %s · %d", payload["model"], cap)
+                continue
+            if cache and "prompt_cache_options" in wire and "prompt_cache" in str(error):
+                payload = dict(payload)
+                payload.pop("prompt_cache_key", None)
+                cache = False
+                log.info("OpenAI 명시적 캐시 미지원 · 기본 전송으로 재시도")
+                continue
+            break
         if not isinstance(data, dict):
             raise Notice("OpenAI 응답 형식 오류")
         if status != 200 or data.get("error"):
@@ -1104,6 +1126,12 @@ class AI:
                 reason += " · " + param
             log.warning("OpenAI %s HTTP %d · %s", payload["model"], status, reason)
             raise Notice(f"OpenAI HTTP {status} · {reason} 확인이 필요해요.")
+        if "prompt_cache_options" in wire:
+            usage = data.get("usage") or {}
+            details = usage.get("input_tokens_details") or {}
+            log.info("이벤트 GPT · %s · 입력 %s · 캐시 읽기 %s · 쓰기 %s",
+                     wire["model"], usage.get("input_tokens", 0), details.get("cached_tokens", 0),
+                     details.get("cache_write_tokens", 0))
         if data.get("status") == "incomplete":
             raise Notice(
                 "OpenAI 응답 미완료 · 출력 토큰 한도 또는 콘텐츠 필터를 확인하세요."
