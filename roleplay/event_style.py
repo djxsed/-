@@ -5,8 +5,6 @@ from __future__ import annotations
 import re
 from difflib import SequenceMatcher
 
-from ai import Notice
-
 # 따옴표 속 협박, 준비와 선언만으로 공격을 확정하지 않는다.
 ATTACK = re.compile(
     r"후려(?:치|친|차|찬)|찌른|찌르며|찔러|내리(?:치|친|꽂)|내려찍|찍어누르|"
@@ -246,16 +244,17 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe):
     roles = out["roles"]
     name = combat.get("actor", "").strip()
     if name and name not in allowed:
-        raise Notice("전투를 수행할 인물이 이 장소의 허용 명단에 없어요.")
+        return
     if not name:
         name = next(
             (n for n in allowed if any(n in x["지문"] for x in attacks)), allowed[0]
         )
     actor = [part for part in roles if part["name"].strip() == name]
     action = "\n".join(x["action"] for x in actor)
-    impact, counter = (combat.get(k, "").strip() for k in ("impact", "counter"))
-    if any(text and not safe(text, len(text)) for text in (impact, counter)):
-        raise Notice("전투 지문에 비공개 해설이 있어 게시를 보류했어요.")
+    impact, counter = (
+        text if safe(text, len(text)) else ""
+        for text in (combat.get(k, "").strip() for k in ("impact", "counter"))
+    )
     if combat.get("state") == "대상아님" and not impact and not counter:
         return
     explicit = bool(combat.get("actor", "").strip()) and combat.get("state") == "반격"

@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from ai import Notice, digest, obj
 
-from .event_format import align_actors
+from .event_format import align_actors, validate_event
 from .event_routes import key, scene_place
 from .event_scene import (
     BEAT,
@@ -36,7 +36,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R3"
+SCENE_REV = "RP-R3.1"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -466,6 +466,8 @@ class Director:
             ):
                 raise ValueError()
             out = json.loads(parts[0]["text"], object_pairs_hook=_unique)
+            if task in ("turn", "beat") and not _matches(out, schema):
+                validate_event(out, payload["text"]["format"], data)
             if (
                 not _matches(out, schema)
                 or "\x00" in parts[0]["text"]
@@ -578,18 +580,33 @@ class Director:
                 packed.append(batch)
             lines = []
             for chunk in packed:
-                rec = await self.ask(
-                    e.model,
-                    e.world,
-                    "inputs",
-                    "이번 접수의 일부다. 각 화자 표지와 순서를 보존해 시도, 대상, 대사, 사진 첨부 여부, 수치와 조건을 빠짐없이 간추린다. 판정하지 않는다.",
-                    {"장소": r.place, "댓글": chunk},
-                    COMPRESS,
-                    2000,
-                    locked=e.model_locked,
-                )
-                if not rec["record"].strip():
-                    raise Notice("지문을 정리하지 못했어요.")
+                try:
+                    rec = await self.ask(
+                        e.model,
+                        e.world,
+                        "inputs",
+                        "이번 접수의 일부다. 각 화자 표지와 순서를 보존해 시도, 대상, 대사, 사진 첨부 여부, 수치와 조건을 빠짐없이 간추린다. 판정하지 않는다.",
+                        {"장소": r.place, "댓글": chunk},
+                        COMPRESS,
+                        2000,
+                        locked=e.model_locked,
+                    )
+                except (Notice, TimeoutError) as exc:
+                    if any(
+                        word in str(exc)
+                        for word in ("401", "403", "API_KEY", "하루 무료 요청 한도")
+                    ):
+                        raise
+                    rec = {}
+                if not rec.get("record", "").strip():
+                    # 보조 요약 실패 시 화자별 원문의 앞뒤를 남긴다.
+                    size = max(80, 14000 // max(1, len(packed) * len(chunk)))
+                    for row in chunk:
+                        text = row["지문"]
+                        if len(text) > size:
+                            text = text[: size // 2] + " … " + text[-(size // 2) :]
+                        lines.append({**row, "지문": text})
+                    continue
                 lines.append({"화자": "시간순 묶음", "지문": rec["record"]})
         data.update(
             {
@@ -671,17 +688,30 @@ class Director:
             if r.cue.get("signature") == signature:
                 cue = r.cue["beat"]
             else:
-                cue = await self.ask(
-                    e.model,
-                    e.world,
-                    "beat",
-                    PLAN_BEAT,
-                    data,
-                    BEAT,
-                    1850,
-                    locked=e.model_locked,
-                    cache_id=e.eid,
-                )
+                try:
+                    cue = await self.ask(
+                        e.model,
+                        e.world,
+                        "beat",
+                        PLAN_BEAT,
+                        data,
+                        BEAT,
+                        1850,
+                        locked=e.model_locked,
+                        cache_id=e.eid,
+                    )
+                except Notice as exc:
+                    if "event_beat · 무료 응답 검증 실패" not in str(exc):
+                        raise
+                    # 비공개 연출은 선택 단계다. 원고를 공개 작가에게 넘기지 않는다.
+                    cue = {
+                        "focus": r.focus or next(iter(available), ""),
+                        "support": "",
+                        "trigger": "",
+                        "beat": "",
+                        "voice": "",
+                    }
+                    log.info("이벤트 #%s · 무료 연출 생략 · 공개 장면에서 계속", e.eid)
             allowed = select_leads(cue, available, r, lines)
             reasons = []
             beat, voice = scene_brief(
@@ -796,7 +826,11 @@ class Director:
                 model_max=e.output_tokens == -1,
             )
 
-            align_actors(result, allowed)
+            align_actors(result, r.leads)
+            if len(allowed) == 1:
+                for part in result["roles"]:
+                    if not part["name"]:
+                        part["name"] = allowed[0]
             return result
 
         out = await write(data)
@@ -826,14 +860,22 @@ class Director:
         if issue:
             out["progress"] = False
         combat_parts(
-            out, allowed, profile, original, closing=closing, safe=safe_fragment
+            out,
+            list(dict.fromkeys([*allowed, *available])),
+            profile,
+            original,
+            closing=closing,
+            safe=safe_fragment,
         )
         if issue and profile["공격후보_행번호"] and not out.get("short_window"):
             out["progress"] = True
-        if not catalog:
-            out["branches"] = []
+        if not catalog and out["branches"]:
+            out.update(branches=[], finished=False)
         for move in out["branches"]:
             resolve_code(move, catalog)
+            route = e.routes.get(key(move["place"]), {})
+            if route.get("forum") in {f.id for f in catalog.values()}:
+                move["target_forum"] = route["forum"]
         out = public_turn(e, r, out, allowed, lines, closing, directed)
         if not clean(out["note"]) or not (
             clean(out["narration"])

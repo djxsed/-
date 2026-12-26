@@ -1,8 +1,8 @@
-"""무료 이벤트 응답에만 적용한다. 본문·이동·완결 같은 의사결정을 추측하지 않는다."""
+"""이벤트 응답에서 본문과 독립적인 선택 정보를 분리해 복원한다."""
 
 import re
 
-SCENE_REV = "RP-R3"
+SCENE_REV = "RP-R3.1"
 
 
 def actor_name(text, allowed):
@@ -50,79 +50,138 @@ def mismatch(data, schema, path=""):
     return (path or "최상위") + " 값·형식"
 
 
-def repair_turn(data, schema):
+def _text(value):
+    if isinstance(value, list):
+        return "\n".join(x.strip() for x in value if isinstance(x, str))
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _rows(value):
+    if isinstance(value, dict):
+        return [value]
+    return value if isinstance(value, list) else []
+
+
+def _forum(branch, codes, request):
+    place = _text(branch.get("place"))
+    fixed = request.get("지정_장소", {}).get(place)
+    if fixed in codes:
+        return fixed
+    code = _text(branch.get("forum"))
+    if code in codes:
+        return code
+    matches = [
+        k
+        for k, v in request.get("포럼_목록", {}).items()
+        if k in codes and code and v == code
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    if not code:
+        current = request.get("현재_포럼")
+        if current in codes:
+            return current
+        if len(codes) == 1:
+            return codes[0]
+    return None
+
+
+def repair_turn(data, schema, request=None):
+    """명시된 공개 필드만 복구한다. 모델이 보낸 ID나 임의의 전송 옵션은 받지 않는다."""
     if not isinstance(data, dict):
         return
-    for name, default in (
-        ("narration", ""),
-        ("roles", []),
-        ("extras", []),
-        ("clue", ""),
-        ("branches", []),
-        ("picture", "없음"),
-        ("finished", False),
-        ("pace", "일반"),
-        ("minutes", 6),
-        ("progress", False),
-    ):
-        if data.get(name) is None:
-            data[name] = default
-    if "combat" in schema["properties"]:
-        if data.get("combat") is None:
-            data["combat"] = {}
-        combat = data["combat"]
-        if isinstance(combat, dict):
-            for field in ("actor", "impact", "counter"):
-                if combat.get(field) is None:
-                    combat[field] = ""
-            if combat.get("state") is None:
-                combat["state"] = "반격"
+    props = schema["properties"]
+    request = request or {}
+    out = {k: _text(data.get(k)) for k in ("narration", "clue", "note")}
+    for k in ("pace", "picture"):
+        val = _text(data.get(k))
+        out[k] = val if val in props[k]["enum"] else ("일반" if k == "pace" else "없음")
     for k in ("progress", "finished"):
-        val = data[k]
-        if isinstance(val, str) and val.strip().lower() in ("true", "false"):
-            data[k] = val.strip().lower() == "true"
-    if isinstance(data["minutes"], str):
-        found = re.fullmatch(r"([0-9]+)\s*분?", data["minutes"].strip())
-        if found:
-            data["minutes"] = int(found[1])
-    roles = data["roles"]
-    if isinstance(roles, list):
-        for role in roles:
-            if isinstance(role, dict):
-                for k in ("action", "speech"):
-                    if role.get(k) is None:
-                        role[k] = ""
-    branches = data["branches"]
-    if isinstance(branches, list):
-        for branch in branches:
-            if isinstance(branch, dict):
-                branch.setdefault("picture", "없음")
-                # 포럼이 하나뿐일 때에만 누락을 복원한다. 잘못된 코드는 거부한다.
-                codes = (
-                    schema["properties"]["branches"]["items"]["properties"]
-                    .get("forum", {})
-                    .get("enum", [])
-                )
-                if len(codes) == 1:
-                    branch.setdefault("forum", codes[0])
-    # 사라진 기억은 가공하거나 추측하지 않는다. 게시 검증 후 실제 공개문에서 따로 만들게 한다.
-    if data.get("note") is None:
-        data["note"] = ""
+        out[k] = data.get(k) is True or _text(data.get(k)).lower() == "true"
+    minutes = data.get("minutes")
+    if match := re.fullmatch(r"([0-9]{1,12})\s*분?", _text(minutes)):
+        minutes = int(match[1])
+    out["minutes"] = minutes if type(minutes) is int and minutes >= 0 else 6
+    for key in ("roles", "extras"):
+        out[key] = [
+            {k: _text(row.get(k)) for k in props[key]["items"]["properties"]}
+            for row in _rows(data.get(key))
+            if isinstance(row, dict)
+        ]
+    if "combat" in props:
+        combat = data.get("combat")
+        if not isinstance(combat, dict):
+            combat = {}
+        out["combat"] = {
+            k: _text(combat.get(k)) for k in ("actor", "impact", "counter")
+        }
+        state = _text(combat.get("state"))
+        out["combat"]["state"] = (
+            state
+            if state
+            in props["combat"]["properties"]["state"].get(
+                "enum", ("반격", "반격불가", "대상아님")
+            )
+            else "반격"
+        )
+
+    spec = props["branches"]["items"]["properties"]
+    codes = spec.get("forum", {}).get("enum", [])
+    out["branches"] = []
+    moves = _rows(data.get("branches"))
+    if data.get("branches") and not moves:
+        out["finished"] = False
+    for move in moves:
+        if not isinstance(move, dict) or not _text(move.get("place")):
+            out["finished"] = False
+            continue
+        branch = {k: _text(move.get(k)) for k in ("place", "intro", "picture")}
+        if branch["picture"] not in spec["picture"]["enum"]:
+            branch["picture"] = "없음"
+        leads = move.get("leads")
+        if isinstance(leads, str):
+            leads = re.split(r"[,，|/;\n]", leads)
+        if not isinstance(leads, list):
+            out["finished"] = False
+            continue
+        branch["leads"] = [n.strip() for n in leads if isinstance(n, str) and n.strip()]
+        if leads and not branch["leads"]:
+            out["finished"] = False
+            continue
+        if codes:
+            code = _forum(move, codes, request)
+            if not code:
+                out["finished"] = False
+                continue
+            branch["forum"] = code
+        out["branches"].append(branch)
+    if (
+        not out["roles"]
+        and data.get("roles")
+        and not (
+            out["narration"] or out["extras"] or out.get("combat", {}).get("impact")
+        )
+    ):
+        raise EventFormatError("roles 형식")
+    data.clear()
+    data.update(out)
 
 
 def validate_event(data, fmt, request=None):
     schema = fmt["schema"]
     kind = fmt["name"]
     if kind == "event_turn":
-        repair_turn(data, schema)
+        repair_turn(data, schema, request)
     if kind == "event_beat" and isinstance(data, dict):
         if isinstance(data.get("support"), list) and all(
             isinstance(name, str) for name in data["support"]
         ):
             data["support"] = ", ".join(data["support"])
-        for name in ("support", "trigger", "voice"):
-            if data.get(name) is None:
-                data[name] = ""
+        for name in list(data):
+            if name not in schema["properties"]:
+                del data[name]
+        for name in schema["properties"]:
+            data[name] = _text(data.get(name))
     if problem := mismatch(data, schema):
         raise EventFormatError(problem)
     if kind == "event_turn" and not (
@@ -136,26 +195,6 @@ def validate_event(data, fmt, request=None):
         )
     ):
         raise EventFormatError("공개 지문 없음")
-    if (
-        kind == "event_turn"
-        and request
-        and ("이번_장면의_진행" in request or "지금_연기할_한_순간" in request)
-    ):
-        allowed = request.get("현재_주연") or []
-        align_actors(data, allowed)
-        combat = data.get("combat", {})
-        if (
-            allowed
-            and combat.get("actor") == allowed[0]
-            and combat.get("impact", "").strip()
-        ):
-            return
-        if allowed and not any(
-            role["name"].strip() == allowed[0]
-            and (role["action"].strip() or role["speech"].strip())
-            for role in data["roles"]
-        ):
-            raise EventFormatError("roles 중심인물 누락")
     if kind == "event_location" and not data["place"].strip():
         raise EventFormatError("장소 누락")
     if kind == "event_beat" and not data["beat"].strip():

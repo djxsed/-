@@ -85,7 +85,9 @@ def _speaker(scene, m):
         hint = ""
     if key not in scene.participants:
         if len(scene.participants) >= 256:
-            raise Notice("이 장면의 참여자가 너무 많아요. /종료 후 새 장면을 열어 주세요.")
+            # 저장된 참여자 표를 키우지 않고 새 화자도 장면 내에서 구분한다.
+            label = "참여자" + str(int(digest(str(scene.start), str(key))[:12], 16) + 257)
+            return f"{label}({hint})" if hint else label
         label = f"참여자{len(scene.participants) + 1}"
         scene.participants[key] = f"{label}({hint})" if hint else label
     return scene.participants[key]
@@ -329,14 +331,15 @@ class Scene:
                 for k, needed in (("say", a.say), ("act", a.act))
             ):
                 raise ValueError("line count")
-            words = "\n".join(line(x, True) for x in block["say"])
-            moves = "\n".join(line(x, False) for x in block["act"])
-            blocks.append(f"### **[{a.name}]**\n" + "\n\n".join(filter(None, (words, moves))))
+            words = "\n".join(line(x, True) for x in block["say"] if x.strip())
+            moves = "\n".join(line(x, False) for x in block["act"] if x.strip())
+            if words or moves:
+                blocks.append(f"### **[{a.name}]**\n" + "\n\n".join(filter(None, (words, moves))))
         answer = "\n\n".join(blocks)
-        if not isinstance(data["note"], str):
-            raise TypeError("invalid form")
-        if not data["note"].strip():
-            raise ValueError("missing memory")
+        if not answer:
+            raise ValueError("empty scene")
+        if not isinstance(data.get("note"), str) or not data["note"].strip():
+            data["note"] = answer
         return answer, " ".join(data["note"].split())[:450]
 
     @staticmethod

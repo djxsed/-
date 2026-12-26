@@ -136,8 +136,12 @@ class Validation(IsolatedAsyncioTestCase):
                 {},
             )
         )
-        with self.assertRaisesRegex(Notice, "forum"):
-            await c._request(p)
+        result = await c._request(p)
+        turn = json.loads(result["output"][0]["content"][0]["text"])
+        self.assertEqual(turn["branches"], [])
+        self.assertEqual(turn["roles"], OUTPUT["roles"])
+        self.assertFalse(turn["finished"])
+        c._post.assert_awaited_once()
 
     def test_actor_trigger_and_public_filter(self):
         e = new_event(CFG, "스탠다드", **PLOT)
@@ -159,19 +163,118 @@ class Validation(IsolatedAsyncioTestCase):
         )
         self.assertEqual([role["name"] for role in output["roles"]], pair)
         self.assertFalse(output["extras"] or output["narration"])
-        with self.assertRaises(Notice):
-            public_turn(
-                e,
-                r,
-                dict(
-                    OUTPUT,
-                    roles=[dict(name="가람", action="최종 목적은 비공개", speech="")],
+        filtered = public_turn(
+            e,
+            r,
+            dict(
+                OUTPUT,
+                roles=[dict(name="가람", action="최종 목적은 비공개", speech="")],
+            ),
+            pair,
+            lines,
+            False,
+            True,
+        )
+        self.assertFalse(filtered["roles"])
+        self.assertEqual(filtered["narration"], OUTPUT["narration"])
+        self.assertNotIn("비공개", str(filtered))
+
+    async def test_event_12_late_actor_and_moves(self):
+        from test_event_live import scene
+
+        from roleplay.event_ai import Director, cast_of
+        from roleplay.event_engine import event_dialogue
+
+        e, r = scene()
+        e.eid, e.model_locked, e.plot = 12, True, "비공개 연출"
+        e.cast = cast_of("검은 안개,노란 안개")
+        r.leads = list(e.cast)
+        r.forum = 17
+        catalog = {"F1": NS(id=17, name="도시"), "F2": NS(id=19, name="학교")}
+        rp = rp_for()
+        rp.free._post = AsyncMock(
+            side_effect=[
+                (200, chat(dict(focus="검은 안개", beat="검은 안개가 문을 연다.")), {}),
+                (
+                    200,
+                    chat(
+                        dict(
+                            roles=[
+                                {
+                                    "name": "노란안개",
+                                    "action": ["계단에서 뛰어든다.", "길을 막는다."],
+                                }
+                            ],
+                            branches=[
+                                dict(
+                                    place="옥상",
+                                    leads=["노란안개", "노란 안개", "다른 방"],
+                                ),
+                                dict(place="정문", leads=["노란 안개"]),
+                                dict(place="옥상", leads="검은 안개"),
+                                dict(place="운동장", leads=["검은 안개"]),
+                                dict(place="<#1234>", leads=[]),
+                                dict(place="지하", leads=[], forum="F100"),
+                            ],
+                            finished=True,
+                            picture="모름",
+                            pace="기타",
+                            extra="무시",
+                        )
+                    ),
+                    {},
                 ),
-                pair,
-                lines,
-                False,
-                True,
-            )
+            ]
+        )
+        out = await Director(rp).turn(
+            e, r, [{"화자": "학생", "지문": "문을 연다."}], False, 500, catalog
+        )
+        pending = event_dialogue(e, r, out, False)
+        self.assertEqual(pending["messages"][0][0], "노란 안개")
+        self.assertEqual(len(pending["branches"]), 1)
+        self.assertEqual(pending["branches"][0]["leads"], ["노란 안개", "검은 안개"])
+        self.assertEqual(pending["branches"][0]["target_forum"], 17)
+        self.assertFalse(pending["done"])
+        self.assertEqual(rp.free._post.await_count, 2)
+
+    async def test_free_compact_turn_and_npc(self):
+        from test_npc import make_scene
+
+        from roleplay.providers import chat_request
+
+        p = payload()
+        p["input"][1]["content"] = json.dumps(
+            {"현재_장소": "도심 공터", "현재_주연": ["검은 안개"]}
+        )
+        c = rp_for().free
+        c._post = AsyncMock(
+            side_effect=[
+                (200, chat(OUTPUT, "length"), {}),
+                (200, chat({}), {}),
+                (200, chat({"roles": "오류"}), {}),
+                (200, chat({"narration": "지하실 문이 열렸다."}), {}),
+            ]
+        )
+        out = await c._request(p)
+        self.assertIn("지하실 문이 열렸다.", out["output"][0]["content"][0]["text"])
+        compact, mid = c._post.await_args.args
+        self.assertNotIn(
+            "branches", chat_request(compact, mid)["messages"][0]["content"]
+        )
+        self.assertTrue(
+            all(call.args[1].endswith(":free") for call in c._post.await_args_list)
+        )
+        s = make_scene()
+        s.model = FREE_MODEL
+        c._post = AsyncMock(
+            side_effect=[
+                (200, chat({}), {}),
+                (200, chat({"npc_1": {"say": "문이 열렸어."}}), {}),
+            ]
+        )
+        answer, note = s.render(await c._request(s.payload("열어 줘.")))
+        self.assertIn("문이 열렸어.", answer)
+        self.assertTrue(note)
 
 
 class Recovery(EventCase):
