@@ -223,11 +223,15 @@ class Roleplay:
 
     def admin(self, i):
         self.check(i)
-        if i.channel_id != self.cfg.staff or i.user.id not in {
+        from operations.access import in_management
+
+        if not in_management(i, self.cfg) or i.user.id not in {
             i.guild.owner_id,
             *self.opts.managers,
         }:
-            raise Notice("서버장과 지정된 정산 담당자만 관리실에서 사용할 수 있어요.")
+            raise Notice(
+                "서버장과 지정된 정산 담당자만 관리실 또는 관리 카테고리에서 사용할 수 있어요."
+            )
         self.require_wallet()
 
     def scene(self, i, allow_staff=False):

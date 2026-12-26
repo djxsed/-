@@ -1,4 +1,4 @@
-"""허용된 작업만 정형 값으로 실행한다. AI가 제안한 문장은 권한 또는 실행 인자로 사용하지 않는다."""
+"""허용된 작업만 정형 값으로 실행한다. AI가 제안한 값은 검증과 관리자 승인을 통과한 경우만 적용한다."""
 
 from __future__ import annotations
 import time
@@ -37,7 +37,10 @@ OPS = {
     "uncertain": "중단 · 실제 결과 확인 필요",
 }
 BUTTONS = {
-    "approve": "승인",
+    "plan": "조치안 작성",
+    "fast": "수락·실행",
+    "setup": "조치·대상 설정",
+    "approve": "승인만",
     "run": "실행",
     "edit": "내용 수정",
     "retry": "대안 생성",
@@ -55,8 +58,16 @@ BUTTONS = {
 def available(j):
     state, b = j["state"], j["body"]
     if state in ("pending", "approved", "hold"):
+        tools = ["setup", "edit", "retry", "hold", "reject"] + (
+            ["direct"] if j["kind"] == "ticket" else []
+        )
+        if j["kind"] == "ticket" and b.get("combined"):
+            tools.insert(0, "plan")
+        if b.get("needs"):
+            return [x for x in tools if x != "edit"]
         return (
-            (
+            (["fast"] if b.get("combined") and state != "approved" else [])
+            + (
                 ["approve"]
                 if state != "approved"
                 else (
@@ -67,14 +78,15 @@ def available(j):
                     else ["run"]
                 )
             )
-            + ["edit", "retry", "hold", "reject"]
-            + (["direct"] if j["kind"] == "ticket" else [])
+            + tools
         )
     if state == "done":
         return (
             ["update"]
-            if j["kind"] == "meeting"
+            if (j["kind"] == "meeting" or b.get("combined"))
             and b["action"] in REVERSIBLE
+            and not b.get("manual")
+            and not b.get("uncertain_send")
             and not b.get("update_id")
             else []
         ) + (
@@ -98,11 +110,31 @@ def unpack(row):
 def buttons(j):
     v = discord.ui.View(timeout=None)
     for n, key in enumerate(available(j)):
+        b = j["body"]
+        label = BUTTONS[key]
+        if key == "fast":
+            label = (
+                ("수락·답변" if j["kind"] == "ticket" else "수락·게시")
+                if b["action"] not in REVERSIBLE
+                else (
+                    "수락·적용 후 답변"
+                    if j["kind"] == "ticket"
+                    else "수락·적용 후 공지"
+                )
+            )
+        if key == "run":
+            label = (
+                "변경만 적용"
+                if b["action"] in REVERSIBLE
+                else ("답변 전송" if j["kind"] == "ticket" else "공지 게시")
+            )
+        if key == "update" and j["kind"] == "ticket":
+            label = "답변 전송"
         btn = discord.ui.Button(
-            label=BUTTONS[key],
+            label=label,
             row=n // 4,
             style=discord.ButtonStyle.success
-            if key in ("approve", "run", "update")
+            if key in ("fast", "run", "update")
             else discord.ButtonStyle.danger
             if key in ("reject", "undo")
             else discord.ButtonStyle.secondary,
@@ -115,18 +147,36 @@ def buttons(j):
 def card(j):
     b = j["body"]
     kind = "티켓" if j["kind"] == "ticket" else "회의"
+    if b.get("number"):
+        kind = f"제안 {b['number']}번"
     emb = discord.Embed(
-        title=f"{kind} #{j['id']} · {OPS[j['state']]}",
+        title=f"{kind} #{j['id']} · "
+        + (
+            "적용 완료 · 전송 확인 필요"
+            if j["state"] == "done" and "전송 확인 필요" in b.get("result", "")
+            else OPS[j["state"]]
+        ),
         description=clip(b["summary"], 480),
         color=0x297D73 if j["state"] == "done" else 0x465C87,
     )
     for label, key in [
+        ("먼저 조치·대상 설정을 열어 주세요", "needs"),
+        ("추가 문의 · 문안 재확인 필요", "followup"),
         ("근거", "refs"),
         ("원인과 영향", "cause"),
         ("권장 조치", "solution"),
         ("반복 문의", "frequent"),
         ("제안 공지", "proposal"),
-        ("답변 또는 업데이트 초안", "text"),
+        (
+            "보낼 답변"
+            if j["kind"] == "ticket"
+            else (
+                "개발 제안 · 자동 변경 없음"
+                if b["action"] == "개발"
+                else "업데이트 공지"
+            ),
+            "text",
+        ),
         ("처리 결과", "result"),
     ]:
         if key == "proposal" and b["action"] == "개발":
@@ -134,7 +184,7 @@ def card(j):
         if b.get(key):
             emb.add_field(
                 name=label,
-                value=clip(b[key], 930 if key in ("text", "proposal") else 385),
+                value=clip(b[key], 930 if key in ("text", "proposal") else 330),
                 inline=False,
             )
     a = b["action"]
@@ -148,10 +198,32 @@ def card(j):
     if b.get("role"):
         desc += f" · <@{b['uid']}> → <@&{b['role']}>"
     if "before" in b:
-        desc += f"\n기존 {str(b['before'])[:460]} → 변경 {str(b['value'])[:460]}"
+
+        def shown(v):
+            if type(v) is bool:
+                if a == "자동미니":
+                    return "켜기" if v else "끄기"
+                return "역할 있음" if v else "역할 없음"
+            if a == "저속모드":
+                return f"{v}초"
+            return str(v) or "없음"
+
+        desc += f"\n기존 {clip(shown(b['before']), 165)} → 변경 {clip(shown(b['value']), 460)}"
+    elif b.get("needs") and b.get("value"):
+        desc += f"\n검토할 값 · {str(b['value'])[:450]}"
     if b.get("jump"):
         desc += f"\n[문의 바로가기]({b['jump']})"
     emb.add_field(name="실행 미리보기", value=clip(desc, 1010), inline=False)
+    if b.get("combined") and j["state"] in ("pending", "hold", "approved"):
+        if j["kind"] == "ticket" and a == "답변":
+            tip = "수락·답변은 위 문안만 보냅니다. 서버 변경이 필요하면 조치안 작성 또는 조치·대상 설정을 누르세요."
+        elif b.get("needs"):
+            tip = "조치·대상 설정을 마쳐야 승인할 수 있어요."
+        elif a in REVERSIBLE:
+            tip = "수락하면 변경 후 전송해요. 승인만 누르면 적용과 게시를 따로 결정할 수 있어요."
+        else:
+            tip = "수락하면 지정 채널에 문안만 게시합니다."
+        emb.add_field(name="다음 단계", value=tip, inline=False)
     emb.set_footer(
         text=f"요청 {j['requester']} · 처리 {j['actor'] or '미정'} · 버전 {j['rev']}"
     )
@@ -165,13 +237,31 @@ async def display(o, j, message=None):
             message = await ch.fetch_message(j["message"])
         except discord.NotFound:
             pass
-    opts = dict(embed=card(j), view=buttons(j), allowed_mentions=NO_PINGS)
+    emb = card(j)
+    opts = dict(embed=emb, view=buttons(j), allowed_mentions=NO_PINGS)
+    if not ch.permissions_for(o.guild.me).embed_links:
+        text = "\n".join(
+            [
+                f"**{emb.title}**",
+                emb.description,
+                *[f"**{x.name}** · {x.value}" for x in emb.fields],
+            ]
+        )
+        opts.update(content=text, embed=None)
+        if clip(text, 1950) != text:
+            opts.update(
+                content=clip(text, 1750)
+                + f"\n검토 #{j['id']} · 관리실의 링크 첨부 권한을 켜고 /운영 처리목록에서 다시 열어 주세요.",
+                view=None,
+            )
+    elif message and getattr(message, "content", ""):
+        opts["content"] = ""
     if message:
         if message.author.id != o.bot.user.id:
             raise Notice("원본 검토 카드만 수정할 수 있어요.")
         await message.edit(**opts)
     else:
-        msg = await ch.send("", **opts)
+        msg = await ch.send(opts.pop("content", ""), **opts)
         await o.pool.execute(
             "UPDATE academy_events.jobs SET message=$3 WHERE guild=$1 AND id=$2 AND rev=$4",
             o.gid,
@@ -193,8 +283,18 @@ async def create(o, kind, actor, b, origin=None):
             origin,
         )
         if not row:
-            return
-        await o.audit(actor, "검토 요청", {"작업": b["action"]}, job=row["id"], conn=c)
+            # 이전 전송이 권한 오류로 실패했다면 저장된 동일 검토판으로 재개한다.
+            row = await c.fetchrow(
+                "SELECT * FROM academy_events.jobs WHERE guild=$1 AND origin=$2",
+                o.gid,
+                origin,
+            )
+            if not row or row["message"]:
+                return
+        else:
+            await o.audit(
+                actor, "검토 요청", {"작업": b["action"]}, job=row["id"], conn=c
+            )
     await display(o, unpack(row))
     return row["id"]
 
@@ -232,14 +332,15 @@ async def change(o, j, actor, state, op, detail=None):
     return unpack(row)
 
 
-async def generate(o, idea, b):
+async def generate(o, idea, b, *, background=""):
     refs = await o.kb.search(idea, "meeting", n=4)
     report = (await o.bot.events.db.automation())["report"]
-    info = await o.router.ask(
+    info = await o.router.analyze(
         "meeting",
         "서버 개선을 검토한다. 문제와 원인, 구체적 해결 및 부작용을 쓰고 proposal에는 확정 전 공개 제안문, text에는 실행 후 공개 업데이트 문안을 각각 600자 이내 작성한다. 개인 정보와 비공개 근거는 공개 문안에서 제외한다. 개발은 미구현 기획임을 밝힌다.",
         {
             "안건": idea,
+            **({"이번_배경": background} if background else {}),
             "작업": b["action"],
             "값": b.get("value"),
             "회의": report.get("summary", "")[:800],
@@ -428,7 +529,7 @@ async def execute(o, j, user, op):
         raise Notice("설정 변경과 공개 게시에는 관리자 권한이 필요해요.")
     if (
         b.get("ticket")
-        and op in ("run", "approve")
+        and op in ("run", "approve", "fast", "update")
         and not o.tickets.valid(channel(o, b["ticket"]))
     ):
         raise Notice("원래 티켓 채널이 삭제되었거나 카테고리가 바뀌었어요.")
@@ -445,26 +546,62 @@ async def execute(o, j, user, op):
             b["manual"] = True
         result = await change(o, j, user.id, state, BUTTONS[op])
         if j["kind"] == "ticket" and op in ("direct", "resume", "complete", "reject"):
-            if b["action"] == "답변":
+            if b["action"] == "답변" or b.get("combined"):
                 await o.tickets.pause(b["ticket"], op == "direct", user.id)
         return result
+    if op == "plan":
+        if not user.guild_permissions.administrator:
+            raise Notice("서버 관리자만 조치안을 요청할 수 있어요.")
+        from .proposals import ticket_plan
+
+        await ticket_plan(o, b)
+        return await change(o, j, user.id, "pending", "티켓 조치안 작성")
+    if (
+        op == "retry"
+        and b.get("ticket")
+        and not b.get("combined")
+        and b["action"] in REVERSIBLE
+    ):
+        raise Notice("조치·대상 설정에서 실제 작업과 답변을 지정하세요.")
     if op == "retry":
         if j["kind"] == "ticket":
             out = await o.router.ask(
                 "ticket",
                 "확정할 수 없는 일은 명시하고 다른 안전한 답변 문안과 운영진 조치를 제안한다. 실행을 약속하지 않는다.",
-                {k: b.get(k) for k in ("summary", "cause", "text", "solution")},
+                {
+                    k: (clean(b.get(k, ""), 280) if k == "followup" else b.get(k))
+                    for k in (
+                        "summary",
+                        "followup",
+                        "cause",
+                        "text",
+                        "solution",
+                        "action",
+                        "value",
+                    )
+                },
                 obj(text=STR, solution=STR),
             )
             for k, x in out.items():
                 b[k] = sanitized(x, 800)
+            if not b.get("text"):
+                raise Notice("안전한 답변을 만들지 못했어요. 내용을 직접 수정하세요.")
+        elif b.get("replan") or (b.get("needs") and b.get("number")):
+            from .proposals import plan
+
+            updated = await plan(o, b["summary"])
+            j["body"] = dict(updated, number=b["number"])
         else:
             await generate(o, b["summary"], b)
         return await change(o, j, user.id, "pending", "대안 생성")
+    if op not in ("fast", "notice", "run", "update", "undo"):
+        raise Notice("작업을 확인하세요.")
     # 서버 작업 전에 처리권을 커밋한다. 네트워크 결과가 불확실하면 자동 재전송하지 않는다.
     claim = await change(o, j, user.id, "running", BUTTONS[op] + " 시작")
     b = claim["body"]
     state = "done"
+    changed = False
+    sending = False
     try:
         async with o.action_lock:
             if op == "notice":
@@ -472,16 +609,31 @@ async def execute(o, j, user, op):
                 state = "approved"
             elif op == "update":
                 b["update_id"] = await send_text(o, b, "text")
+                if j["kind"] == "ticket":
+                    await o.tickets.pause(b["ticket"], False, user.id)
             elif op == "undo":
                 await apply(o, b, True)
                 state = "reverted"
-            elif op == "run":
+            elif op in ("run", "fast"):
+                deliver = op == "fast" or b["action"] not in REVERSIBLE
+                if deliver:
+                    dest = channel(o, b["dest"])
+                    if (
+                        not b.get("text")
+                        or not dest.permissions_for(o.guild.me).send_messages
+                    ):
+                        raise Notice(
+                            "전송할 문안과 봇의 메시지 보내기 권한을 확인하세요."
+                        )
                 if b["action"] in REVERSIBLE:
                     await apply(o, b)
-                else:
+                    changed = True
+                if deliver:
+                    sending = True
                     b["update_id"] = await send_text(o, b, "text")
-                if j["kind"] == "ticket" and b["action"] == "답변":
-                    await o.tickets.pause(b["ticket"], False, user.id)
+                    sending = False
+                    if j["kind"] == "ticket":
+                        await o.tickets.pause(b["ticket"], False, user.id)
             else:
                 raise Notice("작업을 확인하세요.")
         b["result"] = BUTTONS[op] + " 완료"
@@ -492,6 +644,13 @@ async def execute(o, j, user, op):
             if isinstance(exc, Notice)
             else f"{type(exc).__name__} · Discord {getattr(exc, 'code', '-')} · 실제 반영 여부 확인 후 직접 처리"
         )
+        if changed and sending:
+            # 이미 반영한 조치는 반복하지 않는다. 전송 여부가 불명확할 땐 수동 확인만 허용한다.
+            state = "done"
+            b["uncertain_send"] = not isinstance(
+                exc, (discord.Forbidden, discord.NotFound, Notice)
+            )
+            b["result"] = "변경 적용 완료 · 공지/답변 전송 확인 필요. " + b["result"]
     return await change(
         o,
         claim,
@@ -533,7 +692,12 @@ class Edit(discord.ui.Modal):
                 j["kind"] == "ticket" or j["body"]["action"] == "개발"
             ):
                 continue
-            if k == "text" and j["kind"] == "ticket" and j["body"]["action"] != "답변":
+            if (
+                k == "text"
+                and j["kind"] == "ticket"
+                and j["body"]["action"] != "답변"
+                and not j["body"].get("combined")
+            ):
                 continue
             self.fields.append(k)
             self.add_item(
@@ -563,6 +727,8 @@ class Edit(discord.ui.Modal):
                 raise Notice("수정할 수 없는 상태예요.")
             for k, item in zip(self.fields, self.children):
                 j["body"][k] = clean(item.value, 900)
+            if "text" in self.fields and not j["body"]["text"]:
+                raise Notice("보낼 내용을 입력하세요.")
             if "value" in self.fields:
                 if not i.user.guild_permissions.administrator:
                     raise Notice("관리자만 적용 값을 수정할 수 있어요.")
@@ -596,6 +762,15 @@ class ActionButton(
             if self.op != "edit":
                 await i.response.defer(thinking=True, ephemeral=True)
             o, j = await original(i, self.jid, self.rev)
+            if self.op == "setup" and "setup" in available(j):
+                if not o.is_admin(i):
+                    raise Notice("서버 관리자만 변경 대상을 지정할 수 있어요.")
+                from .proposals import Adjust
+
+                view = Adjust(j, i.user.id)
+                return await i.edit_original_response(
+                    content=view.hint(), view=view, allowed_mentions=NO_PINGS
+                )
             if self.op == "edit" and "edit" in available(j):
                 return await i.response.send_modal(Edit(j))
             result = await execute(o, j, i.user, self.op)

@@ -17,6 +17,12 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 KEY_URL = "https://openrouter.ai/api/v1/key"
 # 장면과 결과 캐시는 하나의 무료 선택지만 기억한다. 실제 HTTP 요청은 아래 ID만 쓴다.
 FREE_MODEL = "무료 모델"
+# 정리 전용 목록. 작문/역극용 무료 모델 순환과 겹치지 않는다.
+READERS = (
+    "prime-intellect/intellect-4:free",
+    "particle-ai/particle-1:free",
+    "recursive/flint-v1.1:free",
+)
 FREE_MODELS = (
     "google/gemma-4-31b-it:free",
     "google/gemma-4-26b-a4b-it:free",
@@ -36,7 +42,11 @@ _TOTAL_SECONDS = 88
 
 
 def chat_request(payload, model=FREE_MODELS[0]):
-    if payload["model"] != FREE_MODEL or model not in FREE_MODELS or not model.endswith(":free"):
+    if (
+        payload["model"] != FREE_MODEL
+        or model not in FREE_MODELS + READERS
+        or not model.endswith(":free")
+    ):
         raise Notice("지정된 무료 모델만 사용할 수 있어요.")
     fmt = payload["text"]["format"]
     # 모든 모델에 같은 JSON 스키마를 안내하고 응답도 같은 규칙으로 검증한다.
@@ -70,7 +80,12 @@ def chat_request(payload, model=FREE_MODELS[0]):
         "temperature": 0.8 if fmt["name"] in ("npc_scene", "event_turn", "event_plan") else 0.1,
         "reasoning": {"enabled": False},
     }
-    if model not in _PROMPT_JSON_ONLY:
+    if model in READERS:
+        # 공급처마다 선택 인자 지원이 다르다. 본문 스키마와 응답 검증은 유지한다.
+        body.pop("temperature")
+        body.pop("reasoning")
+        body["max_tokens"] += 2048
+    elif model not in _PROMPT_JSON_ONLY:
         body["response_format"] = {"type": "json_object"}
     if model == "z-ai/glm-5.3:free":
         # 항상 추론하는 모델에 별도 여유를 둔다. 화면에는 최종 결과만 사용한다.

@@ -8,6 +8,7 @@ import json
 from collections import Counter
 import discord
 from ai import Notice
+from .access import MANAGEMENT_CATEGORY
 from roleplay.bulletin import PRIVATE, redact
 from roleplay.play import WORLD
 from roleplay.event_ai import clean, clip
@@ -54,6 +55,8 @@ class Knowledge:
     def allowed(self, ch, scope):
         o = self.ops
         if not isinstance(ch, discord.TextChannel) or ch.guild.id != o.gid:
+            return False
+        if scope != "admin" and ch.category_id == MANAGEMENT_CATEGORY:
             return False
         if ch.id in (o.staff, o.cfg.get("logs")) or (
             o.cfg.get("category") and ch.category_id == o.cfg["category"]
@@ -359,7 +362,7 @@ async def analyze(o, question):
         + "\n수집 시작 전 기록은 포함되지 않으며 신청자와 실제 참여자는 다를 수 있어요."
     )
     try:
-        out = await o.router.ask(
+        out = await o.router.analyze(
             "server",
             "서버 운영 질문에 답하라. 근거 번호를 붙이고 규정 충돌, 방치 가능성, 활동량 변화는 추정으로 구분한다. 정보가 없으면 명시. '자료로 확인한 내용 / 추정 / 권장 조치'로 구분한다.",
             {

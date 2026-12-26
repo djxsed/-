@@ -5,7 +5,7 @@ from typing import Literal
 import discord
 from discord import app_commands as ac
 from ai import Notice
-from roleplay.providers import FREE_MODEL, FREE_MODELS
+from roleplay.providers import FREE_MODEL, FREE_MODELS, READERS
 from roleplay.rates import MODELS, UNIT
 from roleplay.event_ai import clean, clip, pages
 from roleplay import recruitment
@@ -52,7 +52,7 @@ class Commands:
     def install(self):
         g = ac.Group(
             name="운영",
-            description="관리실에서 티켓·모델·자료·업데이트·기록을 관리합니다",
+            description="관리 카테고리에서 설정을 열거나 업무를 처리합니다",
         )
         for k, desc, func in [
             ("설정", "통합 설정 열기 · 지정한 값만 갱신", self.setup),
@@ -68,7 +68,7 @@ class Commands:
             ("자료", "규정·FAQ·공지 등 수집 또는 제외 채널 지정", self.source),
             ("갱신", "지정 채널에서 최신 운영진 문서 수집", self.sync),
             ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
-            ("티켓", "해당 채널의 AI 응답을 중지하거나 재개", self.ticket),
+            ("티켓", "티켓 응답 상태와 채널 권한 점검 · 중지 또는 재개", self.ticket),
             (
                 "제안",
                 "회의 제안·티켓 조치 검토판 만들기 · 변경 전후와 문안 확인",
@@ -98,9 +98,24 @@ class Commands:
         ]:
             g.command(name=k, description=desc)(func)
         self.bot.tree.add_command(g, guild=self.bot.server)
-        self.bot.add_dynamic_items(actions.ActionButton)
+        from .proposals import IdeaButton
 
+        self.bot.add_dynamic_items(actions.ActionButton, IdeaButton)
+
+    @ac.choices(
+        정리모델=[
+            ac.Choice(name="자동 · 순서대로", value="auto"),
+            *[ac.Choice(name=x + " 우선", value=x) for x in READERS],
+            ac.Choice(name="끄기 · 바로 작성", value="off"),
+        ]
+    )
     @ac.describe(
+        정리모델="업데이트·분석·회고를 먼저 읽을 무료 모델 · 작성 모델은 /운영 모델",
+        티켓="티켓 봇이 채널을 만드는 전용 카테고리",
+        로그="삭제 전 요약을 보관할 비공개 채널",
+        공지="승인한 업데이트를 올릴 채널 · 이벤트 모집은 /이벤트 설정",
+        직원자동중지="켜면 관리자가 티켓에 말할 때 AI 중지 · 기본은 관리자도 질문 가능",
+        티켓끄기="전체 티켓 자동 응답을 끕니다",
         자동회고="회차 종료 후 충돌·보상·밸런스 분석 · 켜면 추가 AI 요청",
         범프알림="지정 채널에서 두 시간마다 수동 실행 알림",
         갱신분="5~1440분 · 0은 수동",
@@ -115,8 +130,10 @@ class Commands:
         범프알림: bool | None = None,
         티켓끄기: bool = False,
         자동회고: bool | None = None,
+        직원자동중지: bool | None = None,
+        정리모델: str | None = None,
     ):
-        await self.begin(i)
+        await self.begin(i, shared=True)
         if 로그 and 로그.permissions_for(i.guild.default_role).view_channel:
             raise Notice("비공개 로그 채널을 선택하세요.")
         if 갱신분 and 갱신분 < 5:
@@ -128,11 +145,13 @@ class Commands:
             "refresh": 갱신분,
             "bump": 범프알림,
             "review": 자동회고,
+            "pause_staff": 직원자동중지,
+            "reader": 정리모델,
         }
         await self.configure(i.user.id, {k: v for k, v in p.items() if v is not None})
         await i.edit_original_response(
             content=ui.settings(self),
-            view=ui.Dashboard(self, i.user.id),
+            view=ui.Dashboard(self),
             allowed_mentions=NO_PINGS,
         )
 
@@ -151,7 +170,7 @@ class Commands:
     async def access(
         self, i: discord.Interaction, 기능: str, 역할: discord.Role | None = None
     ):
-        await self.begin(i)
+        await self.begin(i, shared=True)
         if 역할 and (
             역할.is_default() or 역할.managed or 역할.id in self.cfg.get("grant", [])
         ):
@@ -165,7 +184,7 @@ class Commands:
         await reply(i, ui.settings(self, "권한"))
 
     async def grants(self, i: discord.Interaction, 역할: discord.Role, 허용: bool):
-        await self.begin(i)
+        await self.begin(i, shared=True)
         d = set(self.cfg.get("grant", []))
         if 허용:
             if (
@@ -191,7 +210,7 @@ class Commands:
         대체: str | None = None,
         방식: Literal["자동", "직접"] | None = None,
     ):
-        await self.begin(i)
+        await self.begin(i, shared=True)
         if 방식 == "직접" and 기능 not in ("event", "npc"):
             raise Notice("직접 선택은 이벤트와 역극만 지원해요.")
         cfg = dict(self.router.config(기능))
@@ -240,7 +259,7 @@ class Commands:
         await listing(
             i,
             [
-                f"**{FEATURES.get(r['feature'], r['feature'])} · {r['model']}**\n{r['n']}회 · 오류 {r['f']} · 평균 {r['ms'] / r['n'] / 1000:.1f}초 · 입력 {r['a']} / 출력 {r['b']} · 약 {r['c'] / UNIT:,.3f}원\n{(r['err'] or '')[:100]}"
+                f"**{'자료 정리' if r['feature'] == 'reader' else FEATURES.get(r['feature'], r['feature'])} · {r['model']}**\n{r['n']}회 · 오류 {r['f']} · 평균 {r['ms'] / r['n'] / 1000:.1f}초 · 입력 {r['a']} / 출력 {r['b']} · 약 {r['c'] / UNIT:,.3f}원\n{(r['err'] or '')[:100]}"
                 for r in rows
             ],
         )
@@ -253,7 +272,7 @@ class Commands:
         범위: Literal["공개", "관리실"] = "관리실",
         최신한건: bool = True,
     ):
-        await self.begin(i)
+        await self.begin(i, shared=True)
         d = dict(self.cfg.get("sources", {}))
         key = str(채널.id)
         scope = "public" if 범위 == "공개" else "admin"
@@ -262,7 +281,13 @@ class Commands:
         else:
             if not self.kb.allowed(채널, scope):
                 raise Notice(
-                    "관리실·티켓은 수집할 수 없어요. 공개 자료는 모두가 열람할 수 있어야 해요."
+                    "이 채널은 관리실·로그 또는 티켓 범위예요. 별도 규정이나 FAQ 채널을 고르세요."
+                    if 채널.id in (self.staff, self.cfg.get("logs"))
+                    or (
+                        self.cfg.get("category")
+                        and 채널.category_id == self.cfg.get("category")
+                    )
+                    else "봇의 채널 보기·기록 보기 권한을 확인하세요. 비공개 채널은 범위를 관리실로 지정하세요."
                 )
             if 유형 in ("사례", "회의") and scope == "public":
                 raise Notice("사례와 회의는 관리실 범위로만 등록하세요.")
@@ -280,7 +305,7 @@ class Commands:
         await reply(i, ui.settings(self, "자료"))
 
     async def sync(self, i: discord.Interaction):
-        await self.begin(i)
+        await self.begin(i, shared=True)
         n = await self.kb.refresh()
         await reply(
             i, f"활성 문서 {n}건 · 편집 전 문서와 제외한 채널은 검색에서 빠져요."
@@ -296,19 +321,36 @@ class Commands:
         await self.begin(i, "server")
         await ui.paginate(i, list(pages(await knowledge.analyze(self, 질문))))
 
+    @ac.describe(
+        채널="비우면 카테고리 전체를 점검합니다",
+        동작="기본은 상태 확인 · 중지와 재개는 해당 티켓만 적용",
+    )
     async def ticket(
         self,
         i: discord.Interaction,
-        채널: discord.TextChannel,
-        동작: Literal["중지", "재개"],
+        채널: discord.TextChannel | None = None,
+        동작: Literal["점검", "중지", "재개", "이전중지해제"] = "점검",
     ):
-        await self.begin(i, "ticket")
+        await self.begin(i, "ticket", shared=동작 != "점검")
+        if 동작 == "이전중지해제":
+            if not self.is_admin(i) or 채널:
+                raise Notice(
+                    "관리자 전용 일괄 작업이에요. 채널을 비우거나 개별 재개를 사용하세요."
+                )
+            n = await self.tickets.release_legacy(i.user.id)
+            return await reply(
+                i,
+                f"이전 버전 중지 티켓 {n}개를 재개했어요. 미결 건은 /운영 처리목록에서 확인하세요.",
+            )
+        if 동작 == "점검":
+            return await listing(i, await self.tickets.inspect(채널))
         if not self.tickets.valid(채널):
             raise Notice("설정한 티켓 카테고리에서 골라 주세요.")
         await self.tickets.pause(채널.id, 동작 == "중지", i.user.id)
         await reply(i, f"<#{채널.id}> AI {동작} 완료")
 
     @ac.describe(
+        배경설명="이번 회의 제안에만 참고할 주제 또는 보충 설명",
         안건="직접 쓴 안건 또는 규정·FAQ 문서의 고유 제목",
         제안번호="가장 최근 /서버정보 제안의 번호",
         변경값="주제·규정·FAQ 본문, 저속모드 초, 자동미니 켜기/끄기",
@@ -328,8 +370,14 @@ class Commands:
         역할: discord.Role | None = None,
         공지채널: discord.TextChannel | None = None,
         티켓: discord.TextChannel | None = None,
+        배경설명: ac.Range[str, 1, 900] | None = None,
     ):
         await self.begin(i)
+        from roleplay.bulletin import context_once
+
+        focus = context_once(배경설명)
+        if 티켓 and focus:
+            raise Notice("배경설명은 회의 제안에만 사용할 수 있어요.")
         if 제안번호:
             ideas = (await self.bot.events.db.automation())["report"].get("ideas", [])
             if len(ideas) < 제안번호:
@@ -348,6 +396,7 @@ class Commands:
             raise Notice("공지 채널을 골라 주세요.")
         b = dict(
             summary=clean(안건, 460),
+            combined=not bool(티켓),
             action=작업,
             value=변경값,
             target=getattr(대상채널, "id", None),
@@ -364,7 +413,7 @@ class Commands:
             )
         else:
             try:
-                await actions.generate(self, 안건, b)
+                await actions.generate(self, 안건, b, background=focus)
             except Notice as exc:
                 b.update(
                     cause=f"AI 초안 보류 · {exc}",
@@ -375,7 +424,15 @@ class Commands:
         jid = await actions.create(self, "ticket" if 티켓 else "meeting", i.user.id, b)
         await reply(
             i,
-            f"검토 #{jid} · 미리보기 확인 → 승인 → 실행. 게시 버튼은 공지를 별도로 전송해요.",
+            f"[검토 #{jid} 열기](https://discord.com/channels/{self.gid}/{self.staff}/"
+            + str(
+                await self.pool.fetchval(
+                    "SELECT message FROM academy_events.jobs WHERE guild=$1 AND id=$2",
+                    self.gid,
+                    jid,
+                )
+            )
+            + ") · 변경 전후를 확인하세요. 승인만 선택하면 실행과 게시를 따로 진행할 수 있어요.",
         )
 
     async def jobs(

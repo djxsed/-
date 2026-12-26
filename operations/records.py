@@ -311,7 +311,7 @@ async def review(o, eid):
         "SELECT body FROM academy_events.runs WHERE guild=$1 AND eid=$2", o.gid, eid
     )
     run = json.loads(raw or "{}")
-    output = await o.router.ask(
+    output = await o.router.analyze(
         "summary",
         "운영진용 회고. 주요 사건, 등장·참여 명단, 전투 결과와 밸런스, 상태 변화, 보상 지급 증거, 후속 가능성, 규정·세계관 충돌, 참여와 개선안을 구분한다. 명단과 실제 참가율을 혼동하지 말고 불명은 미확인으로 표시. 정사를 확정하지 않는다.",
         {

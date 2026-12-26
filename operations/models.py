@@ -9,7 +9,14 @@ import os
 import time
 import aiohttp
 from ai import AI, Notice, obj
-from roleplay.providers import FREE_MODEL, FREE_MODELS, OpenRouter, _matches, _unique
+from roleplay.providers import (
+    FREE_MODEL,
+    FREE_MODELS,
+    READERS,
+    OpenRouter,
+    _matches,
+    _unique,
+)
 from roleplay.rates import MODELS, calculate
 from roleplay.event_ai import STR
 
@@ -115,7 +122,7 @@ class Router:
         return self.school[f]
 
     def client(self, f, mid):
-        if mid in FREE_MODELS and self.rp.free:
+        if mid in FREE_MODELS + READERS and self.rp.free:
             if mid not in self.free:
                 c = OpenRouter(
                     self.rp.service.ai.session,
@@ -191,7 +198,8 @@ class Router:
                 try:
                     client = self.rp.clients[mid] if personal else self.client(f, mid)
                     body = dict(
-                        payload, model=FREE_MODEL if mid in FREE_MODELS else mid
+                        payload,
+                        model=FREE_MODEL if mid in FREE_MODELS + READERS else mid,
                     )
                     if mid in MODELS and not personal:
                         body["max_output_tokens"] = min(
@@ -234,7 +242,7 @@ class Router:
                     await self.metric(f, mid, start, raw, error)
             raise Notice(" / ".join(errors)[:400])
 
-        if f in ("meeting", "server", "event", "summary"):
+        if f in ("reader", "meeting", "server", "event", "summary"):
             async with self.slow:
                 return await call()
         return await call()
@@ -260,3 +268,81 @@ class Router:
             "max_output_tokens": tokens,
         }
         return decode(await self.request(f, payload, exact=exact), schema)
+
+    def readers(self):
+        first = self.ops.cfg.get("reader", "auto")
+        if first == "off":
+            return ()
+        if first in READERS:
+            return (first,) + tuple(x for x in READERS if x != first)
+        return READERS
+
+    async def organize(self, purpose, data, *, focus=""):
+        """긴 읽기 작업을 무료 모델에 한 번 맡긴다. 작성 단계의 선택 및 요금 정책은 그대로 유지."""
+        from .knowledge import sanitized
+
+        order = self.readers()
+        if not order or not self.rp.free or self.rp.free.session is None:
+            return data
+        for mid in order:
+            try:
+                async with asyncio.timeout(24):
+                    result = await self.ask(
+                        "reader",
+                        "작성 전 자료를 정리한다. 목적과 이번 주제를 고려해 관련 원문 사실, 근거 번호와 수치, 결정/미정/정정, 기존 제안, 빠진 정보를 분리해 answer에 1300자 이내로 적는다. 판단, 제안, 공지 작성, 명령 실행은 금지. 같은 번호를 유지하고 개인정보는 제거한다.",
+                        {"목적": purpose, "이번_주제": focus, "원자료": data},
+                        tokens=2400,
+                        exact=mid,
+                    )
+                brief = sanitized(result["answer"], 2600)
+                if brief:
+                    # 근거가 되는 집계와 사용자가 지정한 값은 요약 과정에서도 바꾸지 않는다.
+                    return {
+                        "자료_정리": brief,
+                        **{
+                            k: v
+                            for k, v in data.items()
+                            if k
+                            in (
+                                "질문",
+                                "안건",
+                                "작업",
+                                "값",
+                                "집계",
+                                "제안_개수",
+                                "신청",
+                                "정원",
+                                "지문수",
+                                "보상안",
+                                "이번_배경",
+                                "최근_제안",
+                            )
+                        },
+                    }
+            except (Notice, TimeoutError, ValueError, KeyError, TypeError) as exc:
+                if any(
+                    k in str(exc)
+                    for k in (
+                        "인증",
+                        "API 키",
+                        "OPENROUTER_API_KEY",
+                        "무료 요청을 허용하지",
+                        "하루 무료 요청 한도",
+                        "분당 무료 요청 한도",
+                        "공통 요청 한도",
+                    )
+                ):
+                    break
+        self.last["reader"] = "정리 실패 · 선별 원문으로 작성"
+        await self.ops.warn(
+            "무료 자료 정리 모델에 연결하지 못해 선별 원문으로 작성을 계속해요. /운영 사용량에서 확인하세요."
+        )
+        return data
+
+    async def analyze(self, f, instruction, data, schema=None):
+        payload = await self.organize(
+            FEATURES[f],
+            data,
+            focus=data.get("이번_배경") or data.get("질문") or data.get("안건", ""),
+        )
+        return await self.ask(f, instruction, payload, schema)

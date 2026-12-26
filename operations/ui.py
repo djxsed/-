@@ -2,6 +2,7 @@
 
 import discord
 from service import NO_PINGS
+from ai import Notice
 from roleplay.event_ai import clip
 from .models import FEATURES
 
@@ -53,14 +54,40 @@ def model_text(o):
     )
 
 
+def reader_text(o):
+    order = " → ".join(m.split("/")[1].split(":")[0] for m in o.router.readers())
+    if not order:
+        return "정리 생략 · 바로 작성"
+    if not o.bot.rp.free:
+        return "OpenRouter 키 없음 · 바로 작성"
+    return order
+
+
+GUIDE = """## 처음 사용하는 관리자
+**1　티켓**　아래에서 티켓 카테고리를 지정하고 ‘티켓 점검’을 누르세요. /운영 자료에서 모두 읽을 수 있는 규정과 FAQ를 연결하면 근거가 있는 질문에 바로 답해요.
+**2　제안**　공지 채널을 정한 뒤 /서버정보 제안 → 배경설명에 이번 주제를 적으세요. 제안 번호를 누르면 관리실에 검토판이 생겨요.
+**3　검토**　내용 수정은 문안, 조치·대상 설정은 실제 작업과 대상을 바꿔요. 결과와 전송할 문구를 함께 확인한 뒤 수락하세요.
+**4　진행 확인**　/운영 처리목록에서 티켓 또는 회의를 고르세요. 처리된 변경은 전체를 켜고 번호로 다시 열면 복구 가능한 작업을 취소할 수 있어요.
+**더 보기**　/운영 분석 · /서버정보 실행 · /이벤트 도움말 · /운영 공고수정
+-# 설정판은 7분간 함께 쓸 수 있어요. 만료되면 /운영 설정으로 다시 여세요."""
+
+
 def settings(o, tab="기본"):
     cfg = o.cfg
 
     def ch(k, default=None):
         return f"<#{cfg.get(k, default)}>" if cfg.get(k, default) else "미지정"
 
+    if tab == "처음 사용":
+        return GUIDE
     if tab == "모델":
-        return "## 기능별 모델\n" + model_text(o) + "\n/운영 모델 · 진단 · 사용량"
+        return (
+            "## 자료 정리\n"
+            + reader_text(o)
+            + "\n## 기능별 모델\n"
+            + model_text(o)
+            + "\n/운영 모델 · 진단 · 사용량"
+        )
     if tab == "자료":
         rows = [
             f"<#{k}> · {v['label']} · {'관리 전용' if v['scope'] == 'admin' else '공개'} · {'최신 1건' if v['latest'] else '여러 건'}"
@@ -83,22 +110,59 @@ def settings(o, tab="기본"):
     if tab == "기록":
         return f"## 기록과 변경 이력\n로그 {ch('logs', o.staff)} · /운영 이력 · 자동회고 {'켜짐' if cfg.get('review') else '꺼짐'}\n/운영 기록 → 회고 → 분류 → 기록삭제 → 복구\n영구삭제는 30일 후 별도 확인 · 자동 삭제 없음\n/기록설정 에서 공개 기록 채널을 지정하세요."
     return (
-        f"## 운영 설정\n필수 · 관리실 <#{o.staff}>　로그 {ch('logs', o.staff)}\n"
+        f"## 운영 설정 · 관리자 공유\n관리실 <#{o.staff}>　로그 {ch('logs', o.staff)}\n"
         f"티켓 카테고리 · {ch('category')}　공지 · {ch('announce')}\n"
         f"자료 갱신 · {cfg.get('refresh', 0) or '수동'}{('분' if cfg.get('refresh') else '')}　범프 알림 · {'켜짐' if cfg.get('bump') else '꺼짐'}\n"
-        "/운영 설정 에서 바꿀 값만 선택하세요. 티켓을 켜려면 카테고리를 지정하세요.\n"
-        "**티켓** /운영 티켓 · 처리목록 · 제안\n**회의** /서버정보 설정 → 제안 → /운영 제안\n"
+        f"관리자 발언 시 티켓 중지 · {'켬' if cfg.get('pause_staff') else '끔'}\n"
+        f"자료 정리 · {reader_text(o)}\n"
+        "아래에서 채널을 고르면 바로 저장돼요. 다른 값은 /운영 설정에서 변경하세요.\n"
+        "**티켓** /운영 티켓 · 처리목록 · 제안\n**회의** /서버정보 제안 → 번호 선택 → 관리실 검토\n"
         "**이벤트** /이벤트 설정 → /운영 공고수정\n**분석** /운영 자료 → 갱신 → 분석"
     )
 
 
 class Dashboard(discord.ui.View):
-    def __init__(self, o, owner):
+    def __init__(self, o):
         super().__init__(timeout=420)
-        self.o, self.owner = o, owner
+        self.o = o
 
     async def interaction_check(self, i):
-        return self.owner == i.user.id and self.o.is_admin(i)
+        try:
+            self.o.guard(i)
+        except Notice as exc:
+            await i.response.send_message(str(exc), ephemeral=True)
+            return False
+        return self.o.is_admin(i)
+
+    async def on_error(self, i, error, item):
+        text = (
+            str(error)
+            if isinstance(error, Notice)
+            else "저장 결과를 /운영 설정에서 다시 확인하세요."
+        )
+        if i.response.is_done():
+            await i.followup.send(text, ephemeral=True)
+        else:
+            await i.response.send_message(text, ephemeral=True)
+
+    @discord.ui.button(label="처음 사용", style=discord.ButtonStyle.primary, row=3)
+    async def first(self, i, button):
+        await i.response.edit_message(
+            content=GUIDE, view=self, allowed_mentions=NO_PINGS
+        )
+
+    @discord.ui.button(label="티켓 점검", row=3)
+    async def check(self, i, button):
+        await i.response.defer(ephemeral=True, thinking=True)
+        from roleplay.event_ai import pages
+
+        await paginate(i, list(pages("\n".join(await self.o.tickets.inspect()))))
+
+    @discord.ui.button(label="현재 설정", row=3)
+    async def home(self, i, button):
+        await i.response.edit_message(
+            content=settings(self.o), view=self, allowed_mentions=NO_PINGS
+        )
 
     @discord.ui.select(
         placeholder="설정 항목 보기",

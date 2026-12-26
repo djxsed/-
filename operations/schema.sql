@@ -68,6 +68,15 @@ CREATE TABLE IF NOT EXISTS academy_events.applications (
     PRIMARY KEY(guild,tid)
 );
 CREATE INDEX IF NOT EXISTS ops_recruit ON academy_events.runs(guild,(body->>'recruitment'));
+-- 입력 대기/사람 처리 상태를 분리한다. 기존 담당자가 일시 정지한 티켓은 유지한다.
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS pause_reason text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS academy_events.idea_sets (
+    guild bigint NOT NULL, batch text NOT NULL, channel bigint NOT NULL,
+    ideas text[] NOT NULL, created timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(guild,batch)
+);
+ALTER TABLE academy_events.idea_sets ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON academy_events.idea_sets FROM PUBLIC;
+
 DO $lock$
 DECLARE t text;
 BEGIN
@@ -85,3 +94,4 @@ BEGIN
     EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA academy_events FROM %I',n);
   END LOOP;
 END $priv$;
+

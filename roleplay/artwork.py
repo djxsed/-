@@ -293,7 +293,7 @@ class Pictures:
         하루검색: ac.Range[int, 0, 10000] | None = None,
     ):
         self.events.admin_room(i)
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=False)
         opts = {
             "mode": 방식,
             "scope": 범위,
@@ -311,7 +311,7 @@ class Pictures:
 
     async def status(self, i: discord.Interaction):
         self.events.admin_room(i)
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=False)
         await self.events.ok(i, await self.summary())
 
     async def check(self, i: discord.Interaction):

@@ -232,6 +232,15 @@ class AcademyBot(discord.Client):
     async def on_guild_channel_create(self, channel):
         await self.ops.tickets.new(channel)
 
+    async def on_guild_channel_update(self, before, after):
+        if self.ops.tickets.valid(after):
+            await self.ops.tickets.new(after)
+            if (
+                getattr(before, "category_id", None) != after.category_id
+                or not before.permissions_for(after.guild.me).view_channel
+            ):
+                await self.ops.tickets.recover(scan=True)
+
     async def on_raw_reaction_remove(self, payload):
         await reaction(self.events, payload)
 
@@ -291,6 +300,7 @@ class AcademyBot(discord.Client):
         if payload.guild_id != self.service.cfg.guild:
             return
         await self.ops.changed(payload.channel_id)
+        self.ops.tickets.deleted(deleted)
         self.rp.engine.deleted(payload.channel_id, deleted)
         approved = self.service.passed.get(payload.channel_id)
         if not approved or approved.message_ids.isdisjoint(deleted):

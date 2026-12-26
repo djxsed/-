@@ -12,6 +12,7 @@ from typing import Literal
 import discord
 from discord import app_commands as ac
 
+from operations.access import in_management
 from ai import Notice
 from service import NO_PINGS, plain, review_roles
 
@@ -431,8 +432,8 @@ class Events(Engine):
             return []
 
     async def guard(self, i, *, configure=False, admin=False):
-        if i.guild_id != self.api.cfg.guild or i.channel_id != self.api.cfg.staff:
-            raise Notice("지정된 서버의 관리실에서만 사용할 수 있어요.")
+        if not in_management(i, self.api.cfg):
+            raise Notice("관리실 또는 관리 카테고리에서 사용할 수 있어요.")
         if not self.db:
             raise Notice(
                 "이벤트 DB가 연결되지 않았어요. DATABASE_URL과 기존 Supabase 연결을 확인해 주세요."
@@ -1880,19 +1881,20 @@ class Events(Engine):
 
     def admin_room(self, i):
         if (
-            i.guild_id != self.api.cfg.guild
-            or i.channel_id != self.api.cfg.staff
+            not in_management(i, self.api.cfg)
             or not i.user.guild_permissions.administrator
         ):
-            raise Notice("서버 관리자가 지정된 관리실에서 실행할 수 있어요.")
+            raise Notice(
+                "서버 관리자가 관리실 또는 관리 카테고리에서 실행할 수 있어요."
+            )
         if not self.db:
             raise Notice(
                 "서버 설정을 저장할 수 없어요. 기존 DATABASE_URL과 Render 로그를 확인해 주세요."
             )
 
     async def help(self, i: discord.Interaction):
-        if i.guild_id != self.api.cfg.guild or i.channel_id != self.api.cfg.staff:
-            raise Notice("지정된 서버의 관리실에서 열어 주세요.")
+        if not in_management(i, self.api.cfg):
+            raise Notice("관리실 또는 관리 카테고리에서 열어 주세요.")
         await i.response.send_message(
             "## 이벤트 운영 순서\n"
             "**1 · 처음 한 번**  `/이벤트 설정`에서 관리역할·공지와 미니알림·스탠다드알림을 선택해요. 같은 역할이면 알림역할로 한 번에 지정해요.\n"
@@ -1967,7 +1969,7 @@ class Events(Engine):
         끄기: bool = False,
     ):
         self.admin_room(i)
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=False)
         pref = await self.db.preferences()
         if 채널 and 끄기:
             raise Notice("기록 채널 지정과 끄기 중 한 가지만 선택해 주세요.")
@@ -2054,7 +2056,7 @@ class Events(Engine):
                             f"**이 글의 역극 #{e.eid} · {e.episode}화 · {NAMES[e.state]}**\n{roster_text(names, [])}"
                         )
         staff = False
-        if i.channel_id == self.api.cfg.staff:
+        if in_management(i, self.api.cfg):
             cfg, _ = await self.db.config()
             staff = i.user.guild_permissions.administrator or any(
                 r.id in cfg.get("managers", [cfg.get("manager")]) for r in i.user.roles
@@ -2114,12 +2116,13 @@ class Events(Engine):
         요괴: discord.Role | None = None,
     ):
         if (
-            i.guild_id != self.api.cfg.guild
-            or i.channel_id != self.api.cfg.staff
+            not in_management(i, self.api.cfg)
             or not i.user.guild_permissions.administrator
         ):
-            raise Notice("관리실에서 서버 관리자만 실행할 수 있어요.")
-        await i.response.defer(thinking=True, ephemeral=True)
+            raise Notice(
+                "관리실 또는 관리 카테고리에서 서버 관리자만 실행할 수 있어요."
+            )
+        await i.response.defer(thinking=True, ephemeral=False)
         selected = (보유자, 학생, 요괴)
         ids = self.bot.service.role_ids
         if any(selected):

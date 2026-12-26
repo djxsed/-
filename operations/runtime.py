@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+import weakref
 import json
 import logging
 import time
@@ -14,6 +15,7 @@ from service import NO_PINGS
 from roleplay.event_store import dump
 from roleplay.play import Actor, Scene
 from roleplay import recruitment
+from .access import in_management, MANAGEMENT_CATEGORY
 from .commands import Commands
 from .models import Router
 from .knowledge import Knowledge
@@ -32,6 +34,7 @@ class Operations(Commands):
         self.cfg = {}
         self.db = self.pool = self.worker = None
         self.action_lock = asyncio.Lock()
+        self.plan_locks = weakref.WeakValueDictionary()
         self.config_lock = asyncio.Lock()
         self.router = Router(self)
         self.kb = Knowledge(self)
@@ -65,13 +68,13 @@ class Operations(Commands):
     def is_admin(self, i):
         return (
             i.guild_id == self.gid
-            and i.channel_id == self.staff
+            and in_management(i, self.bot.service.cfg)
             and i.user.guild_permissions.administrator
         )
 
     def guard(self, i, scope=None):
-        if i.guild_id != self.gid or i.channel_id != self.staff:
-            raise Notice("지정된 서버의 관리실 전용이에요.")
+        if not in_management(i, self.bot.service.cfg):
+            raise Notice("관리실 또는 관리 카테고리 안에서 실행하세요.")
         if not self.is_admin(i):
             allowed = self.cfg.get("managers", {}).get(scope)
             if not allowed or not any(r.id == allowed for r in i.user.roles):
@@ -82,9 +85,9 @@ class Operations(Commands):
                 "운영 DB가 잠겨 있어요. DATABASE_URL과 시작 로그를 확인하세요."
             )
 
-    async def begin(self, i, scope=None):
+    async def begin(self, i, scope=None, *, shared=False):
         self.guard(i, scope)
-        await i.response.defer(ephemeral=True, thinking=True)
+        await i.response.defer(ephemeral=not shared, thinking=True)
 
     async def open(self):
         if self.bot.events.db:
@@ -138,6 +141,8 @@ class Operations(Commands):
     async def configure(self, actor, patch):
         if not patch:
             return
+        if patch.get("category") == MANAGEMENT_CATEGORY:
+            raise Notice("관리 카테고리와 티켓 전용 카테고리를 구분하세요.")
         async with self.config_lock:
             async with self.db.tx() as c:
                 raw = await c.fetchval(
@@ -233,7 +238,10 @@ class Operations(Commands):
             return True
         if m.author.bot or m.webhook_id:
             return False
-        if m.channel.id != self.staff:
+        if (
+            m.channel.id != self.staff
+            and getattr(m.channel, "category_id", None) != MANAGEMENT_CATEGORY
+        ):
             self.hits[m.channel.id] += 1
         if (
             m.channel.id == m.id
@@ -403,11 +411,6 @@ class Operations(Commands):
 
     async def startup(self):
         await self.recover_scenes()
-        if self.cfg.get("category"):
-            for ch in self.guild.text_channels:
-                if self.tickets.valid(ch):
-                    await self.tickets.new(ch)
-        await self.tickets.recover(scan=True)
         for e in await self.bot.events.db.active():
             if e.recruitment and e.migrated and e.state in recruitment.OPEN:
                 try:
@@ -426,6 +429,8 @@ class Operations(Commands):
             self.kb.invalidate()
             await self.kb.refresh()
             self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
+
+        await self.tickets.recover(scan=True)
 
     async def run(self):
         first = True
