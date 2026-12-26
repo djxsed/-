@@ -171,9 +171,12 @@ class Unit(IsolatedAsyncioTestCase):
         rp = rp_for()
         async with AcademyBot(rp.service, rp) as bot:
             group = bot.tree.get_command("이벤트", guild=bot.server).to_dict(bot.tree)
-            self.assertEqual(len(group["options"]), 19)
+            self.assertEqual(len(group["options"]), 22)
             commands = {c["name"]: c for c in group["options"]}
-            self.assertTrue({"도움말", "찾기", "삭제", "장문"} <= commands.keys())
+            self.assertTrue(
+                {"도움말", "찾기", "삭제", "장문", "재개", "일시정지", "모델변경"}
+                <= commands.keys()
+            )
             self.assertTrue(commands["현황"]["options"][0]["autocomplete"])
             self.assertEqual(
                 [o["name"] for o in commands["원고"]["options"]], ["제목", "파일"]
@@ -353,6 +356,16 @@ class EventCase(IsolatedAsyncioTestCase):
         data = json.loads(p["input"][1]["content"])
         self.payloads.append(data)
         kind = p["text"]["format"]["name"]
+        if kind == "event_beat":
+            return result(
+                {
+                    "focus": "가람",
+                    "support": "",
+                    "trigger": "",
+                    "beat": "손을 들어 앞을 막는다.",
+                    "voice": "낮은 목소리",
+                }
+            )
         if kind == "event_turn":
             if data["현재_장소"] == "정문" and data["첫_장면"] and data["회차"] == 1:
                 return result(dict(OUTPUT, branches=[MOVE]))
@@ -1165,7 +1178,9 @@ class LongWriting(EventCase):
             any("봄봄봄" in m.content for m in self.news.messages.values())
         )
         await self.en.ai.turn(e, e.rooms[0], [], False, 400)
-        self.assertEqual(self.payloads[-1]["큰_이야기"], d.plot)
+        self.assertEqual(self.payloads[-2]["큰_이야기"], d.plot)
+        self.assertNotIn("큰_이야기", self.payloads[-1])
+        self.assertNotIn("봄봄봄", json.dumps(self.payloads[-1], ensure_ascii=False))
 
     async def test_large_sectioned_manuscript(self):
         words = "장면 속 이야기🌟\n" * 7000 + "결말"

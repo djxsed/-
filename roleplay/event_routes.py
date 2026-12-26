@@ -236,7 +236,7 @@ class Routing:
         fid = spec.get("forum")
         if not fid:
             fid = (
-                e.forum
+                e.relocation.get("forum", e.forum)
                 if parent is None
                 else self.infer(place, parent.forum, e.notify, hint=hint)
             )
@@ -315,3 +315,40 @@ class Routing:
             valid_thread(self.guild, f, found)
         self.unoccupied(e, found)
         return found
+
+
+# '[장소] 헌티드-아카데미 채널 안에서 포스트 생성'은 배경 이름이 아니다.
+_AUTO_POST = re.compile(
+    r"^(?P<name>.*?)\s*(?:(?:포럼|채널)(?:\s*채널)?\s*)?"
+    r"(?:(?:안|내|안쪽)\s*)?(?:에서|에)?\s*(?:새로운?\s*|새\s*)?"
+    r"(?:포스트|게시글|글)(?:을|를)?\s*(?:생성|작성|만들기|만들어)(?:해\s*주세요|하기|한다)?[.!\s]*$"
+)
+
+
+def auto_forum_name(place):
+    """None은 구체적인 장소, 빈 문자열은 포럼을 별도로 지정한 자동 배치."""
+    place = place.strip()
+    if place in ("자동", "AI 자동", "자동 배치", "자동 생성"):
+        return ""
+    match = _AUTO_POST.fullmatch(place)
+    if match:
+        return match["name"].strip().removeprefix("#").strip()
+    return None
+
+
+def scene_place(value):
+    """모델이 채널 ID·링크·생성 지시 또는 공개 줄거리를 제목으로 쓰지 못하게 한다."""
+    place = " ".join(value.split())
+    if (
+        auto_forum_name(place) is not None
+        or not key(place)
+        or len(place.encode("utf-16-le")) > 96
+        or re.search(
+            r"[<>{}@:/\\\[\]#\x00-\x1f]|\d{15,}|https?|discord\.gg|(?:반전|비공개|최종\s*보스|스포일러|줄거리)",
+            value,
+            re.I,
+        )
+        or EVENT_TITLE.match(place)
+    ):
+        raise Notice("구체적인 장소명을 확인해 주세요. 예시 · 하람고등학교 운동장")
+    return place

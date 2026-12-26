@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from pathlib import Path
 import json
 import logging
 import secrets
 import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 from ai import Notice
 
@@ -43,6 +43,13 @@ class Room:
     hook: int = 0
     linked: bool = True
     warned_hook: bool = False
+    # 이전 포스트에서 아직 처리하지 못한 접수 구간. 지문 원문은 저장하지 않는다.
+    source: dict = field(default_factory=dict)
+    failed_at: int = 0
+    focus: str = ""
+    public_log: str = ""
+    entry: str = ""
+    cue: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -112,6 +119,12 @@ class Event:
     migrated: bool = False
     panel_id: int = 0
     checks: int = 0
+    model_locked: bool = False
+    suspended_at: int = 0
+    paused_seconds: int = 0
+    relocation: dict = field(default_factory=dict)
+    auto_scene: bool = False
+    active_thread: int = 0
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)
@@ -136,6 +149,8 @@ class Event:
         self.retry = self.failures = 0
 
     def alarm(self):
+        if self.suspended_at and self.state == "live":
+            return None
         if self.retry:
             return self.retry
         if (
@@ -728,7 +743,7 @@ class Archive:
                             e.last,
                             e.kind,
                             e.title,
-                            list(dict.fromkeys([*e.performed, *e.cast])),
+                            list(dict.fromkeys(e.performed)),
                             e.guests,
                             e.public_text,
                             dump(

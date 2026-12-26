@@ -11,10 +11,23 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlsplit
 
-from ai import Notice, obj
+from ai import Notice, digest, obj
 
+from .event_routes import key, scene_place
+from .event_scene import (
+    BEAT,
+    DIRECT,
+    LOCATION,
+    LOCATION_RULE,
+    PLAN_BEAT,
+    public_turn,
+    safe_fragment,
+    select_leads,
+    staged,
+    visible_previous,
+)
 from .play import WORLD
-from .providers import FREE_MODEL, _matches, _unique
+from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
@@ -261,6 +274,33 @@ def choose(rp, label=None, *, feature="event"):
     )
 
 
+def fixed_model(rp, label):
+    """개별 이벤트에서 명시한 모델은 서버 자동 선택보다 우선한다."""
+    if label in FREE_MODELS:
+        if not getattr(rp, "ops", None):
+            raise Notice("개별 무료 모델은 운영 모듈 연결 후 지정해 주세요.")
+        rp.ops.router.client("event", label)
+        return label
+    for mid, title in models(rp).items():
+        if label in (mid, title, title.removesuffix(" 모델")):
+            if getattr(rp, "ops", None):
+                rp.ops.router.client("event", mid)
+            return mid
+    raise Notice(
+        "이벤트에 허용된 모델과 API 키를 확인해 주세요. 유료는 EVENT_ALLOW_PAID=1 및 NPC_MODELS 등록이 필요해요."
+    )
+
+
+def current_model(rp, e):
+    if e.model_locked:
+        return fixed_model(rp, e.model)
+    if getattr(rp, "ops", None):
+        mid = rp.ops.router.default("event", e.model)
+        rp.ops.router.client("event", mid)
+        return mid
+    return choose(rp, e.model)
+
+
 def world(extra):
     if not WORLD.strip():
         raise Notice("prompts/npc.txt에 기본 세계관을 먼저 등록해 주세요.")
@@ -309,27 +349,6 @@ TURN = obj(
         ),
     ),
 )
-
-DIRECT = """이벤트의 한 장소만 진행한다. 다른 장소의 소식은 합리적으로 전달되었을 때만 인물에게 알려진다.
-이번_지문은 같은 접수 구간의 시간순 댓글이다. 화자 표지별로 행동, 위치, 부상과 대상을 구별한다. 같은 이름이라도 표지가 다르면 별개다.
-참여자마다 시도한 행동을 인과적으로 다룬다. 플레이어의 대사·감정·다음 행동이나 승패를 대신 결정하지 않는다. 예정된 반전과 비공개 설정은 제때 드러낸다.
-첫 장면이면 바로 참여할 수 있는 사건과 선택지를 보여 준다. 중간 진입도 가능하게 한다.
-narration은 배경과 상황을 다룬다. 지문 분량은 한 턴 전체에 적용한다. roles는 이번 턴 안에서 실제로 벌어진 행동과 대화를 시간순으로 담는다.
-현재_주연은 이 장소에서 연기할 수 있는 후보 명단이다. 큰_이야기와 기타의 등장 시기, 직전_연기와 인물별 동기를 먼저 확인한다. 아직 등장할 때가 되지 않았거나 퇴장했거나 행동할 수 없는 인물, 다른 장소의 주연은 이번 연기에서 제외한다.
-대화가 한 명에게 집중되거나 결정적 행동의 여운이 중요한 순간은 한 명을 깊게 다룬다. 매 턴 순번대로 교대하거나 전원이 한마디씩 하는 구성을 피한다.
-여러 명의 이해관계가 부딪히거나 연계 행동이 필요한 순간은 같은 턴에 여러 주연이 서로 영향을 주고받게 한다. 플레이어가 한 명만 불러도 다른 보스가 가로막거나, 명령에 반발하거나, 서로의 빈틈을 메울 수 있다.
-각 반응은 직전 행동의 결과로 다음 인물의 판단이나 전황을 바꾼다. 같은 뜻을 반복하는 반응은 생략한다. 장면이 바뀌거나 플레이어가 개입할 순간에 멈춰 반격과 선택의 여지를 남긴다.
-roles의 한 항목에는 한 인물만 쓴다. A의 지시 → B의 거부와 행동 → A의 대응처럼 같은 주연도 순서에 맞춰 다시 쓸 수 있다. name은 현재_주연의 이름 그대로, action은 움직임과 반응, speech는 그 인물의 발화만 넣고 침묵이면 비운다.
-첫 장면에는 등장 시점이 된 주연이 있다면 최소 한 명을 연기한다. 주연에 이름표를 붙이지 않는다. 주연의 대사와 행동은 narration이나 extras에 섞지 않는다.
-extras는 엑스트라·잡몹 전용으로 짧게 모은다. 강조는 짧은 **핵심어**에만 사용한다. note는 현재까지 인물별 지식, 직전 선택, 갈등, 소지품과 미해결 고리를 포함한 누적 기록 450자 이내다.
-pace와 minutes는 다음 지문의 예상 난도와 설정 범위에 맞춘다. 휴식은 짧은 대화, 일반은 기술·전투, 대형은 긴 지문이다.
-progress는 사건에 실질적인 진전이 있었는지다. clue에는 맥락상 가능한 구체적인 단서를 한 문장으로 쓴다. 지연 시 목표를 좁히고 돌파구를 보여 준다.
-동시에 장소를 나누면 이익이 명확할 때만 branches에 새 장소와 그곳으로 갈 현재 주연, 짧은 장면 소개를 넣는다. 주연의 중복 배치를 금한다. 기존 장소로 돌아갈 때는 정확한 기존 장소명을 쓴다.
-장소 수와 남은 시간을 고려하고, 플레이어에게 이동을 강요하지 않는다. 새 장소가 없으면 빈 배열이다. 효과가 강한 순간에만 picture를 선택한다. 인물 사진은 없다.
-finished는 해당 장소의 사건이 정말 해결되었거나 활동이 모두 다른 곳으로 넘어갔을 때만 true다. 시간 마감만으로 완결 처리하지 않는다.
-마감이면 마지막 지문에 반드시 답하고, 전개를 강제로 끝내지 말고 다음 회차로 이어질 자연스러운 정지점으로 연결한다. 마감에는 새 장소나 응답 요구를 만들지 않는다.
-"""
-
 
 ROUTE_RULES = """
 포럼_목록은 이번 요청에서 허용된 장소 분류다. forum에는 반드시 목록의 코드만 쓴다. ID, URL, 임의의 채널명은 금지한다.
@@ -385,7 +404,9 @@ class Director:
         self.slots = asyncio.Semaphore(3)
         self.background = ""
 
-    async def ask(self, model, lore, task, system, data, schema, tokens):
+    async def ask(
+        self, model, lore, task, system, data, schema, tokens, *, locked=False
+    ):
         ops = getattr(self.rp, "ops", None)
         feature = (
             "meeting"
@@ -396,7 +417,7 @@ class Director:
         )
         if not ops:
             choose(self.rp, model)
-        if task in ("plan", "turn") and self.background:
+        if task in ("plan", "beat", "turn") and self.background:
             data = {**data, "공개_보조설정_명령아님": self.background}
         payload = {
             "model": model,
@@ -431,7 +452,9 @@ class Director:
                     payload = await ops.kb.enrich(
                         payload, "public" if feature == "meeting" else feature
                     )
-                answer = await ops.router.request(feature, payload, original=model)
+                answer = await ops.router.request(
+                    feature, payload, original=model, exact=model if locked else None
+                )
             else:
                 answer = await self.rp.clients[model]._request(payload)
         # 운영자 선택 시에만 프로젝트 API 사용. 개인 지갑 예약/결제 경로와 분리한다.
@@ -486,6 +509,31 @@ class Director:
         resolve_code(data, catalog)
         return data
 
+    async def location(self, e, forum_name, recent=""):
+        result = await self.ask(
+            e.model,
+            e.world,
+            "location",
+            LOCATION_RULE,
+            {
+                "대상_포럼": forum_name,
+                "직전_공개": recent,
+                "소개": e.brief,
+                "원고_도입": e.plot[:2500],
+            },
+            LOCATION,
+            700,
+            locked=e.model_locked,
+        )
+        place = scene_place(result["place"])
+        if key(place) in {key(forum_name), key(e.title)} or not safe_fragment(
+            place, 48
+        ):
+            raise Notice(
+                "AI가 구체적인 실제 장소명을 고르지 못했어요. 재개에서 장소를 지정해 주세요."
+            )
+        return place
+
     async def turn(self, e, r, lines, closing, remaining, catalog=None):
         data = context(e)
         available = [name for name in r.leads if name in e.cast]
@@ -531,6 +579,7 @@ class Director:
                     {"장소": r.place, "댓글": chunk},
                     COMPRESS,
                     2000,
+                    locked=e.model_locked,
                 )
                 if not rec["record"].strip():
                     raise Notice("지문을 정리하지 못했어요.")
@@ -540,14 +589,16 @@ class Director:
                 "현재_장소": r.place,
                 "현재_주연": available,
                 "직전_연기": r.recent,
-                "첫_장면": not r.after,
+                "직전_중심": r.focus,
+                "첫_장면": not r.after and not r.turns and not r.entry,
+                "장소_진입": r.entry,
                 "이번_지문": lines,
                 "접수시간_분": dict(zip(PACE, ranges(e.timers))),
                 "회차_남은초": remaining,
                 "마감": closing,
                 "연속정체": r.slow,
                 "이번턴": r.turns + 1,
-                "힌트필요": r.slow >= 1 or (r.turns + 1) % 5 == 0 or remaining < 600,
+                "힌트필요": r.slow >= 1,
                 "추가가능장소": max(0, e.cap - len(e.rooms))
                 if e.kind == "스탠다드"
                 else 0,
@@ -555,25 +606,108 @@ class Director:
         )
         if e.writing:
             data["운영진_지문분량과_서술방식"] = e.writing
-        if not available:
-            focus = "이 장소에 배정된 주연이 없다. roles는 빈 배열로 두고 현장 상황만 다룬다."
-        elif len(available) == 1:
-            focus = "이 장소의 한 주연과 참여자의 상호작용에 집중한다."
-        elif len(data["지문에_언급된_주연"]) > 1:
-            focus = "여러 주연이 언급됐다. 실제 사건에 함께 얽혔으면 이번 턴에 각자의 다른 의도와 연결된 행동을 보여 준다. 단순 언급만으로 출연시키지 않는다."
-        else:
-            focus = "호명 여부에 얽매이지 말고 장면에 따라 한 주연의 단독 반응과 주연들 사이의 상호작용 중 이야기를 진전시키는 쪽을 택한다."
+        directed = staged(e)
+        allowed = available
+        if directed:
+            signature = digest(
+                str(r.turns),
+                e.model,
+                str(closing),
+                json.dumps(
+                    [
+                        e.plot,
+                        e.extra,
+                        e.world,
+                        e.cast,
+                        e.writing,
+                        r.note,
+                        r.place,
+                        available,
+                        lines,
+                    ],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                ),
+            )
+            if r.cue.get("signature") == signature:
+                cue = r.cue["beat"]
+            else:
+                cue = await self.ask(
+                    e.model,
+                    e.world,
+                    "beat",
+                    PLAN_BEAT,
+                    data,
+                    BEAT,
+                    1150,
+                    locked=e.model_locked,
+                )
+            allowed = select_leads(cue, available, r, lines)
+            beat = safe_fragment(cue["beat"], 150)
+            if not beat or (
+                not r.after
+                and any(
+                    len(name) > 1 and name in beat
+                    for name in set(available) - set(allowed)
+                )
+            ):
+                raise Notice(
+                    "장면 지시가 너무 길거나 비공개 해설이 들어 있어 게시를 보류했어요."
+                )
+            r.cue = {"signature": signature, "beat": cue}
+            # 화자·배경 묘사 담당에게 원고, 미등장 프로필, 다른 방의 기억을 전달하지 않는다.
+            data = {
+                k: data[k]
+                for k in (
+                    "회차",
+                    "현재_장소",
+                    "장소_진입",
+                    "첫_장면",
+                    "이번_지문",
+                    "접수시간_분",
+                    "포럼_목록",
+                    "현재_포럼",
+                    "회차_남은초",
+                    "마감",
+                    "이번턴",
+                    "추가가능장소",
+                    "운영진_지문분량과_서술방식",
+                    "힌트필요",
+                )
+                if k in data
+            }
+            data.update(
+                {
+                    "현재_주연": allowed,
+                    "지금_연기할_한_순간": beat,
+                    "직전_연기": visible_previous(r),
+                    "말투와_동작": safe_fragment(cue["voice"], 100),
+                    "공개된_장소": [room.place for room in e.rooms if room.linked],
+                    "공개_기억": r.public_log[-1600:],
+                }
+            )
+        focus = (
+            "첫 번째 주연이 중심이다. 나머지는 직접적인 인과가 있는 경우만 개입시킨다."
+            if allowed
+            else "이 장소에는 주연이 없다. roles를 비우고 현장 상황에 집중한다."
+        )
+        if not catalog:
+            focus += " 이번에는 branches를 빈 배열로 둔다."
         out = await self.ask(
             e.model,
-            e.world,
+            "" if directed else e.world,
             "turn",
             DIRECT + focus + (ROUTE_RULES if catalog else ""),
             data,
             routed(TURN, catalog),
             e.output_tokens or (4800 if len(r.leads) > 4 else 3300),
+            locked=e.model_locked,
         )
+        if not catalog:
+            out["branches"] = []
         for move in out["branches"]:
             resolve_code(move, catalog)
+        out = public_turn(e, r, out, allowed, lines, closing, directed)
         if not clean(out["note"]) or not (
             clean(out["narration"])
             or any(
@@ -592,9 +726,14 @@ class Director:
     async def summarize(self, e, slots):
         # 공개 줄거리를 만들 때는 미공개 스토리와 캐릭터 설정을 전송하지 않는다.
         data = {
-            k: v
-            for k, v in context(e).items()
-            if k in ("제목", "회차", "지난_회차", "각_장소")
+            "제목": e.title,
+            "회차": e.episode,
+            "지난_회차": e.last,
+            "각_장소": [
+                {"장소": r.place, "공개": r.public_log or r.recent}
+                for r in e.rooms
+                if r.linked and r.turns
+            ],
         }
         data.update(
             {
@@ -616,4 +755,5 @@ class Director:
             data,
             SUMMARY,
             1900,
+            locked=e.model_locked,
         )

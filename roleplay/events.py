@@ -12,8 +12,8 @@ from typing import Literal
 import discord
 from discord import app_commands as ac
 
-from operations.access import in_management
 from ai import Notice
+from operations.access import in_management
 from service import NO_PINGS, plain, review_roles
 
 from .event_ai import (
@@ -26,8 +26,10 @@ from .event_ai import (
     clean,
     clip,
     clock,
+    current_model,
     dates,
     field_text,
+    fixed_model,
     image_url,
     pages,
     ranges,
@@ -53,12 +55,14 @@ from .event_engine import (
     restart,
     shuffle_time,
 )
+from .event_recovery import queue_relocation, resume_clock, stopped
 from .event_routes import (
     AUTO,
     CREATE,
     OFF,
     PREFER,
     REUSE,
+    auto_forum_name,
     location_forum,
     thread_id,
 )
@@ -79,12 +83,21 @@ from .event_writing import (
     text_parts,
     writable,
 )
-from .providers import FREE_MODEL
+from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
 Freedom = Literal["하", "중", "상", "최상"]
 Number = ac.Range[int, 1, 2147483647]
+EVENT_MODELS = [
+    ac.Choice(name="무료 · 자동 전환", value="무료"),
+    *(ac.Choice(name=mid, value=mid) for mid in FREE_MODELS),
+    *(
+        ac.Choice(name=label + " · 운영자 비용 발생", value=mid)
+        for mid, label in MODELS.items()
+    ),
+    ac.Choice(name="서버 기본 설정으로 복귀", value="서버 기본"),
+]
 PLACES_MENU = [ac.Choice(name=x, value=x) for x in ["자동", "없음", *PLACES]]
 
 
@@ -123,6 +136,8 @@ NAMES = {
 
 
 def price(mid):
+    if mid in FREE_MODELS:
+        return f"무료 고정 · {mid}"
     return (
         "무료 모델"
         if mid == FREE_MODEL
@@ -132,6 +147,8 @@ def price(mid):
 
 def actions(e):
     items = []
+    if e.suspended_at:
+        return []
     if e.state == "draft":
         if not e.composing and not missing(e):
             items.append(("accept", "모집 승인" if e.kind == STANDARD else "미니 승인"))
@@ -173,12 +190,22 @@ class Control(
 
 
 async def fail(i, exc):
-    if i.response.is_done():
-        await i.edit_original_response(content=problem(exc), allowed_mentions=NO_PINGS)
-    else:
-        await i.response.send_message(
-            problem(exc), ephemeral=True, allowed_mentions=NO_PINGS
-        )
+    if isinstance(exc, discord.HTTPException) and exc.code in (40060, 10062):
+        return
+    try:
+        if i.response.is_done():
+            await i.edit_original_response(
+                content=problem(exc), allowed_mentions=NO_PINGS
+            )
+        else:
+            await i.response.send_message(
+                problem(exc), ephemeral=True, allowed_mentions=NO_PINGS
+            )
+    except discord.InteractionResponded:
+        return
+    except discord.HTTPException as err:
+        if err.code not in (40060, 10062):
+            raise
 
 
 def controls(e):
@@ -363,6 +390,21 @@ class Events(Engine):
             ("수정", "기억을 유지하고 모델·설정·접수시간·일정을 수정해요", self.revise),
             ("프로필", "주연의 프로필 사진·설정·배치 장소를 바꿔요", self.profile),
             ("요약", "종료된 회차의 전체·장소별 기록을 표시해요", self.history),
+            (
+                "일시정지",
+                "관리자 · 진행 중인 회차의 지문과 남은 시간을 보존하고 일시정지해요",
+                self.pause,
+            ),
+            (
+                "재개",
+                "관리자 · 기존 회차와 신청자를 유지하고 장소·모델·남은 시간을 조정해 재개해요",
+                self.resume,
+            ),
+            (
+                "모델변경",
+                "관리자 · 이 이벤트의 모델만 변경해요. 일시정지나 미전송 상태는 유지돼요",
+                self.change_model,
+            ),
             ("재시도", "오류가 난 장소 또는 공지를 다시 처리해요", self.retry),
             (
                 "장소마감",
@@ -499,6 +541,20 @@ class Events(Engine):
                 )
                 + f"\n`/이벤트 장문`에서 번호 {e.eid}로 이어 쓰고 **제작 완료**를 눌러 주세요."
             )
+        if e.suspended_at:
+            parts.append("**일시정지** · /이벤트 재개")
+        elif e.state == "live" and stopped(e):
+            parts.append(
+                "**오류로 정지** · /이벤트 재개에서 모델·장소·남은분을 조정할 수 있어요."
+            )
+        if e.model_locked:
+            parts.append("이벤트별 모델 고정 · /이벤트 모델변경")
+        if e.relocation:
+            parts.append(
+                f"진행 글 복구 중 · <#{e.relocation['forum']}> · {plain(e.relocation['place'], 55) or '장소 선택 중'}"
+            )
+        elif e.auto_scene and not e.rooms:
+            parts.append("첫 진행 장소는 시작할 때 확정하고 모집 글에 링크를 연결해요.")
         if e.writing or e.output_tokens:
             parts.append(
                 f"**지문** {clean(e.writing, 150) or '장면에 맞게'} · 출력 토큰 {e.output_tokens or '기본'}"
@@ -527,7 +583,7 @@ class Events(Engine):
                 )
                 if r.failures:
                     status = "오류 · " + (
-                        "재시도 필요" if r.retry == PAUSED else "재시도 대기 중"
+                        "재개 필요" if r.retry == PAUSED else "재시도 대기 중"
                     )
                 parts.append(
                     f"{plain(r.place, 45)} · <#{r.forum}> → <#{r.thread}> · {'기존' if r.reused else '신규'} · {status if r.linked else '연결 대기'} · {clip(', '.join(r.leads), 82)}"
@@ -1102,8 +1158,13 @@ class Events(Engine):
         place = 장소 or ""
         if place and not place_key(place):
             raise Notice("장소 이름에 문자나 숫자를 포함해 주세요.")
+        destination = auto_forum_name(place)
+        if destination and not 포럼:
+            포럼 = file_forum(self.api, destination)
         fid = 포럼.id if 포럼 else cfg.get("forum", 0)
-        if place and not 포럼:
+        if destination is not None and not fid:
+            raise Notice("자동 장소의 대상 [포럼]을 지정해 주세요.")
+        if place and not 포럼 and destination is None:
             try:
                 fid = await self.api.primary_forum(
                     place, fid, notification_role(cfg, STANDARD)
@@ -1114,9 +1175,22 @@ class Events(Engine):
                         f"[포럼]에 이 서버의 포럼 이름이나 ID를 지정해 주세요. {exc}"
                     ) from None
                 raise
+        if (
+            fid
+            and place
+            and destination is None
+            and place_key(self.api.forum(fid, main=True).name) == place_key(place)
+        ):
+            destination, place = "", "자동"
         try:
-            selected_model = choose(self.rp, 모델 or cfg["model"])
-            if hasattr(self.rp, "ops") and self.rp.ops.router.auto("event"):
+            selected_model = (
+                fixed_model(self.rp, 모델) if 모델 else choose(self.rp, cfg["model"])
+            )
+            if (
+                not 모델
+                and hasattr(self.rp, "ops")
+                and self.rp.ops.router.auto("event")
+            ):
                 active = self.rp.ops.router.default("event")
                 selected_model = active if active in MODELS else FREE_MODEL
         except Notice as exc:
@@ -1129,11 +1203,13 @@ class Events(Engine):
             plot=스토리 or "",
             cast=cast,
             place=place,
+            auto_scene=destination is not None,
             capacity=file_number(fields, "모집인원", 0) if from_file else 0,
             method=fields.get("진행방식", "") if from_file else "",
             conditions=fields.get("참가조건", "") if from_file else "",
             reward=fields.get("보상", "") if from_file else "",
             model=selected_model,
+            model_locked=bool(모델),
             forum=fid,
             extra=기타,
             freedom=유동성,
@@ -1193,7 +1269,7 @@ class Events(Engine):
                 )
             dates(e.start, e.end, now())
             self.api.targets(e)
-            choose(self.rp, e.model)
+            current_model(self.rp, e)
             e.composing = False
             e.change()
             await save()
@@ -1212,6 +1288,8 @@ class Events(Engine):
         )
 
     async def click(self, i, eid, rev, action):
+        if action not in ("edit", "dates", "write"):
+            await i.response.defer(thinking=True, ephemeral=True)
         await self.guard(i)
         e = await self.db.get(eid)
         if action == "write" and e.kind == STANDARD and e.state == "draft":
@@ -1226,14 +1304,13 @@ class Events(Engine):
             await self.guard(i, admin=True)
         if action in ("edit", "dates"):
             return await i.response.send_modal(Editor(e, action == "dates"))
-        await i.response.defer(thinking=True, ephemeral=False)
         async with self.db.claim(eid) as (e, save):
             if e.version != rev or action not in dict(actions(e)):
                 raise Notice("이미 처리된 이벤트 버튼이에요.")
             if action in ("accept", "next"):
                 if e.kind == STANDARD and (e.composing or missing(e)):
                     raise Notice("필수 항목을 채운 뒤 제작 완료를 눌러 주세요.")
-                choose(self.rp, e.model)
+                current_model(self.rp, e)
                 self.api.targets(e)
                 if not e.start and e.kind == MINI:
                     e.start = now()
@@ -1246,7 +1323,7 @@ class Events(Engine):
                     restart(e)
             elif action == "reject":
                 e.change("rejected")
-                e.announce = "모집 취소" if e.rooms else ""
+                e.announce = "모집 취소" if e.rooms or e.recruitment else ""
             elif action == "finish":
                 e.closing = True
                 e.closing_reason = "관리실 조기 마감"
@@ -1504,7 +1581,9 @@ class Events(Engine):
                     e.routes.pop(old, None)
                 elif new != old and not e.rooms:
                     e.routes.pop(old, None)
-                    if not old and not e.forum:
+                    if auto_forum_name(name):
+                        e.forum = file_forum(self.api, auto_forum_name(name)).id
+                    elif not old and not e.forum:
                         e.forum = await self.api.primary_forum(name, 0, e.notify)
                     else:
                         e.forum = self.api.infer(name, e.forum, e.notify, main=True)
@@ -1513,12 +1592,14 @@ class Events(Engine):
                     if old in e.routes:
                         e.routes[new] = dict(e.routes.pop(old), place=name)
                 else:
+                    e.auto_scene = auto_forum_name(name) is not None
                     self.api.targets(e)
                 e.place = name
                 if e.picture == "자동":
                     e.picture = backdrop(name, "자동")
             if "모델" in opts:
-                e.model = choose(self.rp, opts["모델"])
+                await self.guard(i, admin=True)
+                self.pin(e, opts["모델"])
             if "접수시간" in opts:
                 ranges(opts["접수시간"])
                 e.timers = opts["접수시간"]
@@ -1588,7 +1669,12 @@ class Events(Engine):
                 e.announce = "설정 변경"
             if writing and e.kind == STANDARD and e.state == "draft":
                 e.composing = True
-            self.unblock(e)
+            if stopped(e) and (
+                e.suspended_at or e.end <= now() or auto_forum_name(e.place) is not None
+            ):
+                e.version += 1
+            else:
+                self.unblock(e)
             if e.composing and e.state == "draft":
                 e.panel = False
             await save()
@@ -1720,11 +1806,163 @@ class Events(Engine):
             body += f"\n\n**{plain(r['장소'], 85)}** · {r['요약'] or '기록 없음'}"
         await self.send_pages(i, body)
 
+    def pin(self, e, choice):
+        if choice == "서버 기본":
+            e.model_locked = False
+            e.model = (
+                self.rp.ops.router.default("event")
+                if getattr(self.rp, "ops", None)
+                else FREE_MODEL
+            )
+            current_model(self.rp, e)
+        else:
+            e.model = fixed_model(self.rp, choice)
+            e.model_locked = True
+        for room in e.rooms:
+            room.cue = {}
+
+    @ac.describe(
+        번호="기존 이벤트 번호",
+        모델="무료는 자동 순환 · 단일 모델은 고정 · 유료는 운영자 부담",
+    )
+    @ac.choices(모델=EVENT_MODELS)
+    async def change_model(self, i: discord.Interaction, 번호: Number, 모델: str):
+        await i.response.defer(thinking=True, ephemeral=True)
+        await self.guard(i, admin=True)
+        async with self.db.claim(번호) as (e, save):
+            writable(e)
+            self.pin(e, 모델)
+            # 중단 상태와 기존 전송 인덱스를 보존한다. 새 모델로 임의 재호출하지 않는다.
+            e.version += 1
+            if not stopped(e):
+                e.panel = not e.composing
+            await save()
+            hint = (
+                "중단 상태 유지 · /이벤트 재개로 이어 가세요."
+                if stopped(e)
+                else "새로 생성하는 지문부터 적용돼요."
+            )
+        await self.ok(i, f"**#{번호}** · {price(e.model)} · {hint}")
+
+    @ac.describe(번호="회차·신청자·미처리 지문을 보존하고 시계를 정지할 번호")
+    async def pause(self, i: discord.Interaction, 번호: Number):
+        await i.response.defer(thinking=True, ephemeral=True)
+        await self.guard(i, admin=True)
+        async with self.db.claim(번호) as (e, save):
+            if e.state != "live" or e.closing or stopped(e):
+                raise Notice("진행 중이고 마감하지 않은 회차만 정지할 수 있어요.")
+            e.suspended_at = now()
+            e.version += 1
+            await save()
+            from .event_discord import DELIVERY_ERRORS
+
+            for room in e.rooms:
+                if room.linked and not room.done:
+                    try:
+                        await self.api.once(
+                            e,
+                            await self.api.thread(e, room),
+                            f"pause-{e.version}",
+                            "⏸ **일시정지** · 이미 접수한 지문은 유지해요. 재개 안내를 기다려 주세요.",
+                            save,
+                            allowed_mentions=NO_PINGS,
+                        )
+                    except DELIVERY_ERRORS:
+                        await self.api.warn(
+                            f"#{e.eid} · 일시정지를 저장했지만 일부 진행 글에 안내하지 못했어요."
+                        )
+        await self.ok(
+            i, f"**#{번호}** 일시정지 · 재개할 때까지 같은 회차와 포스트를 보존해요."
+        )
+
+    @ac.describe(
+        번호="오류 또는 일시정지된 이벤트 번호. 이전 버전의 진행 기록도 유지해요",
+        모델="생략하면 기존 모델 · 무료 자동 순환 또는 개별 고정 · 유료는 운영자 부담",
+        남은분="지금부터 진행할 분량. 생략하면 중단 시간을 보정해요",
+        장소="대표 진행 글을 옮길 실제 장소. 예시 · 하람고등학교 운동장. 그대로 입력 시 이동 안 함",
+        포럼="새 진행 글의 대상 포럼. 생략하면 원래 대상 포럼",
+        삭제확인="기존 글 삭제로 미접수 댓글 복구가 불가능할 때만 켜세요",
+    )
+    @ac.choices(모델=EVENT_MODELS)
+    async def resume(
+        self,
+        i: discord.Interaction,
+        번호: Number,
+        모델: str | None = None,
+        남은분: ac.Range[int, 1, 10080] | None = None,
+        장소: str | None = None,
+        포럼: discord.ForumChannel | None = None,
+        삭제확인: bool = False,
+    ):
+        await i.response.defer(thinking=True, ephemeral=True)
+        await self.guard(i, admin=True)
+        async with self.db.claim(번호) as (e, save):
+            if e.state not in ("live", "scheduled", "missed") or e.closing:
+                raise Notice(
+                    "진행·예약·일정 경과 상태에만 쓸 수 있어요. 회차 마감 후에는 현황에서 다음 회차를 선택해 주세요."
+                )
+            if 모델:
+                self.pin(e, 모델)
+            mid = current_model(self.rp, e)
+            label = (장소 or "").strip()
+            auto = auto_forum_name(e.place)
+            if label == "그대로":
+                if e.relocation or 포럼 or 삭제확인:
+                    raise Notice(
+                        "그대로는 복구 중인 글이나 포럼 변경과 함께 지정할 수 없어요."
+                    )
+            elif label or 포럼 or auto is not None or 삭제확인 or e.relocation:
+                fid = e.relocation.get("forum", e.forum)
+                if 포럼:
+                    fid = self.api.forum(포럼.id, main=True).id
+                elif auto and not e.relocation:
+                    fid = file_forum(self.api, auto).id
+                target = (
+                    label
+                    or e.relocation.get("place")
+                    or ("" if auto is not None else e.place)
+                )
+                if target == "자동":
+                    target = ""
+                queue_relocation(e, fid, target, 삭제확인)
+            if e.state == "live" and not (
+                stopped(e)
+                or e.relocation
+                or e.retry
+                or any(r.failures for r in e.rooms)
+                or e.end <= now()
+            ):
+                raise Notice(
+                    "이미 정상 진행 중이에요. 모델만 바꿀 때는 /이벤트 모델변경을 사용하세요."
+                )
+            resume_clock(e, now(), 남은분)
+            self.unblock(e)
+            await save()
+            self.track(e)
+            action = (
+                "예약 유지"
+                if e.state == "scheduled" and e.start > now()
+                else "재개 요청"
+            )
+            where = e.relocation.get("place", e.place) or "AI가 현장 선택"
+        await self.ok(
+            i,
+            f"**#{번호} · {e.episode}화 {action}** · {price(mid)}\n"
+            f"진행 장소 · {plain(where, 60)} · 종료 <t:{e.end}:F> · 기존 신청 {len(e.participants)}명\n"
+            "진행 글과 전송 결과는 /이벤트 현황에서 확인하세요.",
+        )
+
     @staticmethod
     def unblock(e):
+        if e.suspended_at:
+            raise Notice("일시정지 중이에요. /이벤트 재개를 사용하세요.")
+        if e.state == "live" and not e.closing and e.end <= now() and stopped(e):
+            raise Notice(
+                "기존 종료 시각이 지났어요. /이벤트 재개에서 남은분을 지정해 주세요."
+            )
         e.retry_routes = bool(e.deferred) and e.state == "live"
         for r in e.rooms:
-            r.retry = r.failures = 0
+            r.retry = r.failures = r.failed_at = 0
         e.change()
 
     @ac.describe(번호="실패한 장소나 공지가 있는 역극 번호")
@@ -1907,7 +2145,8 @@ class Events(Engine):
             "**3 · 모집**  `/이벤트 사진검색` → `사진관리`로 인물 없는 사진을 승인해요. "
             "`/이벤트 현황`에 번호를 넣으면 내용을 검토하고 승인·수정할 수 있어요. "
             "관리 역할이 필요하고 스탠다드 승인·일정 확정은 서버 관리자만 가능해요.\n"
-            "**4 · 진행**  `/이벤트 이동`으로 경로를 열어요. 문제가 생기면 `포럼정책`과 `장소지정`을 확인하고 `재시도`하세요.\n"
+            "[포럼] 대상 포럼명과 [장소] 자동을 함께 쓰면 시작 시 첫 장소를 정하고 공고에 링크를 붙여요.\n"
+            "**4 · 진행**  `/이벤트 일시정지` · `/이벤트 재개`로 같은 회차를 이어 가요. `/이벤트 모델변경`은 이 이벤트에만 적용돼요. 이동은 AI가 결정하며 `/이벤트 이동`으로 직접 경로를 열 수도 있어요. 문제가 생기면 `포럼정책`과 `장소지정`을 확인하고 `재시도`하세요.\n"
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
             "**자동화**  `/이미지 설정`에서 장면 사진 간격을, `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "

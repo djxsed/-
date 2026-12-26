@@ -12,6 +12,8 @@ import aiohttp
 
 from ai import AI, Notice
 
+from .event_format import EventFormatError, validate_event
+
 log = logging.getLogger("academy")
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 KEY_URL = "https://openrouter.ai/api/v1/key"
@@ -146,7 +148,7 @@ def _response_error(data):
     return None
 
 
-def normalize(data, schema):
+def normalize(data, schema, *, event_format=None, request=None):
     if not isinstance(data, dict):
         raise TypeError("bad response")
     error = _response_error(data)
@@ -164,12 +166,18 @@ def normalize(data, schema):
     msg = choices[0].get("message")
     if not isinstance(msg, dict) or msg.get("refusal") or not isinstance(msg.get("content"), str):
         raise Notice("무료 모델이 답변을 만들지 못했어요. 내용을 확인해 주세요.")
-    text = msg["content"].strip()
+    text = msg["content"].strip().removeprefix("\ufeff").strip()
     for fence in ("```json", "```"):
         if text.startswith(fence) and text.endswith("```"):
             text = text[len(fence) : -3].strip()
             break
     parsed = json.loads(text, object_pairs_hook=_unique)
+    if event_format:
+        validate_event(parsed, event_format, request)
+        text = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+        if "\\u0000" in text:
+            raise EventFormatError("제어문자")
+        text.encode()
     if not _matches(parsed, schema):
         raise ValueError("response schema mismatch")
     usage = data.get("usage") or {}
@@ -357,14 +365,23 @@ class OpenRouter(AI):
     async def _route(self, payload, operation):
         schema = payload["text"]["format"]["schema"]
         last_status = None
-        for position, model in enumerate(getattr(self, "order", FREE_MODELS), 1):
+        fmt = payload["text"]["format"]
+        event = fmt["name"] in {"event_turn", "event_beat", "event_location", "event_inputs", "event_plan", "event_summary"}
+        order = getattr(self, "order", FREE_MODELS)
+        invalid = []
+        request = json.loads(payload["input"][1]["content"]) if event else None
+        if event:
+            # 회차별 재시도도 첫 모델 한 곳에 몰리지 않게 한다. 다른 기능의 대기열에는 영향이 없다.
+            start = getattr(self, "_event_start", 0) % len(order)
+            order = order[start:] + order[:start]
+        for position, model in enumerate(order, 1):
             if self._retry_at.get(model, 0) > self.clock():
                 continue
             log.info(
                 "OpenRouter 요청 시작 · %s · %d/%d · %s",
                 operation,
                 position,
-                len(FREE_MODELS),
+                len(order),
                 model,
             )
             try:
@@ -372,10 +389,28 @@ class OpenRouter(AI):
             except TimeoutError:
                 log.info("OpenRouter 응답 대기 시간 초과 · %s", model)
                 status, data, headers = 504, {}, {}
+            except (ValueError, RecursionError):
+                if not event:
+                    raise
+                status, data, headers = 200, {}, {}
             error = _response_error(data)
             if status == 200:
                 if not error:
-                    result = normalize(data, schema)
+                    try:
+                        result = normalize(data, schema, event_format=fmt if event else None, request=request)
+                    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, Notice) as exc:
+                        if not event:
+                            raise
+                        # 단일 무료 모델 지정은 다른 공급 모델로 풀지 않는다.
+                        why = str(exc) if isinstance(exc, EventFormatError) else (
+                            "미완성·거절" if isinstance(exc, Notice) else "JSON 해석 불가"
+                        )
+                        log.warning("이벤트 형식 검증 실패 · %s · %s · %s", fmt["name"], model, why)
+                        invalid.append(why)
+                        self._event_start = start + position
+                        if len(invalid) >= 3:
+                            break
+                        continue
                     log.info("무료 모델 응답 성공 · %s · %s", operation, model)
                     result["_model"] = model
                     return result
@@ -393,6 +428,8 @@ class OpenRouter(AI):
             self._retry_at[model] = max(self._retry_at.get(model, 0), self.clock() + rest)
             last_status = status
             log.info("무료 모델 전환 · %s · 오류 %d · 해당 모델 %d초 대기", model, status, rest)
+        if invalid:
+            raise Notice(f"{fmt['name']} · 무료 응답 검증 실패 {len(invalid)}건 ({', '.join(dict.fromkeys(invalid))}). 원문은 게시하지 않았어요.")
         # 대기 중이던 모델이 있더라도 한 요청 안에서 같은 모델을 반복하지 않는다.
         wait = max(1, math.ceil(min(self._retry_at.values()) - self.clock()))
         code = f"OpenRouter {last_status} · " if last_status else ""

@@ -1,12 +1,16 @@
 """모집 채널에만 신청을 받는다. signup은 호환을 위해 기존 장소 앵커 ID로 유지한다."""
 
 from __future__ import annotations
+
 import asyncio
 import logging
 import re
+
 import discord
+
 from ai import Notice
 from service import NO_PINGS, plain
+
 from .event_ai import clean, clip
 
 CHECK = "✅"
@@ -43,8 +47,22 @@ def heading(e, place):
     )
 
 
+def active_room(e):
+    rooms = [r for r in e.rooms if r.linked and r.anchor and not r.done]
+    return next(
+        (r for r in rooms if r.thread == e.active_thread),
+        rooms[0] if rooms else (e.rooms[0] if e.rooms else None),
+    )
+
+
 def board(e):
     title = plain(clean(e.title), 105)
+    room = active_room(e)
+    place = public_place(e.place_label or e.place)
+    if room and room is not e.rooms[0]:
+        place = room.place
+    elif e.auto_scene and not room:
+        place = "시작 시 진행 장소와 링크 공개"
     label = STATE.get(e.state, "모집 중")
     limit = f"{len(e.participants)}명" + (
         f" / {e.capacity}명" if e.capacity else " · 인원 제한 없음"
@@ -59,7 +77,7 @@ def board(e):
     body = (
         f"## {title}\n**{e.kind} 이벤트 · {e.episode}화**　{label}\n"
         f"{clean(e.brief, 480 if e.kind == '미니' else 780)}\n\n"
-        f"**일정**　{when}\n**장소**　{plain(public_place(e.place_label or e.place), 60)}\n"
+        f"**일정**　{when}\n**장소**　{plain(place, 60)}\n"
         f"**참가**　{limit}\n**조건**　{clean(e.conditions, 125) or '별도 조건 없음'}\n"
         f"**진행**　{clean(e.method, 140) or ('짧은 자유 역극' if e.kind == '미니' else '회차별 스토리 역극')} · 포스트 댓글로 참여\n"
         f"**보상**　{clean(e.reward, 140) or '별도 안내 없음'}"
@@ -91,12 +109,13 @@ def view(e, guild):
             ),
         )
         v.add_item(Signup(b, e.eid, op))
-    v.add_item(
-        discord.ui.Button(
-            label="진행 장소 열기",
-            url=f"https://discord.com/channels/{guild}/{e.rooms[0].thread}/{e.signup}",
+    if (room := active_room(e)) and room.anchor:
+        v.add_item(
+            discord.ui.Button(
+                label="진행 장소 열기",
+                url=f"https://discord.com/channels/{guild}/{room.thread}/{room.anchor}",
+            )
         )
-    )
     return v
 
 
@@ -135,7 +154,7 @@ async def get_post(api, e):
 async def refresh(api, e, save, *, repair=False):
     post = await get_post(api, e)
     old = None
-    if not e.migrated or repair:
+    if e.rooms and (not e.migrated or repair):
         old = await api.signup(e)
         if not e.migrated:
             e.participants = list(dict.fromkeys(e.participants + await voters(old)))

@@ -517,7 +517,7 @@ class Commands:
                     registered.update(await recruitment.voters(await en.api.signup(e)))
                 if 모집인원 < len(registered):
                     raise Notice("기존 신청자보다 작은 정원으로 변경할 수 없어요.")
-            if not e.rooms and e.state != "draft":
+            if not e.rooms and not e.recruitment and e.state != "draft":
                 raise Notice("수정할 공고가 없어요.")
             for k, v in dict(
                 title=제목,

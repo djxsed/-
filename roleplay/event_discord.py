@@ -6,7 +6,6 @@ import asyncio
 import logging
 import random
 import re
-from . import recruitment as signup_board
 import unicodedata
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
@@ -18,8 +17,10 @@ import discord
 from ai import Notice, digest
 from service import NO_PINGS, plain
 
+from . import event_store
+from . import recruitment as signup_board
 from .event_ai import PHOTOS, clean, clip, pages
-from .event_routes import Routing, check_access, key
+from .event_routes import Routing, auto_forum_name, check_access, key
 from .event_store import Room
 from .play import send_scene
 
@@ -426,7 +427,16 @@ class Forum(Routing):
         k = key(place)
         if not k:
             raise Notice("장소 이름에 문자나 숫자를 포함해 주세요.")
-        room = next((r for r in e.rooms if key(r.place) == k), None)
+        replacing = bool(primary and e.relocation)
+        room = next(
+            (
+                r
+                for r in e.rooms
+                if key(r.place) == k
+                and (not replacing or r.thread != e.relocation["old"])
+            ),
+            None,
+        )
         if room and room.anchor:
             return room
         ticket = e.openings.get(k)
@@ -438,6 +448,10 @@ class Forum(Routing):
             existing = None
         else:
             f, mode, pinned = self.route(e, place, parent=parent, hint=hint)
+            if replacing and f.id != e.relocation["forum"]:
+                raise Notice(
+                    "등록 경로와 재개 포럼이 달라요. 장소지정을 확인해 주세요."
+                )
             existing = await self.find(e, f, place, mode, pinned)
         opts = {"allowed_mentions": NO_PINGS}
         ping = False
@@ -445,10 +459,7 @@ class Forum(Routing):
             self.targets(e)
             text = caption(e)
         else:
-            text = (
-                f"**{plain(place, 64)} · {e.episode}화**\n{clean(intro, 420)}\n"
-                f"[출발 장소]({link(self.cfg.guild, parent.thread, parent.anchor)})"
-            )
+            text = f"**{plain(place, 64)} · {e.episode}화**\n{clean(intro, 420)}"
         if existing:
             if not room:
                 room = Room(
@@ -457,7 +468,7 @@ class Forum(Routing):
                     list(leads),
                     forum=f.id,
                     reused=True,
-                    linked=primary,
+                    linked=primary and not replacing,
                 )
                 await self.reserve(e, room, save)
             # 원글·과거 댓글·제목·태그를 건드리지 않는다. 이 안내 댓글만 가입/수정 대상으로 삼는다.
@@ -540,14 +551,14 @@ class Forum(Routing):
                 list(leads),
                 forum=f.id,
                 anchor=first.id,
-                linked=primary,
+                linked=primary and not replacing,
             )
             await self.reserve(e, room, save)
         e.openings.pop(k, None)
-        if primary:
+        if primary and not replacing:
             e.signup = room.anchor
             e.role_alerted = ping
-        else:
+        elif not primary:
             room.note = clean(intro, 420)
         await save()
         return room
@@ -573,8 +584,7 @@ class Forum(Routing):
         signup_board.reconcile(e, await signup_board.voters(post))
         return sorted(e.participants)
 
-    async def publish(self, e, save):
-        _, news, role = self.targets(e)
+    async def ensure_primary(self, e, save):
         if not e.rooms or not e.rooms[0].anchor:
             await self.create(e, e.place, e.cast, e.picture, save)
         if not e.signup:
@@ -584,6 +594,13 @@ class Forum(Routing):
             e.role_alerted = ticket.get("ping", False)
             await save()
         await self.signup(e)
+
+    async def publish(self, e, save):
+        _, news, role = self.targets(e)
+        if not e.rooms and auto_forum_name(e.place) is not None:
+            e.auto_scene = True
+        if not e.auto_scene or e.rooms:
+            await self.ensure_primary(e, save)
         if not e.recruitment:
             text = signup_board.board(e)
             pings = NO_PINGS
@@ -617,12 +634,15 @@ class Forum(Routing):
         reason = e.announce
         terminal = reason in ("종료", "모집 취소")
         if not e.rooms:
+            if e.recruitment:
+                await signup_board.refresh(self, e, save)
             e.announce = ""
             await save()
             return
         main = e.rooms[0]
         news = self.guild.get_channel(e.news)
-        target = link(self.cfg.guild, main.thread, e.signup)
+        current = signup_board.active_room(e) or main
+        target = link(self.cfg.guild, current.thread, current.anchor)
         text = f"**{plain(e.title, 100)} · {e.episode}화 {reason}**\n[진행 장소 열기]({target})"
         if not terminal:
             text += f"\n{schedule(e)}"
@@ -642,7 +662,34 @@ class Forum(Routing):
             await self.warn(
                 f"이벤트 #{e.eid} · 공고 갱신 실패. /운영 공고수정으로 복구하세요."
             )
-        if reason in ("시작", "일정 확정", "일정 변경", "모집 취소") and e.signup:
+        if reason == "재개":
+            for room in e.rooms:
+                if (
+                    not room.linked
+                    or room.done
+                    or not room.after
+                    or room.pending
+                    or room.deadline <= event_store.now()
+                    or room.source
+                ):
+                    continue
+                try:
+                    await self.once(
+                        e,
+                        await self.thread(e, room),
+                        f"resume-window-{e.version}",
+                        f"⏳ **진행 재개** · 기존 지문은 유지해요. 추가 접수 <t:{room.deadline}:T>까지",
+                        save,
+                        allowed_mentions=NO_PINGS,
+                    )
+                except DELIVERY_ERRORS:
+                    await self.warn(
+                        f"#{e.eid} · 진행 글의 재개 시간 안내를 보낼 수 없어요."
+                    )
+        if (
+            reason in ("시작", "재개", "일정 확정", "일정 변경", "모집 취소")
+            and e.signup
+        ):
             try:
                 if not isinstance(news, discord.TextChannel):
                     raise Notice("공지 채널을 확인해 주세요.")
@@ -670,10 +717,11 @@ class Forum(Routing):
         e.sent = 0
         await save()
 
-    async def actor(self, e, r, ch, name, body, art=None):
+    async def actor(self, e, r, ch, name, body, art=None, *, save=None):
         f = self.forum(r.forum or e.forum)
         if ch.parent_id != f.id:
             raise Notice("주연의 목적지 포럼과 게시글이 일치하지 않아요.")
+        saving = False
         try:
             if not f.permissions_for(self.guild.me).manage_webhooks:
                 raise Notice("웹훅 권한 없음")
@@ -696,6 +744,13 @@ class Forum(Routing):
                         )
                     self.hooks[f.id] = hook
             r.hook = hook.id
+            if save:
+                saving = True
+                r.pending.setdefault(
+                    "sending", discord.utils.time_snowflake(discord.utils.utcnow())
+                )
+                await save()
+                saving = False
             opts = {"avatar_url": e.cast[name]["url"]} if e.cast[name]["url"] else {}
             try:
                 await hook.send(
@@ -718,8 +773,19 @@ class Forum(Routing):
                     wait=True,
                     **opts,
                 )
-        except (discord.HTTPException, Notice, ValueError):
+        except (discord.HTTPException, Notice, ValueError) as exc:
+            if saving:
+                raise
+            if isinstance(exc, discord.HTTPException) and (
+                exc.status >= 500 or exc.status == 408
+            ):
+                raise
             self.hooks.pop(f.id, None)
+            if save and "sending" not in r.pending:
+                r.pending["sending"] = discord.utils.time_snowflake(
+                    discord.utils.utcnow()
+                )
+                await save()
             if not r.warned_hook:
                 await self.warn(
                     f"**이벤트 {e.eid} · <#{f.id}>** 웹훅을 쓸 수 없어 봇 메시지로 주연을 구분해요. 권한 변경은 하지 않아요."
