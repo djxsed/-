@@ -228,18 +228,6 @@ def event_dialogue(e, r, out, final):
                 )
                 messages.append([name, rendered])
             previous = body
-    # 같은 동작의 여파에 '위력 미상 · 스탯 미상'을 여러 번 붙이지 않는다.
-    measured = {
-        name for name, text in messages if re.search(r"[\x60][^\x60\n]*위력 \d", text)
-    }
-    for message in messages:
-        name, text = message
-        if name in measured:
-            message[1] = re.sub(
-                r"\n\s*[\x60][^\x60\n]*위력 (?:미상|—) · 스탯 미상[\x60]$", "", text
-            )
-        elif "스탯 미상" in text:
-            measured.add(name)
     note = out["note"]
     if not out["roles"] and roles:
         # 해설에서 버린 문장·다른 인물의 행동이 다음 턴의 확정 사실로 살아나지 않게 한다.
@@ -1290,6 +1278,11 @@ class Engine:
                         found = True
                         break
                 if found:
+                    # 웹훅은 성공했으나 응답 직전에 재시작된 경우에도 실제 첨부만 사용 처리한다.
+                    if (image_id := p.pop("sending_image", None)) and (
+                        m.attachments or m.embeds
+                    ):
+                        e.image_history = (e.image_history + [image_id])[-256:]
                     p["index"] += 1
                     p.pop("sending", None)
                     await save()
@@ -1298,15 +1291,29 @@ class Engine:
             if "art_index" not in p:
                 p["art_index"] = self.pictures.message_index(e, r, p)
             if p["index"] == p["art_index"]:
+                history = list(e.image_history)
+                p.pop("sending_image", None)
                 art = await self.pictures.event(ch, e, r, p)
+                if art and e.image_history != history:
+                    p["sending_image"] = e.image_history[-1]
+                    e.image_history = history
             if name and name in e.cast:
-                await self.api.actor(e, r, ch, name, body, art, save=save)
+                attached = await self.api.actor(e, r, ch, name, body, art, save=save)
             else:
                 p.setdefault(
                     "sending", discord.utils.time_snowflake(discord.utils.utcnow())
                 )
                 await save()
-                await send_scene(ch, body, art)
+                sent = await send_scene(ch, body, art)
+                attached = not art or bool(sent.attachments or sent.embeds)
+            if art and attached is False:
+                self.pictures.last_failure = self.pictures.last = (
+                    "Discord에서 사진 첨부가 거절돼 본문만 게시했어요. 파일·링크 권한과 사진 크기를 확인하세요."
+                )
+                self.pictures.shown_places.pop(r.thread, None)
+                p.pop("sending_image", None)
+            elif image_id := p.pop("sending_image", None):
+                e.image_history = (e.image_history + [image_id])[-256:]
             p["index"] += 1
             p.pop("sending", None)
             await save()

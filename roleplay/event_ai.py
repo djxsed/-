@@ -60,7 +60,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R8"
+SCENE_REV = "RP-R9"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -85,15 +85,15 @@ PLACES = {
 EFFECTS = {
     "번개": "lightning storm",
     "화염": "fire sparks",
-    "연기": "abstract smoke",
+    "연기": "smoke",
     "물보라": "water splash",
     "섬광": "abstract light flare",
-    "방어": "abstract blue light waves",
+    "방어": "blue light",
     "회상": "abstract bokeh lights",
-    "파편": "shattered glass fragments",
-    "폭발": "explosion fireball",
-    "붕괴": "building demolition debris",
-    "충돌": "impact sparks",
+    "파편": "broken glass",
+    "폭발": "explosion",
+    "붕괴": "demolition",
+    "충돌": "sparks",
 }
 PHOTOS = {**PLACES, **EFFECTS}
 DEFAULT_TIMERS = "3-7,5-9,10-15"
@@ -668,6 +668,9 @@ class Director:
             {
                 "현재_장소": r.place,
                 "이번_변화": changes,
+                "교전_판단": "공격 후보의 실제 대상과 결과를 확인한다."
+                if profile["공격후보_행번호"]
+                else "대화·비교전 우선. 무기나 잔상·불꽃·남은 부상만으로 공격이나 방어를 만들지 않는다. 직접 새 기술을 쓰거나 공격할 땐 해당 동작만 수치화한다.",
                 "접수_공격후보": profile["공격후보_행번호"],
                 "현재_주연": available,
                 "장면_호흡": scene_rhythm(r, original, profile, closing),
@@ -811,6 +814,7 @@ class Director:
                     "장면_단서",
                     "장면_호흡",
                     "이번_변화",
+                    "교전_판단",
                     "접수_공격후보",
                     "압축_전_핵심행",
                     "메시지별_줄수",
@@ -1108,6 +1112,7 @@ class Director:
                 "장면_호흡",
                 "진행_요약",
                 "이번_변화",
+                "교전_판단",
                 "접수_공격후보",
                 "압축_전_핵심행",
                 "마감",

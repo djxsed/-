@@ -1,8 +1,9 @@
-"""인증 검색과 장면 사진. 키·토큰은 메모리에만 두고 자동 검색 횟수만 DB에 저장한다."""
+"""인증 검색과 장면 사진. 인증 키·토큰은 메모리에만 두고 자동 검색 횟수와 공개 썸네일 번호를 보존한다."""
 
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 import os
@@ -27,16 +28,34 @@ API = "https://api.openverse.org/v1/"
 DEFAULTS = {"mode": "자동검색", "scope": "전체", "every": 1, "gap": 1, "daily": 10}
 
 
+_THUMB = re.compile(
+    r"https://api\.openverse\.org/v1/images/([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12})/thumb/"
+)
+_ALT_QUERY = {
+    "파편": "shattered glass",
+    "화염": "flames",
+    "충돌": "welding sparks",
+    "섬광": "light flare",
+    "폭발": "fireball",
+    "연기": "fog",
+    "붕괴": "rubble",
+    "물보라": "splash",
+    "번개": "lightning",
+    "방어": "light waves",
+}
 EFFECT_CUES = (
     ("파편|파편더미|산산조각|유리.{0,12}(깨|박살|부서)|쨍그랑", "파편"),
     ("폭발|폭음|폭파|콰아앙|화구", "폭발"),
     ("건물.{0,15}무너|붕괴|잔해|지면.{0,9}갈라|쿠르르릉", "붕괴"),
     ("번쩍|섬광|빛줄기|눈부신 빛", "섬광"),
     ("전류|벼락|번개|전격", "번개"),
-    ("불길|화염|불꽃", "화염"),
+    ("불길|화염|불꽃|불기둥|화르륵|화르르|청염", "화염"),
     ("물줄기|물보라|파도|급류", "물보라"),
-    ("충격파|격돌|불똥|불티|스파크|충돌|부딪히|맞부딪|박살", "충돌"),
-    ("연기|먼지|흙먼지", "연기"),
+    (
+        "충격파|격돌|불똥|불티|스파크|충돌|부딪[히쳐]|맞부딪|박살|칼날.{0,8}튕|검날.{0,10}긁|카아앙",
+        "충돌",
+    ),
+    ("연기(?:가|를|는|로|에|처럼|와| 속|$)|먼지|흙먼지", "연기"),
     ("눈밭|눈더미|설원|눈보라|눈송이|폭설", "눈"),
     ("방어|가드|방패", "방어"),
 )
@@ -44,6 +63,7 @@ EFFECT_CUES = (
 
 def scene_tags(body, suggested):
     # 장소 추천보다 실제로 드러난 효과를 우선한다. 원문은 검색 제공처에 보내지 않는다.
+    body = re.sub(r"[\x60][^\x60\n]*(?:위력|스탯)[^\x60\n]*[\x60]", "", body)
     cues = [tag for pattern, tag in EFFECT_CUES if re.search(pattern, body)]
     if isinstance(suggested, str) and suggested in PHOTOS:
         if suggested in EFFECTS and suggested in cues:
@@ -198,6 +218,8 @@ class Pictures:
         self.recent_images = {}
         self.pages = {}
         self.shown_places = {}
+        self.alternate = set()
+        self.last_failure = ""
         self.lock = asyncio.Lock()
         self.last = ""
         group = ac.Group(
@@ -239,7 +261,11 @@ class Pictures:
             depleted = (
                 automatic and rows and all(image_key(row) in exclude for row in rows)
             )
-            if until <= now() or depleted:
+            # 저장된 썸네일 번호는 관리실용 출처·라이선스 카드로 쓸 수 없다.
+            needs_details = not automatic and any(
+                row.get("_thumbnail_only") for row in rows
+            )
+            if until <= now() or depleted or needs_details:
                 if automatic:
                     self.provider.ready()
                     if not await self.events.db.reserve_search(
@@ -261,19 +287,29 @@ class Pictures:
                         )
                 if automatic:
                     page = self.pages.get(key, 0) + 1
-                    rows = await search_photos(self.provider, tag, query, page=page)
+                    terms = (
+                        _ALT_QUERY.get(tag, "")
+                        if key in self.alternate and not query
+                        else query
+                    )
+                    rows = await search_photos(self.provider, tag, terms, page=page)
                     self.pages[key] = page if rows and page < 20 else 0
-                    if (
-                        rows
-                        and exclude
-                        and all(image_key(row) in exclude for row in rows)
-                    ):
-                        # 제공처가 같은 페이지를 다시 주어도 같은 장면에서 추가 요청하지 않는다.
-                        rows = []
+                    if not rows and not query and tag in _ALT_QUERY:
+                        # 다음 허용 턴에 다른 검색어로 한 번 시도한다. 장면마다 연달아 요청하지 않는다.
+                        self.alternate.symmetric_difference_update({key})
+                    log.info(
+                        "장면 사진 검색 · %s · %s쪽 · 필터 통과 %s건",
+                        tag,
+                        page,
+                        len(rows),
+                    )
                 else:
                     rows = await search_photos(self.provider, tag, query)
                     self.pages.pop(key, None)
-                self.cache[key] = (now() + (86400 if rows else 900), rows)
+                self.cache[key] = (
+                    now() + (86400 if rows else (60 if automatic else 900)),
+                    rows,
+                )
                 self.cache = dict(list(self.cache.items())[-80:])
             if not rows:
                 raise Notice(
@@ -292,6 +328,23 @@ class Pictures:
             }
         )
 
+    def ranked(self, choices, history):
+        """효과·배경 각 그룹에서 미사용 캐시, 새 검색어, 직전 빈 검색 순으로 고른다."""
+
+        def rank(tag):
+            until, rows = self.cache.get(digest(tag, ""), (0, []))
+            if until > now() and any(image_key(row) not in history for row in rows):
+                priority = 0
+            elif until and not rows:
+                priority = 3
+            elif until > now() and rows:
+                priority = 2
+            else:
+                priority = 1
+            return (tag not in EFFECTS, priority)
+
+        return sorted(choices, key=rank)
+
     def event_tags(self, e, r, pending):
         """사용 가능한 분류를 장면 효과, 장소, 등록 배경 순으로 고른다."""
         if e.scene_art == "없음":
@@ -302,19 +355,27 @@ class Pictures:
         choices = scene_tags(body, pending.get("picture"))
         if (
             self.cfg["mode"] == "자동검색"
-            and not any(tag in EFFECTS for tag in choices)
+            and not choices
             and self.shown_places.get(getattr(r, "thread", None))
             == (getattr(e, "eid", None), getattr(e, "episode", None), r.place)
         ):
             # 같은 장소에서 이어지는 대화마다 장소 기본 사진을 반복하지 않는다.
             return []
         choices += [k for k in PHOTOS if k in r.place]
+        if re.search("도심|번화가|시가지|공터", r.place):
+            choices.append("도시")
+        if re.search("지하실|잔해|부서진 건물", r.place):
+            choices.append("폐허")
         if any(w in r.place for w in ("하람고", "정문", "운동장", "학교")):
             choices.append("학교")
         if e.rooms and e.rooms[0].thread == r.thread:
             choices.append(e.picture)
-        choices += [k for k in PHOTOS if k != "눈" and k in body]
-        return list(dict.fromkeys(x for x in choices if x in PHOTOS))
+        choices += [k for k in PHOTOS if k not in EFFECTS and k != "눈" and k in body]
+        tags = list(dict.fromkeys(x for x in choices if x in PHOTOS))
+        if self.cfg["mode"] == "자동검색":
+            self.pool(e, tags)
+            return self.ranked(tags, getattr(e, "image_history", ()))
+        return tags
 
     def message_index(self, e, r, pending):
         """여러 메시지 중 실제 연출이 나오는 곳에 한 번만 붙인다."""
@@ -409,6 +470,85 @@ class Pictures:
             return {"embed": scene_embed(dict(photo, url=file.url))}
         raise Notice("진행 포스트의 파일 첨부 또는 링크 첨부 권한을 확인하세요.")
 
+    async def render_photo(self, ch, photo):
+        """텍스트·링크를 덧붙이지 않는다. 공개 Openverse 썸네일만 파일로 받을 수 있다."""
+        perms = ch.permissions_for(ch.guild.me)
+        if (
+            perms.attach_files
+            and _THUMB.fullmatch(photo["url"])
+            and self.provider.session is not None
+        ):
+            try:
+                limit = min(ch.guild.filesize_limit, 4 * 1024 * 1024)
+                async with (
+                    asyncio.timeout(3),
+                    self.provider.session.get(
+                        photo["url"],
+                        allow_redirects=False,
+                        headers={"User-Agent": "AcademyDiscordRP/2.0"},
+                    ) as response,
+                ):
+                    if (
+                        response.status == 200
+                        and (response.content_length or 0) <= limit
+                    ):
+                        data = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            if len(data) + len(chunk) > limit:
+                                break
+                            data.extend(chunk)
+                        else:
+                            ext = None
+                            if data.startswith(b"\xff\xd8\xff"):
+                                ext = "jpg"
+                            elif data.startswith(b"\x89PNG\r\n\x1a\n"):
+                                ext = "png"
+                            elif data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+                                ext = "webp"
+                            if ext:
+                                return {
+                                    "file": discord.File(
+                                        io.BytesIO(data), filename="scene." + ext
+                                    )
+                                }
+            except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
+                log.info("장면 썸네일 수신 실패 · 임베드로 전환")
+        if perms.embed_links:
+            return {"embed": scene_embed(photo)}
+        return {}
+
+    def pool(self, e, choices, *, save=False):
+        """재배포 후에도 남은 결과를 재사용한다. 인증값·검색 원문·외부 호스트 주소는 저장하지 않는다."""
+        pool = getattr(e, "image_pool", None)
+        if pool is None or self.cfg["mode"] != "자동검색":
+            return
+        for tag in choices:
+            key = digest(tag, "")
+            until, rows = self.cache.get(key, (0, []))
+            if save:
+                ids = [
+                    m[1] for row in rows if (m := _THUMB.fullmatch(row.get("url", "")))
+                ]
+                if ids and until > now():
+                    pool[tag] = [until, self.pages.get(key, 0), ids[:20]]
+            elif tag in pool and until <= now():
+                expires, page, ids = pool[tag]
+                if expires <= now():
+                    del pool[tag]
+                    continue
+                rows = [
+                    {
+                        "tag": tag,
+                        "url": API + "images/" + uid + "/thumb/",
+                        "_thumbnail_only": True,
+                    }
+                    for uid in ids
+                    if _THUMB.fullmatch(API + "images/" + uid + "/thumb/")
+                ]
+                if rows:
+                    self.cache[key] = (expires, rows)
+                    self.pages[key] = page
+
     async def selected(self, ch, key):
         # 취소된 번호를 다른 사진이나 검색 결과로 대체하지 않는다.
         photo = self.events.api.photos.get(key)
@@ -419,9 +559,9 @@ class Pictures:
             async with asyncio.timeout(12):
                 if photo.get("source") == "직접 등록":
                     return await self.registered(ch, photo)
-                if ch.permissions_for(ch.guild.me).embed_links:
-                    return {"embed": scene_embed(photo)}
-                self.last = "지정한 사진을 보내려면 링크 첨부 권한이 필요해요."
+                if rendered := await self.render_photo(ch, photo):
+                    return rendered
+                self.last = "지정한 사진의 파일·링크 첨부 권한과 원본을 확인하세요."
         except Exception as exc:  # noqa: BLE001 - 지정 사진 오류와 지문 발행 분리
             self.last = "지정 사진의 원본과 권한을 확인해 주세요."
             log.info("지정 사진 생략 · %s", type(exc).__name__)
@@ -429,6 +569,7 @@ class Pictures:
 
     async def event(self, ch, e, r, pending):
         if not self.due("이벤트", r.turns + 1) or e.scene_art == "없음":
+            self.last = f"이벤트 {r.turns + 1}턴 생략 · 지문 사진 {e.scene_art} · {self.cfg['mode']} / {self.cfg['scope']} / {self.cfg['every']}턴 간격"
             return {}
         if e.scene_art.isdecimal():
             return await self.selected(ch, e.scene_art)
@@ -436,14 +577,26 @@ class Pictures:
         if not choices:
             self.last = "장면 전환이나 효과가 없어 이번 사진은 생략했어요."
             return {}
+        if e.scene_art in PHOTOS:
+            self.pool(e, choices)
+        selection = []
         art = await self.pick(
             ch,
             choices,
             "이벤트",
             r.turns + 1,
             history=getattr(e, "image_history", None),
+            selection=selection,
         )
-        if art and choices[0] not in EFFECTS and e.scene_art == "자동":
+        self.pool(e, choices, save=True)
+        if not art:
+            log.info(
+                "이벤트 #%s · %s턴 · 사진 생략 · %s",
+                getattr(e, "eid", 0),
+                r.turns + 1,
+                self.last,
+            )
+        if art and selection and selection[0] not in EFFECTS and e.scene_art == "자동":
             self.shown_places[r.thread] = (
                 getattr(e, "eid", None),
                 getattr(e, "episode", None),
@@ -456,7 +609,9 @@ class Pictures:
     async def scene(self, ch, tag, scope, turn):
         return await self.pick(ch, [tag], scope, turn, bucket=tag)
 
-    async def pick(self, ch, choices, scope, turn, *, history=None, bucket=""):
+    async def pick(
+        self, ch, choices, scope, turn, *, history=None, bucket="", selection=None
+    ):
         if not self.due(scope, turn):
             return {}
         choices = [tag for tag in choices if tag in PHOTOS]
@@ -468,51 +623,74 @@ class Pictures:
             if len(self.recent_images) > 256:
                 self.recent_images.pop(next(iter(self.recent_images)))
         automatic = self.cfg["mode"] == "자동검색"
-        if automatic and choices[0] in EFFECTS:
-            # 공격 지문에 무관한 등록 배경을 붙이지 않는다.
-            choices = [tag for tag in choices if tag in EFFECTS]
+        if automatic:
+            choices = self.ranked(choices, history)
+        perms = ch.permissions_for(ch.guild.me)
+        if not (perms.embed_links or perms.attach_files):
+            self.last = "게시할 채널에 링크 첨부와 파일 첨부 권한이 모두 없어요."
+            self.last_failure = self.last
+            return {}
+        self.last = f"{choices[0]} · 새 사진 없음"
         try:
             async with asyncio.timeout(13):
-                if automatic and ch.permissions_for(ch.guild.me).embed_links:
-                    for n, tag in enumerate(choices):
-                        # 한 장면은 외부 검색 한 번. 차순위는 캐시에서만 가져온다.
+                if automatic:
+                    # 효과 우선, 빈 캐시를 만나면 다른 효과를 검색한다. 유효한 캐시와 등록 사진은 별도로 보존.
+                    effects = [tag for tag in choices if tag in EFFECTS]
+                    primary = effects or choices
+                    searched = False
+                    for tag in choices:
                         until, rows = self.cache.get(digest(tag, ""), (0, []))
-                        if not n:
+                        if until <= now():
+                            rows = []
+                        unseen = [row for row in rows if image_key(row) not in history]
+                        if (
+                            not unseen
+                            and tag in primary
+                            and not searched
+                            and (rows or until <= now())
+                        ):
+                            searched = True
                             try:
                                 async with asyncio.timeout(8):
-                                    rows = await self.find(
+                                    found = await self.find(
                                         tag,
                                         automatic=True,
                                         **({"exclude": history} if history else {}),
                                     )
+                                unseen = [
+                                    row
+                                    for row in found
+                                    if image_key(row) not in history
+                                ]
                             except (
                                 Notice,
                                 TimeoutError,
                                 aiohttp.ClientError,
                                 OSError,
                             ) as exc:
-                                self.last = (
+                                self.last = f"{tag} · " + (
                                     str(exc)
                                     if isinstance(exc, Notice)
                                     else "이미지 검색 지연"
                                 )
-                                if until <= now():
-                                    continue
-                        elif until <= now():
-                            continue
-                        if rows:
-                            unseen = [
-                                row for row in rows if image_key(row) not in history
-                            ]
-                            if not unseen:
+                                self.last_failure = self.last
+                                log.info("자동 사진 검색 보류 · %s", self.last)
+                        if not unseen:
+                            if not searched and tag in primary:
                                 self.last = (
-                                    "이번 장면에 맞는 새 사진이 없어 생략했어요."
+                                    f"{tag} · 직전 검색에서 쓸 수 있는 후보가 없어요."
                                 )
-                                continue
-                            photo = random.choice(unseen)
+                            continue
+                        photo = random.choice(unseen)
+                        if art := await self.render_photo(ch, photo):
+                            if selection is not None:
+                                selection.append(tag)
                             remember_image(history, photo)
                             self.last = f"{tag} · 자동검색 사진 준비 완료"
-                            return {"embed": scene_embed(photo)}
+                            return art
+                        self.last_failure = self.last = (
+                            f"{tag} · 썸네일 수신 실패, 링크 첨부 권한 확인"
+                        )
                 for tag in choices:
                     ids = [
                         k
@@ -525,6 +703,8 @@ class Pictures:
                         if art := await self.selected(ch, key):
                             if image_key(photo) in history:
                                 continue
+                            if selection is not None:
+                                selection.append(tag)
                             remember_image(history, photo)
                             self.last = f"{tag} · 등록 사진 준비 완료"
                             return art
@@ -532,6 +712,7 @@ class Pictures:
                     self.last = f"{choices[0]} · 미사용 등록 사진 없음"
         except Exception as exc:  # noqa: BLE001 - 지문·결제 처리는 사진과 분리한다.
             self.last = "사진을 생략했어요. /이미지 진단으로 확인하세요."
+            self.last_failure = self.last + " · " + type(exc).__name__
             log.warning("장면 사진 생략 (%s)", type(exc).__name__)
         return {}
 
@@ -590,10 +771,15 @@ class Pictures:
             f"**{cfg['scope']}** · 장면별 {cfg['every']}번째 AI 답변마다 사진 선택 가능\n"
             f"**서버 자동 검색** 오늘 {used}/{cfg['daily']}회 · 최소 {cfg['gap']}분 간격 · 한국 자정 초기화\n"
             f"**Openverse** {'키 입력됨 · /이미지 진단으로 확인' if self.provider.configured else '키 미설정'}\n"
-            "자동검색은 장면 효과 → 배경 순으로 고르고, 검색·캐시를 먼저 사용해요. 실패하면 같은 분류의 등록 사진을 찾아요.\n"
+            "자동검색은 장면에 맞는 미사용 사진을 고르고, 검색 실패 시 다른 효과나 장소의 등록 사진도 확인해요.\n"
             "자동검색은 운영진 검수 전 사진도 공개돼요. 초안 후보는 /이벤트 설정의 자동사진에서 따로 켜며 같은 예산을 써요.\n"
             "수동 검색은 서버 예산에서 제외돼요. 모집·장소 개설용 승인 사진은 기존대로 유지돼요."
             + ("\n최근 장면 검색 · " + self.last if self.last else "")
+            + (
+                "\n마지막 검색·전송 문제 · " + self.last_failure
+                if self.last_failure and self.last_failure != self.last
+                else ""
+            )
         )
 
     @ac.describe(

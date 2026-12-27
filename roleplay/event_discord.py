@@ -905,7 +905,7 @@ class Forum(Routing):
                 saving = False
             opts = {"avatar_url": e.cast[name]["url"]} if e.cast[name]["url"] else {}
             try:
-                await hook.send(
+                sent = await hook.send(
                     body,
                     thread=ch,
                     username=name,
@@ -914,9 +914,13 @@ class Forum(Routing):
                     **opts,
                     **(art or {}),
                 )
+                return not art or sent is None or bool(sent.attachments or sent.embeds)
             except discord.HTTPException as exc:
                 if not art or exc.status not in (400, 403):
                     raise
+                log.warning(
+                    "이벤트 #%s · 사진 전송 HTTP %s · 본문만 게시", e.eid, exc.status
+                )
                 await hook.send(
                     body,
                     thread=ch,
@@ -925,6 +929,7 @@ class Forum(Routing):
                     wait=True,
                     **opts,
                 )
+                return False
         except (discord.HTTPException, Notice, ValueError) as exc:
             if saving:
                 raise
@@ -943,4 +948,5 @@ class Forum(Routing):
                     f"**이벤트 {e.eid} · <#{f.id}>** 웹훅을 쓸 수 없어 봇 메시지로 주연을 구분해요. 권한 변경은 하지 않아요."
                 )
                 r.warned_hook = True
-            await send_scene(ch, f"### {plain(name, 100)}\n" + body, art or {})
+            sent = await send_scene(ch, f"### {plain(name, 100)}\n" + body, art or {})
+            return not art or bool(sent.attachments or sent.embeds)

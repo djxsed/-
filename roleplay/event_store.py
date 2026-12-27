@@ -61,7 +61,9 @@ class Room:
     preview: dict = field(default_factory=dict)
     alternative: bool = False
     last_twist: int = -10  # 실제 발행 완료한 장면 기준
-    story: dict = field(default_factory=dict)  # 장소별 누적 경과. 구버전은 첫 게시부터 채운다.
+    story: dict = field(
+        default_factory=dict
+    )  # 장소별 누적 경과. 구버전은 첫 게시부터 채운다.
 
 
 @dataclass
@@ -150,6 +152,10 @@ class Event:
     image_history: list[str] = field(
         default_factory=list
     )  # 이벤트 모든 장소에서 공유하는 사진 식별값
+
+    image_pool: dict = field(
+        default_factory=dict
+    )  # 검색한 공개 썸네일 번호·만료 시각·페이지
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)

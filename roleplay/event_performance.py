@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from difflib import SequenceMatcher
 
-from .event_style import COUNTER, DEFLECT, MARKER, QUOTED, STAT, is_attack, take_order
+from .event_style import COUNTER, MARKER, QUOTED, STAT, is_attack, take_order
 
 _CONDITION = re.compile(
     r"팔이 처|약점|가드가 무너|상처|출혈|피가|피를|핏물|멍이|부상|다친|다쳤|금이|균열|부러|깨졌|파손|손상|"
@@ -229,15 +229,49 @@ def distinct_scene(out, recent=""):
 
 # 공격자가 쓴 수치와 피격자의 수치를 분리한다. 상대의 원문은 수치 보충에 쓰지 않는다.
 _BADGE = re.compile(
-    r"[\x60ˋ]([^\x60ˋ\n]*(?:위력|힘|속도|스탯|내구|체력|방어력)\s*[:：=]?\s*\d[^\x60ˋ\n]*)[\x60ˋ]"
+    r"[\x60ˋ]([^\x60ˋ\n]*(?:위력|힘|속도|스탯|내구|체력|방어력)\s*[:：=]?\s*(?:\d|미상|불명|—)[^\x60ˋ\n]*)[\x60ˋ]"
 )
 _KIND = re.compile(r"^(공격|방어|반격|회피|피격|기술)")
 _HIT = re.compile(
-    r"직격|강타|적중|얻어맞|피격|충격에|꽂혔|타격에|가드가 무너|무릎이 꺾|금이 간|금이 갔|상처가 벌"
+    r"직격|강타|적중|얻어맞|피격|충격에|꽂혔|타격에|가드가 무너|금이 간|금이 갔|상처가 벌"
 )
-_OFFENSE = re.compile(
-    r"몸통박치기|몸을 부딪|몸통을 내지|내지른|베기|공격을 날|기술을|검기|파괴광선|시전|발동|발사|화살.{0,20}(?:날|쏘|박히)"
+# 검기·상처·자세는 상태일 수 있다. 실제 발동이나 교전 동작에 한해 수치를 표시한다.
+_CONTACT = re.compile(
+    r"참격|검격|일격|화살|탄환|폭발|발차기|주먹|칼날|공격|검기|타격|돌진|충격파|펀치|강타|직격|피격|(?:적|상대)의?\s*(?:검|칼|창)|방패로"
 )
+_GUARD = re.compile(
+    r"막아[내낸]|받아[내낸]|쳐낸|튕겨[내낸]|방어(?:한|하)|가드[를을]?\s*세|막(?:는|고|았|는다)|흘려[내낸]|피(?:해|한|하)"
+)
+_SKILL_USE = re.compile(
+    r"발동(?:한|하|시|된|되)|시전(?:한|하|된|되)|해방(?:한|하|시)|소환(?:한|하)|변신(?:한|하)|전개한다|내뿜는다|폭발시[키킨]"
+)
+_STRIKE = re.compile(
+    r"베어|휘둘러|후려[친치]|쓸어\s*찬|내려[친치찍]|공격을\s*날|찔러|내지른|쏘아|던져|내던진|찌른|쏜다|휘두[르른]|뻗어\s*친"
+)
+_PASSIVE = re.compile(
+    r"기억|회상|앞서|직전에|아까|당시|(?:했|았|었|받|맞)던|지\s*(?:못|않)|하려다|준비|할\s*(?:뿐|수도|생각)|만약|하려는\s*듯|것처럼"
+)
+
+
+def scene_kind(description, combat=False):
+    """한 페이지 안의 행동만 판정한다. 한 전투 턴에도 대화 페이지가 있을 수 있다."""
+    for clause in reversed(re.split(r"[.!?。！？\n]", description)):
+        if _PASSIVE.search(clause):
+            continue
+        if COUNTER.search(clause):
+            return "반격"
+        if _SKILL_USE.search(clause):
+            return "기술"
+        if is_attack(clause) or _STRIKE.search(clause):
+            return "공격"
+        if _CONTACT.search(clause) or combat:
+            if _HIT.search(clause):
+                return "피격"
+            if _GUARD.search(clause):
+                return "회피" if re.search("피해|피한|회피", clause) else "방어"
+    return "대화"
+
+
 _SKILL = re.compile(
     r"^\s*(?:(?:필살기|주력기|기술명?|스킬|능력)\s*\d*\s*[:：·-]\s*)?[\[【「]?(?P<name>[^:：·()\[\]】」\n]{2,30}?)[\]】」]?\s*[:：·(\- ]+\s*위력\s*[:：=]?\s*(?P<power>\d+(?:\.\d+)?)"
 )
@@ -272,36 +306,34 @@ def tactics(profiles, memory, count):
 
 def battle_page(body, info, kind="", combat=False, indent=1):
     """각 전투 메시지에 행위자의 확인 가능한 수치만 한 번 표기한다."""
+    body = re.sub(
+        r"(?m)^[ \t　]*(?:-#\s*)?[\x60〔]?(?:전황|공격|방어|반격|회피|피격|기술|대화)\s*·\s*위력\s*(?:미상|불명|—)(?:\s*·\s*스탯\s*(?:미상|불명|—))?[\x60〕]?[ \t　]*$",
+        "",
+        body,
+    )
     labels = [text for text in _BADGE.findall(body) if not re.search(r"→|->", text)]
     base = _BADGE.sub(lambda m: "" if m[1] in labels else m[0], body).strip("\n")
-    description = past_actions(base)
+    description = past_actions(_LABEL.sub("", base))
+    label = _KIND.match(labels[0]) if labels else None
+    if kind and not re.search(r"[가-힣a-zA-Z0-9]", description):
+        return base.rstrip()
+    if not kind:
+        kind = scene_kind(description, combat)
+        if kind == "대화":
+            # 무대 동작이나 대사에 모델이 덧붙인 전투 표기도 걷어 낸다.
+            if not (
+                labels
+                and not label
+                and any(skill in labels[0] for skill in skill_powers(info))
+            ):
+                return base.rstrip()
+            kind = "기술"
+        elif label and (kind == label[1] or (kind == "공격" and label[1] == "반격")):
+            kind = label[1]
+    if kind == "대화" or not base.strip():
+        return base.rstrip()
     if kind == "방어" and _HIT.search(description):
         kind = "피격"
-    if not kind and labels and (match := _KIND.match(labels[0])):
-        kind = match[1]
-    if not kind:
-        if COUNTER.search(description):
-            kind = "반격"
-        elif _OFFENSE.search(description) and re.search(
-            "발동|시전|발사한다", description
-        ):
-            kind = "기술"
-        elif _HIT.search(description):
-            kind = "피격"
-        elif DEFLECT.search(description) and (
-            combat or not re.search("앞을 막는다|길을 막는다|비를 피", description)
-        ):
-            kind = "방어"
-        elif is_attack(description) or _OFFENSE.search(description):
-            kind = "공격"
-        elif labels:
-            kind = "기술"
-        elif combat:
-            kind = "전황"
-        else:
-            return body
-    if not base.strip():
-        return body
     known = {}
     skills = skill_powers(info)
     for key, value in STAT.findall(info):
@@ -339,10 +371,11 @@ def battle_page(body, info, kind="", combat=False, indent=1):
     entries = [kind]
     if skill:
         entries.append(skill)
-    entries += [
-        "위력 " + (power or ("—" if kind == "전황" else "미상")),
-        *(values or ["스탯 미상"]),
-    ]
+    if not power and not values:
+        return base.rstrip()
+    if power:
+        entries.append("위력 " + power)
+    entries.extend(values)
     return (
         base.rstrip()
         + "\n"
