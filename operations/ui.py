@@ -64,7 +64,7 @@ def reader_text(o):
     if not o.bot.rp.free:
         return "OpenRouter 키 없음 · 바로 작성"
     return (
-        " → ".join(m.split("/")[-1].split(":")[0] for m in order) + " → openrouter/free"
+        " → ".join(m.split("/")[-1].split(":")[0] for m in order) + " → 기본 무료 순환 → openrouter/free"
     )
 
 

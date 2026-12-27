@@ -68,6 +68,7 @@ class Commands:
             ("자료", "규정·FAQ·공지 등 수집 또는 제외 채널 지정", self.source),
             ("갱신", "지정 채널에서 최신 운영진 문서 수집", self.sync),
             ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
+            ("채팅요약", "채널·포스트의 지정 구간을 무료 모델로 요약 · 본인에게만 표시", self.chat_summary),
             ("티켓", "티켓 응답 상태와 채널 권한 점검 · 중지 또는 재개", self.ticket),
             (
                 "제안",
@@ -328,6 +329,30 @@ class Commands:
         await reply(
             i, f"활성 문서 {n}건 · 편집 전 문서와 제외한 채널은 검색에서 빠져요."
         )
+
+    @ac.describe(
+        채널="읽을 텍스트 채널 또는 포럼 포스트·스레드",
+        시작="포함할 첫 메시지 링크·ID 또는 한국 시각 YYYY-MM-DD [HH:MM]",
+        종료="포함할 마지막 메시지 링크·ID 또는 한국 시각 YYYY-MM-DD [HH:MM]",
+        최근개수="지정한 구간에서 최신 N건 · 범위와 개수 모두 생략하면 최근 100건",
+        초점="예시 · 사건 전개와 미회수 복선, 합의 내용과 후속 일정",
+        봇포함="역극 웹훅과 봇 메시지 포함 여부 · 기본 포함",
+    )
+    async def chat_summary(
+        self,
+        i: discord.Interaction,
+        채널: discord.TextChannel | discord.Thread,
+        시작: str | None = None,
+        종료: str | None = None,
+        최근개수: ac.Range[int, 1, None] | None = None,
+        초점: ac.Range[str, 1, 400] | None = None,
+        봇포함: bool = True,
+    ):
+        from .chat_summary import summarize
+
+        await self.begin(i, "server")
+        report = await summarize(self, i, 채널, 시작, 종료, 최근개수, 초점, 봇포함)
+        await ui.paginate(i, list(pages(report)))
 
     async def analysis(
         self,

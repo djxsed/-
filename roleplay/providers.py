@@ -22,6 +22,7 @@ FREE_ROUTER = "openrouter/free"
 CATALOG_URL = "https://openrouter.ai/api/v1/models/user"
 EVENT_FORMATS = {
     "event_turn",
+    "event_detail",
     "event_beat",
     "event_location",
     "event_inputs",
@@ -41,8 +42,8 @@ KEY_URL = "https://openrouter.ai/api/v1/key"
 FREE_MODEL = "무료 모델"
 # 정리 전용 목록. 작문/역극용 무료 모델 순환과 겹치지 않는다.
 READERS = (
-    "prime-intellect/intellect-4:free",
-    "particle-ai/particle-1:free",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+    "liquid/lfm-3-1.7b:free",
     "recursive/flint-v1.1:free",
 )
 FREE_MODELS = (
@@ -119,7 +120,7 @@ def chat_request(payload, model=FREE_MODELS[0]):
         "stream": False,
         "max_tokens": payload["max_output_tokens"],
         "temperature": 0.8
-        if fmt["name"] in ("npc_scene", "event_turn", "event_plan")
+        if fmt["name"] in ("npc_scene", "event_turn", "event_detail", "event_plan")
         else 0.1,
         "reasoning": {"enabled": False},
     }
@@ -583,6 +584,7 @@ class OpenRouter(AI):
         fmt = payload["text"]["format"]
         event = fmt["name"] in EVENT_FORMATS
         npc = fmt["name"] == "npc_scene"
+        reader = fmt["name"] == "ops_reader"
         order = getattr(self, "order", FREE_MODELS)
         invalid = []
         request = json.loads(payload["input"][1]["content"]) if event else None
@@ -615,24 +617,42 @@ class OpenRouter(AI):
                     if compact and invalid
                     else payload
                 )
-                status, data, headers = await self._post(attempt, model)
+                if reader:
+                    # 한 엔드포인트가 대체 후보의 시간까지 소모하지 않게 한다.
+                    async with asyncio.timeout(10):
+                        status, data, headers = await self._post(attempt, model)
+                else:
+                    status, data, headers = await self._post(attempt, model)
             except TimeoutError:
                 log.info("OpenRouter 응답 대기 시간 초과 · %s", model)
                 status, data, headers = 504, {}, {}
             except (ValueError, RecursionError):
-                if not (event or npc):
+                if not (event or npc or reader):
                     raise
                 status, data, headers = 200, {}, {}
             error = _response_error(data)
             if status == 200:
                 if not error:
+                    choices = data.get("choices") if isinstance(data, dict) else None
+                    if (
+                        isinstance(choices, list)
+                        and choices
+                        and isinstance(choices[0], dict)
+                    ):
+                        msg = choices[0].get("message")
+                        if choices[0].get("finish_reason") == "content_filter" or (
+                            isinstance(msg, dict) and msg.get("refusal")
+                        ):
+                            raise Notice(
+                                "무료 모델이 이 요청을 거절했어요. 내용과 설정을 확인해 주세요."
+                            )
                     try:
                         result = normalize(
                             data,
                             schema,
                             event_format=fmt if event else None,
                             request=request,
-                            reader=fmt["name"] == "ops_reader",
+                            reader=reader,
                             npc=npc,
                         )
                     except (
@@ -643,7 +663,7 @@ class OpenRouter(AI):
                         RecursionError,
                         Notice,
                     ) as exc:
-                        if not (event or npc):
+                        if not (event or npc or reader):
                             raise
                         # 단일 무료 모델 지정은 다른 공급 모델로 풀지 않는다.
                         why = (
@@ -664,7 +684,7 @@ class OpenRouter(AI):
                         invalid.append(why)
                         if event:
                             self._event_start = start + position
-                        if len(invalid) >= 3 and not compact:
+                        if len(invalid) >= 3 and not (compact or reader):
                             break
                         continue
                     if attempt.get("_compact_turn"):

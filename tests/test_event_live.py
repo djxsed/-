@@ -20,7 +20,7 @@ from roleplay.event_store import Event, Room
 from roleplay.event_style import format_parts, signals
 from roleplay.event_timing import configure_window, room_alarm, seconds
 from roleplay.events import SETTINGS, SettingsEditor, actions
-from roleplay.providers import FREE_ROUTER, READERS
+from roleplay.providers import FREE_MODEL, READERS
 
 
 def role(name, action="", speech=""):
@@ -160,7 +160,7 @@ class LiveUnit(IsolatedAsyncioTestCase):
         rp.free._request = AsyncMock(return_value=result(turn))
         out = await Director(rp).turn(e, r, rows, False, 1000)
         received = json.loads(
-            rp.free._request.await_args.args[0]["input"][1]["content"]
+            rp.free._request.await_args_list[0].args[0]["input"][1]["content"]
         )
         self.assertEqual(received["장면_단서"]["공격후보_행번호"], [1, 2, 3, 4])
         self.assertEqual(received["장면_단서"]["이미지첨부_행번호"], [1, 4])
@@ -171,7 +171,7 @@ class LiveUnit(IsolatedAsyncioTestCase):
         self.assertEqual(len(replies), 3)
         self.assertIn("물줄기", replies[0])
         self.assertIn("반격", replies[-1])
-        self.assertEqual(rp.free._request.await_count, 1)
+        self.assertEqual([x.args[0]["text"]["format"]["name"] for x in rp.free._request.await_args_list], ["event_turn", "event_detail"])
 
     async def test_disabled_shortens_long_timer_only(self):
         e, r = scene()
@@ -253,7 +253,7 @@ class LiveUnit(IsolatedAsyncioTestCase):
         self.assertEqual(await router.read_brief("진단", {}), "재시도 성공")
         self.assertEqual(
             [c.kwargs["exact"] for c in router.ask.await_args_list],
-            [READERS[0], FREE_ROUTER, READERS[1]],
+            [READERS[0], FREE_MODEL, READERS[1]],
         )
         router.ask = AsyncMock(
             side_effect=Notice("OpenRouter 504 · 무료 모델 응답 시간 초과예요.")

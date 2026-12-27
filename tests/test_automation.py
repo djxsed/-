@@ -377,16 +377,16 @@ class Automation(EventCase):
         self.assertEqual(self.rp.free._request.await_count, 3)
 
     async def test_approval_and_error_path(self):
-        await self.p.setup(self.i, 방식="자동검색", 턴간격=1, 대기분=0)
+        await self.p.setup(self.i, 방식="자동검색", 범위="이벤트", 턴간격=1, 대기분=0)
         self.en.api.photos = {"222": PHOTO}
         with patch(
             "roleplay.artwork.search_photos", AsyncMock(side_effect=Notice("검색 실패"))
         ) as search:
             self.assertIn("embed", await self.p.scene(self.news, "숲", "이벤트", 1))
             self.assertFalse(await self.p.scene(self.news, "숲", "일반역극", 1))
-            search.assert_not_awaited()
-            self.assertFalse(await self.p.scene(self.news, "학교", "이벤트", 1))
             search.assert_awaited_once()
+            self.assertFalse(await self.p.scene(self.news, "학교", "이벤트", 1))
+            self.assertEqual(search.await_count, 2)
             self.assertIn("실패", self.p.last)
             await self.p.setup(self.i, 방식="끄기")
             self.assertFalse(await self.p.scene(self.news, "숲", "이벤트", 1))

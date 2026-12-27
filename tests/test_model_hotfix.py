@@ -147,7 +147,7 @@ class Provider(IsolatedAsyncioTestCase):
 
         with patch.object(OpenRouter, "_post", post):
             data = await o.router.organize("제안", {"집계": 5, "비고": "미정"})
-        self.assertEqual(calls, [*READERS, FREE_ROUTER])
+        self.assertEqual(calls, [*READERS, FREE_MODELS[0]])
         self.assertEqual(data, {"집계": 5, "자료_정리": "결정한 내용은 없음"})
         o.warn.assert_not_called()
 
@@ -193,7 +193,7 @@ class Provider(IsolatedAsyncioTestCase):
         self.assertEqual(await o.router.read_brief("진단", {}), "정리 완료")
         self.assertEqual(
             [call.kwargs["exact"] for call in o.router.ask.await_args_list],
-            [READERS[0], FREE_ROUTER],
+            [READERS[0], FREE_MODEL],
         )
 
     def test_plain_text_only_in_reader(self):

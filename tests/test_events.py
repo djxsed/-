@@ -353,6 +353,8 @@ class EventCase(IsolatedAsyncioTestCase):
         self.rp.free._request = AsyncMock(side_effect=self.request)
 
     def request(self, p):
+        if p["text"]["format"]["name"] == "event_detail":
+            return result({"additions": []})
         data = json.loads(p["input"][1]["content"])
         self.payloads.append(data)
         kind = p["text"]["format"]["name"]
@@ -1662,14 +1664,14 @@ class TxtImport(EventCase):
                 roles=[{"name": "정호", "action": "고개를 숙인다.", "speech": ""}],
             ),
         ]
-        self.rp.free._request = AsyncMock(side_effect=[result(out) for out in turns])
+        self.rp.free._request = AsyncMock(side_effect=[result(turns[0]), result({"additions":[]}), result(turns[1])])
         self.t = START
         e = await self.run_one(e.eid)
         self.assertEqual(
             [m.kwargs["username"] for m in self.hook.send.await_args_list],
             ["가람", "정호", "가람"],
         )
-        self.assertEqual(self.rp.free._request.await_count, 1)
+        self.assertEqual(self.rp.free._request.await_count, 2)
         self.assertEqual(e.performed, ["가람", "정호"])
         r = e.rooms[0]
         self.assertIn("이미 늦었어", r.recent)
@@ -1682,7 +1684,7 @@ class TxtImport(EventCase):
         await self.run_one(e.eid)
         self.hook.send.assert_awaited_once()
         self.assertEqual(self.hook.send.await_args.kwargs["username"], "정호")
-        self.assertEqual(self.rp.free._request.await_count, 2)
+        self.assertEqual(self.rp.free._request.await_count, 3)
         prompt = self.rp.free._request.await_args.args[0]["input"]
         data = json.loads(prompt[1]["content"])
         self.assertEqual(data["직전_연기"], r.recent)

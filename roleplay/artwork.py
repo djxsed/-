@@ -17,25 +17,40 @@ from discord import app_commands as ac
 
 from ai import Notice, digest
 
-from .event_ai import PHOTOS, enum, image_url
+from .event_ai import EFFECTS, PHOTOS, enum, image_url
 from .event_discord import scene_embed, search_photos
 from .event_store import now
 
 log = logging.getLogger("academy")
 API = "https://api.openverse.org/v1/"
-DEFAULTS = {"mode": "승인만", "scope": "이벤트", "every": 3, "gap": 10, "daily": 10}
+DEFAULTS = {"mode": "자동검색", "scope": "전체", "every": 1, "gap": 1, "daily": 10}
 
 
 EFFECT_CUES = (
-    ("폭발|폭음|번쩍|섬광", "섬광"),
+    ("파편|파편더미|산산조각|유리.{0,12}(깨|박살|부서)|쨍그랑", "파편"),
+    ("폭발|폭음|폭파|콰아앙|화구", "폭발"),
+    ("건물.{0,15}무너|붕괴|잔해|지면.{0,9}갈라|쿠르르릉", "붕괴"),
+    ("번쩍|섬광|빛줄기|눈부신 빛", "섬광"),
     ("전류|벼락|번개|전격", "번개"),
     ("불길|화염|불꽃", "화염"),
     ("물줄기|물보라|파도|급류", "물보라"),
-    ("파편|깨지|부서|박살", "파편"),
+    ("충격파|격돌|불똥|불티|스파크|충돌|부딪히|맞부딪|박살", "충돌"),
     ("연기|먼지|흙먼지", "연기"),
     ("눈밭|눈더미|설원|눈보라|눈송이|폭설", "눈"),
     ("방어|가드|방패", "방어"),
 )
+
+
+def scene_tags(body, suggested):
+    # 장소 추천보다 실제로 드러난 효과를 우선한다. 원문은 검색 제공처에 보내지 않는다.
+    cues = [tag for pattern, tag in EFFECT_CUES if re.search(pattern, body)]
+    if isinstance(suggested, str) and suggested in PHOTOS:
+        if suggested in EFFECTS and suggested in cues:
+            cues.remove(suggested)
+            cues.insert(0, suggested)
+        else:
+            cues.append(suggested)
+    return list(dict.fromkeys(cues))
 
 
 class Openverse:
@@ -165,6 +180,8 @@ class Pictures:
         self.cfg = DEFAULTS.copy()
         self.cache = {}
         self.source_ids = {}
+        self.recent_images = {}
+        self.shown_places = {}
         self.lock = asyncio.Lock()
         self.last = ""
         group = ac.Group(
@@ -250,10 +267,15 @@ class Pictures:
         if e.scene_art in PHOTOS:
             return [e.scene_art]
         body = " ".join(text for _, text in pending["messages"])
-        choices = [pending.get("picture")]
-        for pattern, tag in EFFECT_CUES:
-            if re.search(pattern, body):
-                choices.append(tag)
+        choices = scene_tags(body, pending.get("picture"))
+        if (
+            self.cfg["mode"] == "자동검색"
+            and not any(tag in EFFECTS for tag in choices)
+            and self.shown_places.get(getattr(r, "thread", None))
+            == (getattr(e, "eid", None), getattr(e, "episode", None), r.place)
+        ):
+            # 같은 장소에서 이어지는 대화마다 장소 기본 사진을 반복하지 않는다.
+            return []
         choices += [k for k in PHOTOS if k in r.place]
         if any(w in r.place for w in ("하람고", "정문", "운동장", "학교")):
             choices.append("학교")
@@ -380,88 +402,78 @@ class Pictures:
             return await self.selected(ch, e.scene_art)
         choices = self.event_tags(e, r, pending)
         if not choices:
-            self.last = (
-                "대응하는 장면 분류가 없어요. 지문사진에서 원하는 종류를 지정하세요."
-            )
+            self.last = "장면 전환이나 효과가 없어 이번 사진은 생략했어요."
             return {}
-        # 이미지 하나 때문에 마감 전송이 중단되거나 자동 검색 예산을 여러 번 쓰지 않도록 한다.
+        art = await self.pick(ch, choices, "이벤트", r.turns + 1)
+        if art and choices[0] not in EFFECTS and e.scene_art == "자동":
+            self.shown_places[r.thread] = (
+                getattr(e, "eid", None),
+                getattr(e, "episode", None),
+                r.place,
+            )
+            if len(self.shown_places) > 256:
+                self.shown_places.pop(next(iter(self.shown_places)))
+        return art
+
+    async def scene(self, ch, tag, scope, turn):
+        return await self.pick(ch, [tag], scope, turn)
+
+    async def pick(self, ch, choices, scope, turn):
+        if not self.due(scope, turn):
+            return {}
+        choices = [tag for tag in choices if tag in PHOTOS]
+        if not choices:
+            return {}
+        automatic = self.cfg["mode"] == "자동검색"
+        if automatic and choices[0] in EFFECTS:
+            # 공격 지문에 무관한 등록 배경을 붙이지 않는다.
+            choices = [tag for tag in choices if tag in EFFECTS]
         try:
             async with asyncio.timeout(13):
-                for tag in choices:
-                    matches = [
-                        p for p in self.events.api.photos.values() if p["tag"] == tag
-                    ]
-                    random.shuffle(matches)
-                    for photo in matches:
-                        try:
-                            if photo.get("source") == "직접 등록":
-                                output = await self.registered(ch, photo)
-                            elif ch.permissions_for(ch.guild.me).embed_links:
-                                output = {"embed": scene_embed(photo)}
-                            else:
-                                self.last = "진행 포스트의 링크 첨부 권한을 확인하세요."
-                                continue
-                            if output:
-                                self.last = f"{tag} · 승인 사진 준비 완료"
-                                return output
-                        except (
-                            Notice,
-                            discord.HTTPException,
-                            OSError,
-                            ValueError,
-                            KeyError,
-                        ):
-                            self.last = (
-                                f"{tag} · 등록된 원본이나 첨부 권한을 확인하세요."
-                            )
-                if self.cfg["mode"] == "자동검색":
-                    # 표준 분류 검색 캐시가 있으면 새 API 호출 전에 사용한다.
-                    for tag in choices:
+                if automatic and ch.permissions_for(ch.guild.me).embed_links:
+                    for n, tag in enumerate(choices):
+                        # 한 장면은 외부 검색 한 번. 차순위는 캐시에서만 가져온다.
                         until, rows = self.cache.get(digest(tag, ""), (0, []))
-                        if (
-                            until > now()
-                            and rows
-                            and ch.permissions_for(ch.guild.me).embed_links
-                        ):
-                            self.last = f"{tag} · 캐시 사진 준비 완료"
-                            return {"embed": scene_embed(random.choice(rows))}
-                    return await self.scene(
-                        ch,
-                        choices[0],
-                        "이벤트",
-                        r.turns + 1,
-                        approved_only_checked=True,
-                    )
-                if not any(
-                    x["tag"] in choices for x in self.events.api.photos.values()
-                ):
-                    self.last = f"{choices[0]} 등 해당 장면의 승인 사진이 없어요. /이벤트 사진검색 후 사진관리에서 승인하세요."
-        except Exception as exc:  # noqa: BLE001 - 외부 사진 공급 오류가 지문 전송을 중단하지 않는다.
-            self.last = f"장면 사진 생략 · {type(exc).__name__} · /이미지 진단"
-            log.warning("이벤트 사진 전송 준비 실패 (%s)", type(exc).__name__)
-        return {}
-
-    async def scene(self, ch, tag, scope, turn, *, approved_only_checked=False):
-        if tag not in PHOTOS or not self.due(scope, turn):
-            return {}
-        try:
-            if not approved_only_checked:
-                ids = [k for k, p in self.events.api.photos.items() if p["tag"] == tag]
-                random.shuffle(ids)
-                for key in ids[:3]:
-                    if art := await self.selected(ch, key):
-                        return art
-            if not ch.permissions_for(ch.guild.me).embed_links:
-                self.last = "사용할 채널에서 봇의 링크 첨부 권한을 확인하세요."
-                return {}
-            if self.cfg["mode"] != "자동검색":
-                return {}
-            async with asyncio.timeout(12):
-                rows = await self.find(tag, automatic=True)
-            self.last = f"{tag} 사진 준비 완료 · 캐시 포함"
-            return {"embed": scene_embed(random.choice(rows))}
-        except Notice as exc:
-            self.last = str(exc)
+                        if not n:
+                            try:
+                                async with asyncio.timeout(8):
+                                    rows = await self.find(tag, automatic=True)
+                            except (
+                                Notice,
+                                TimeoutError,
+                                aiohttp.ClientError,
+                                OSError,
+                            ) as exc:
+                                self.last = (
+                                    str(exc)
+                                    if isinstance(exc, Notice)
+                                    else "이미지 검색 지연"
+                                )
+                                if until <= now():
+                                    continue
+                        elif until <= now():
+                            continue
+                        if rows:
+                            urls = self.recent_images.get(tag, [])
+                            unseen = [row for row in rows if row["url"] not in urls]
+                            if not unseen:
+                                urls = urls[-1:]
+                                unseen = [row for row in rows if row["url"] not in urls]
+                            photo = random.choice(unseen or rows)
+                            self.recent_images[tag] = [*urls, photo["url"]][-8:]
+                            self.last = f"{tag} · 자동검색 사진 준비 완료"
+                            return {"embed": scene_embed(photo)}
+                for tag in choices:
+                    ids = [
+                        k for k, p in self.events.api.photos.items() if p["tag"] == tag
+                    ]
+                    random.shuffle(ids)
+                    for key in ids[:3]:
+                        if art := await self.selected(ch, key):
+                            self.last = f"{tag} · 등록 사진 준비 완료"
+                            return art
+                if not automatic:
+                    self.last = f"{choices[0]} · 등록 사진 없음"
         except Exception as exc:  # noqa: BLE001 - 지문·결제 처리는 사진과 분리한다.
             self.last = "사진을 생략했어요. /이미지 진단으로 확인하세요."
             log.warning("장면 사진 생략 (%s)", type(exc).__name__)
@@ -476,7 +488,7 @@ class Pictures:
         schema["properties"]["picture"] = enum(["없음", *tags])
         schema["required"].append("picture")
         payload["input"][0]["content"] += (
-            "\n이번 장면 전환이나 중요한 효과에 어울리는 배경 분류를 picture에서 고른다. 반복 장면, 인물 중심 또는 적합한 사진이 없으면 없음으로 쓴다."
+            "\npicture에는 지금 보이는 파편·폭발·붕괴·충돌 같은 효과를 장소보다 우선한다. 효과가 없을 때 장면 전환이면 배경을 고르고, 인물 중심이거나 반복되는 평범한 대화라면 없음으로 쓴다."
         )
 
     async def npc(self, s, response):
@@ -495,9 +507,20 @@ class Pictures:
                 for p in m["content"]
                 if p["type"] == "output_text"
             )
-            tag = json.loads(text).get("picture")
-            if isinstance(tag, str):
-                return await self.scene(s.channel, tag, "일반역극", s.turns + 1)
+            data = json.loads(text)
+            body = " ".join(
+                line
+                for k, v in data.items()
+                if k.startswith("npc_") and isinstance(v, dict)
+                for line in v.get("act", [])
+                if isinstance(line, str)
+            )
+            return await self.pick(
+                s.channel,
+                scene_tags(body, data.get("picture")),
+                "일반역극",
+                s.turns + 1,
+            )
         except (KeyError, StopIteration, AttributeError, ValueError, TypeError):
             pass
         return {}
@@ -511,7 +534,7 @@ class Pictures:
             f"**{cfg['scope']}** · 장면별 {cfg['every']}번째 AI 답변마다 사진 선택 가능\n"
             f"**서버 자동 검색** 오늘 {used}/{cfg['daily']}회 · 최소 {cfg['gap']}분 간격 · 한국 자정 초기화\n"
             f"**Openverse** {'키 입력됨 · /이미지 진단으로 확인' if self.provider.configured else '키 미설정'}\n"
-            "승인 사진 → 캐시 → 자동검색 순이에요. 이벤트는 AI가 ‘없음’을 골라도 효과·장소에 맞춰 찾아요.\n"
+            "자동검색은 장면 효과 → 배경 순으로 고르고, 검색·캐시를 먼저 사용해요. 실패하면 같은 분류의 등록 사진을 찾아요.\n"
             "자동검색은 운영진 검수 전 사진도 공개돼요. 초안 후보는 /이벤트 설정의 자동사진에서 따로 켜며 같은 예산을 써요.\n"
             "수동 검색은 서버 예산에서 제외돼요. 모집·장소 개설용 승인 사진은 기존대로 유지돼요."
             + ("\n최근 장면 검색 · " + self.last if self.last else "")
@@ -520,7 +543,7 @@ class Pictures:
     @ac.describe(
         방식="승인만은 등록 사진만 · 자동검색은 미검수 결과도 채널에 게시 · 끄기는 진행 지문 사진 끄기",
         범위="사진을 넣을 역극 선택",
-        턴간격="장소마다 AI 답변을 몇 번 보낸 뒤 사진을 선택할지 · 기본 3",
+        턴간격="장소마다 AI 답변을 몇 번 보낸 뒤 사진을 선택할지 · 기본 1",
         대기분="서버 전체 자동 검색 사이 최소 분 · 0이면 대기 생략",
         하루검색="한국 시간 하루 자동 검색 시도 횟수 · 0이면 새 자동 검색 중단",
     )

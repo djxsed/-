@@ -170,7 +170,10 @@ def restart(e):
 def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
-    intro = stage_line(clean(out["narration"]), mode=e.style_mode, indent=e.indent)
+    intro = "\n".join(
+        stage_line(line, mode=e.style_mode, indent=e.indent)
+        for line in clean(out["narration"]).splitlines()
+    )
     from .recruitment import public_place
 
     place = e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
@@ -179,14 +182,21 @@ def event_dialogue(e, r, out, final):
     )
     if intro or header:
         messages.append(["", "\n".join(filter(None, (header, intro)))])
+    sound = "효과음" not in intro and not any(
+        "효과음" in part["action"] for part in out["roles"]
+    )
+    previous = r.recent
     for part in out["roles"]:
         name = part["name"]
         if name not in r.leads or name not in e.cast:
             continue
         move = labeled_move(clean(part["action"]), e.cast[name].get("info", ""))
         speech = clean(part["speech"])
-        for body in format_parts(e, move, speech):
+        for body in format_parts(e, move, speech, previous=previous, sound=sound):
+            if chr(96) in body:
+                sound = False
             messages.append([name, body])
+            previous = body
     extras = []
     for item in out["extras"]:
         name = plain(item["name"], 32)

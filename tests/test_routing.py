@@ -179,7 +179,6 @@ class Fallback(IsolatedAsyncioTestCase):
             (403, {}, {}),
             (400, {}, {}),
             (200, chat(ONE, reason="content_filter"), {}),
-            (200, chat({"malformed": "안 됨"}), {}),
         ]
         async with self.endpoint(replies):
             for mid in range(len(replies)):
@@ -188,6 +187,12 @@ class Fallback(IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.sent), mid + 1)
         self.assertEqual(self.models(), [ORDER[0]] * len(replies))
         self.assertEqual(self.rp.free.waiting(), 0)
+
+    async def test_malformed_npc_recovers_on_free_model(self):
+        async with self.endpoint([(200, chat({"malformed": "안 됨"}), {}), (200, chat(ONE), {})]):
+            await self.rp.engine.turn(self.scene, 123, "첫 인사")
+        self.assertEqual(self.models(), list(ORDER[:2]))
+        self.scene.channel.send.assert_awaited_once()
 
     async def test_malformed_nvidia_response_never_marks_or_bills(self):
         async with self.endpoint(

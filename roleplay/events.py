@@ -96,7 +96,7 @@ from .event_writing import (
 from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
-SCENE_REV = "RP-R3.1"
+SCENE_REV = "RP-R4"
 log = logging.getLogger("academy")
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
@@ -1814,7 +1814,7 @@ class Events(Engine):
             for module in (event_ai, event_scene, event_format)
         ):
             raise Notice(
-                "이벤트 파일 버전이 달라요. RP-R3.1 패치 파일을 같은 배포에 적용해 주세요."
+                "이벤트 파일 버전이 달라요. RP-R4 패치 파일을 같은 배포에 적용해 주세요."
             )
 
         task = self.jobs.get(번호)
