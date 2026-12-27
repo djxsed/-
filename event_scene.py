@@ -9,7 +9,7 @@ from ai import Notice, obj
 from .event_format import actor_name
 from .event_routes import key, scene_place
 
-SCENE_REV = "RP-R3"
+SCENE_REV = "RP-R4"
 
 _TEXT = {"type": "string"}
 LOCATION = obj(place=_TEXT)
@@ -31,7 +31,9 @@ focus에 이 장소에서 이번에 주도하는 인물의 정확한 이름을 �
 보조 인물 없이는 지금의 구조·충돌·대화가 성립하지 않거나 등장 조건이 실제 충족된 때만 support에 필요한 이름을 쉼표로 나열한다. 단순 동석·목격·시선·맞장구는 제외한다.
 trigger에는 계기가 된 지문이나 직전 공개 대목을 그대로 인용한다. 원고상 지금 등장할 때는 '등장: 구체적 현장 원인'으로 적고 beat에서 그 인물의 행동을 지시한다.
 공격을 받으면 합공 전체의 충돌·방어·대가부터 즉각적인 반격까지 지정한다. 사진이 있으면 충격에 강약을 준다.
-voice에는 이번 배역별 말버릇, 감정, 사용 가능한 기술과 공개 가능한 정확한 수치만 쓴다.
+voice에는 배역별로 실제 설정의 존대·반말·어미·부르는 이름과 입버릇, 지금 감정을 건드린 일, 평소와 달라진 몸짓을 짧게 기록한다.
+가령 호기로운 척하다 존댓말이 튀어나오는 식으로 감정 전후의 차이를 구체화한다. 원래 성격과 다른 냉정한 말투를 일괄 부여하지 않는다.
+공개 가능한 기술과 정확한 수치만 덧붙인다.
 beat와 voice는 작가에게 전달될 공개 가능한 장면 소재다. 미공개 설정이나 이후 계획, 등장하지 않는 인물의 이름, 운영 지시는 넣지 않는다.
 장소_진입이 있으면 앞선 움직임을 이어간다. 회차 마감이면 현재 선택의 결과를 보여 주고 다음 사건을 억지로 열지 않는다."""
 
@@ -43,7 +45,7 @@ DIRECT = """한국어 디스코드 실시간 역극. 이번 지문 끝까지 읽
 참가자의 대사·선택·감정·명중·사망은 대신 정하지 않는다. 공개된 사실과 현재 연기 지시만 쓰며 설정표, 연출 해설, 미래, 운영 지시를 노출하지 않는다.
 roles는 발행 순서다. 항목 하나는 메시지 하나. 한 인물이 행동→발언→재행동으로 같은 턴에 두세 번 이상 이어도 된다. 필요한 수를 직접 판단한다.
 현재_주연은 후보 목록이다. roles.name에는 그중 이번에 꼭 필요한 인물의 정확한 이름만 쓴다. 기본은 한 명, 초반에는 아직 개입할 이유가 없는 인물을 노출하지 않는다.
-받아칠 상대가 필요한 대치·구조·협공이나 원고상 합류가 발생한 경우만 교차한다. 분량 때문에 화자 수를 늘리지 않는다. 발언부터 시작할 때는 첫 항목의 action을 비운다.
+받아칠 상대가 필요한 대치·구조·협공이나 원고상 합류가 발생한 경우만 교차한다. 분량 때문에 화자 수를 늘리지 않는다. 한 메시지 내의 교차는 순서 표지로, 발화자가 바뀌거나 사건이 꺾이면 별도 항목으로 쓴다.
 action은 동작과 결과를 짧은 문단으로, speech는 인물만의 어휘·말투·긴장·농담·분노가 담긴 실제 대사로 적는다. 말이 필요하면 완결된 여러 문장으로 충분히 말한다.
 각 줄은 줄바꿈으로 분리한다. 메시지별 분량 설정을 지키고 길면 같은 배역의 다음 항목으로 이어라. 대사와 행동이 번갈아도 된다. 침묵은 빈 문자열.
 중요한 의성어나 말에만 **강조**, *기울임*, ~~말 끊김~~, 긴 대시와 여백을 절제해 쓴다. 긴 인용문과 같은 문장 패턴 반복 금지.
@@ -64,6 +66,30 @@ _META = re.compile(
     r"(?:다음|이번)\s*턴(?:에는|에서|에)|(?:진짜|숨겨진)\s*(?:목적|의도)|"
     r"\[(?:스토리|기타|등장인물|세계관)\])"
 )
+
+
+_VOICE = re.compile(
+    r"극존칭|존댓말|반말|하오체|사투리|말더듬|말을 더듬|말끝을 늘[이린]|독설|욕설|말수가 적|수다|"
+    r"광기|광적|호쾌|낙천|다혈질|소심|겁쟁이|장난기|장난꾸러기|거만|오만|자존심|신경질|건방|"
+    r"유쾌|당돌|순진|다정|친절|상냥|온화|능글|외향적|냉소|냉정|무뚝뚝|과묵|무심|무표정|열혈|느긋|나른"
+)
+
+
+def voice_hints(cast, allowed):
+    """미공개 설정 원문 대신 현장 배역의 공개 말투 단서만 추린다."""
+    result = {}
+    for name in allowed:
+        info = cast[name].get("info", "")
+        traits = []
+        for clause in re.split(r"[.,，。\n;|]", info):
+            if _META.search(clause) or re.search(
+                r"비밀|정체|반전|숨긴|훗날|나중|변신 후|이후|아니|않|금지|없", clause
+            ):
+                continue
+            traits.extend(_VOICE.findall(clause))
+        if traits:
+            result[name] = list(dict.fromkeys(traits))[:8]
+    return result
 
 
 def staged(e):
@@ -366,9 +392,35 @@ def simple_cast(e, r, out, roles, lines):
 
 
 def public_turn(e, r, out, allowed, lines, closing, directed):
-    """발행할 모든 필드에 같은 제한을 적용한다. 거부한 배역을 이동이나 기억으로 되살리지 않는다."""
-    narration = safe_fragment(out["narration"], 150)
-    if any(name in narration for name in e.cast):
+    """연출의 초점은 추천이다. 실제 이동과 웹훅은 이 장소에 있는 배역으로 한정한다."""
+    narration = out["narration"].strip()
+    if _META.search(narration):
+        narration = ""
+    local = available_now(e, r)
+    allowed = [n for n in allowed if n in local]
+    parts = [
+        part
+        for part in out["roles"]
+        if part["name"].strip() in local
+        and any(
+            part[k].strip() and not _META.search(part[k]) for k in ("action", "speech")
+        )
+    ]
+    if directed and parts:
+        if not any(part["name"] in allowed for part in parts):
+            allowed = simple_cast(e, r, out, parts, lines)
+        elif r.after:
+            # 실제 합류, 공격·구조 개입, 참가자가 직접 호출한 주연도 같은 턴에 받는다.
+            for part in parts:
+                name = part["name"]
+                if name not in allowed and (
+                    _ARRIVAL.search(part["action"])
+                    or _INTERVENTION.search(part["action"])
+                    or any(name in row["지문"] for row in lines)
+                ):
+                    allowed.append(name)
+    hidden = set(e.cast) - set(allowed) - set(e.performed)
+    if directed and any(present_action(n, narration) for n in hidden):
         narration = ""
     roles = []
     for part in out["roles"]:
@@ -382,14 +434,16 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
         for key_name in ("action", "speech"):
             if _META.search(normalized[key_name]):
                 normalized[key_name] = ""
-            elif directed and key_name == "action":
-                hidden = set(e.cast) - set(allowed) - set(e.performed)
-                if any(n in normalized[key_name] for n in hidden):
-                    normalized[key_name] = "\n".join(
-                        x
-                        for x in normalized[key_name].splitlines()
-                        if not any(present_action(n, x) for n in hidden)
-                    )
+            elif (
+                directed
+                and key_name == "action"
+                and any(n in normalized[key_name] for n in hidden)
+            ):
+                normalized[key_name] = "\n".join(
+                    x
+                    for x in normalized[key_name].splitlines()
+                    if not any(present_action(n, x) for n in hidden)
+                )
         if not (normalized["action"].strip() or normalized["speech"].strip(' "“”\n')):
             continue
         if not roles or roles[-1] != normalized:
@@ -404,68 +458,99 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
                 out["note"] = ""
             if any(n in out["clue"] for n in omitted):
                 out["clue"] = ""
-    if directed and allowed and not any(x["name"] == allowed[0] for x in roles):
-        raise Notice("중심인물의 실제 지문이 없어 해당 턴을 게시하지 않았어요.")
-    extras = (
-        [
-            x
-            for x in out["extras"]
-            if x["name"].strip()
-            and x["name"].strip() not in e.cast
-            and safe_fragment(x["body"], 180)
-            and not _META.search(x["name"])
-            and (not roles or (r.after and lines and _INTERVENTION.search(x["body"])))
-        ][:1]
-        if not directed or not allowed
-        else []
-    )
+
+    def guest(name):
+        return (
+            name
+            and name not in e.cast
+            and name not in e.guests
+            and not _META.search(name)
+            and not any(name in x.get("화자", "") for x in lines)
+        )
+
+    extras = [
+        x
+        for x in out["extras"]
+        if guest(x["name"].strip())
+        and safe_fragment(x["body"], len(x["body"]))
+        and (
+            not roles
+            or (not directed and r.after and lines and _INTERVENTION.search(x["body"]))
+        )
+    ][:1]
+    if not roles and not extras:
+        # 임시 단역은 상황 글로만 보낸다. 참가자 대사나 미등록 웹훅은 만들지 않는다.
+        for part in out["roles"]:
+            name = part["name"].strip()
+            if name and not guest(name):
+                continue
+            body = "\n".join(
+                x
+                for x in (part["action"], part["speech"] if name else "")
+                if x.strip() and not _META.search(x) and not any(n in x for n in hidden)
+            )
+            if body:
+                if name:
+                    extras = [{"name": name, "body": body}]
+                elif not narration:
+                    narration = body
+                break
     out.update(narration=narration, roles=roles, extras=extras)
     out["clue"] = safe_fragment(out["clue"], 110)
     if directed and (not r.after or not lines):
         out.update(branches=[], finished=False)
-    if closing or (e.kind != "스탠다드" and e.cap == 1):
-        out["branches"] = []
-    if r.alternative:
-        # 물리 포럼이 달라도 이미 개설한 대체 장소에 같은 지명으로 다시 이동하지 않는다.
-        moves = [m for m in out["branches"] if key(m["place"]) != key(r.place)]
-        if len(moves) != len(out["branches"]):
-            out.update(branches=moves, finished=False)
-    claimed, destinations = set(), set()
+    if (closing or (e.kind != "스탠다드" and e.cap == 1)) and out["branches"]:
+        out.update(branches=[], finished=False)
+    claimed, destinations = set(), {}
     for move in out["branches"]:
-        move["place"] = scene_place(move["place"])
-        dest = (key(move["place"]), move.get("target_forum", r.forum))
-        if dest in destinations or (directed and dest == (key(r.place), r.forum)):
-            raise Notice("이동 경로가 겹쳐 해당 턴을 게시하지 않았어요.")
-        destinations.add(dest)
-        move["intro"] = (
-            safe_fragment(move["intro"], 160) or "다음 장소로 이어지는 길이 열렸다."
-        )
-        names = list(dict.fromkeys(move["leads"]))
-        if set(names) - set(allowed) or claimed.intersection(names):
-            raise Notice("이동 주연이 중복되거나 이 장면에 없는 인물이에요.")
-        move["leads"] = names
+        try:
+            place = scene_place(move["place"])
+        except Notice:
+            out["finished"] = False
+            continue
+        dest = (key(place), move.get("target_forum", r.forum))
+        if dest == (key(r.place), r.forum) or (
+            r.alternative and dest[0] == key(r.place)
+        ):
+            out["finished"] = False
+            continue
+        # 같은 목적지는 합치고, 다른 곳에 중복 지목된 인물은 첫 유효 이동만 사용한다.
+        names = [
+            n
+            for n in dict.fromkeys(move["leads"])
+            if n in r.leads and n in e.cast and n not in claimed
+        ]
+        if move["leads"] and not names:
+            if dest not in destinations or not set(move["leads"]) <= set(
+                destinations[dest]["leads"]
+            ):
+                out["finished"] = False
+            continue
+        if dest not in destinations:
+            destinations[dest] = dict(
+                move,
+                place=place,
+                leads=[],
+                intro=safe_fragment(move["intro"], 160)
+                or "다음 장소로 이어지는 길이 열렸다.",
+            )
+        destinations[dest]["leads"].extend(names)
         claimed.update(names)
+    out["branches"] = list(destinations.values())
     if directed and r.turns < 2 and not out["branches"]:
         out["finished"] = False
-    if directed and len(out["branches"]) > 1 and out["finished"]:
-        # 미등장 후보가 남은 경우, 닫히는 장소에 영구적으로 고립시키지 않는다.
-        for name in r.leads:
-            if name not in claimed and name not in e.performed and name not in allowed:
-                out["branches"][0]["leads"].append(name)
-        if any(name not in claimed and name in allowed for name in r.leads):
+    if out["branches"] and out["finished"]:
+        remaining = [n for n in r.leads if n not in claimed and n in e.cast]
+        if any(n in e.performed or n in allowed for n in remaining):
             out["finished"] = False
-    if directed and len(out["branches"]) == 1 and out["finished"]:
-        if not out["branches"][0]["leads"]:
-            out["branches"][0]["leads"] = [name for name in allowed if name in r.leads]
-        # 전원 이동 때 미등장 후보가 닫힌 방에 고립되지 않도록 한다. 이름은 공개하지 않는다.
-        names = out["branches"][0]["leads"]
-        for name in r.leads:
-            if name not in names and name not in e.performed and name not in allowed:
-                names.append(name)
-    if not out["note"].strip():
+        elif claimed:
+            # 전원 이동 시 아직 등장하지 않은 후보는 닫힌 방에 남기지 않는다.
+            out["branches"][0]["leads"].extend(remaining)
+    if not out["note"].strip() or _META.search(out["note"]):
         visible = " ".join(
             [
                 narration,
+                *(x["body"] for x in extras),
                 *(a["name"] + " " + a["action"] + " " + a["speech"] for a in roles),
             ]
         )

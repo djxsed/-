@@ -96,7 +96,7 @@ from .event_writing import (
 from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
-SCENE_REV = "RP-R3"
+SCENE_REV = "RP-R4"
 log = logging.getLogger("academy")
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
@@ -1392,7 +1392,7 @@ class Events(Engine):
     @ac.describe(
         시작="한국 시간 YYYY-MM-DD HH:MM · 나중에 정하려면 시작과 종료 모두 생략",
         종료="한국 시간 YYYY-MM-DD HH:MM · 다음 날도 가능",
-        원고="완성 TXT를 넣으면 제목 외 입력은 생략하고 /이벤트 원고와 같이 처리해요",
+        원고="완성 TXT는 제목 외에 원고 설정을 써요. 모델을 무료로 직접 고르면 무료로 고정해요",
         나눠쓰기="필수 항목을 모두 넣어도 단계별 작성을 계속할 때 켜세요",
         세계관="이 이벤트에만 쓸 세계관 · 생략하면 서버 기본값",
         턴방식="시간은 마감마다, 지문은 댓글 도착 후, 혼합은 묶음수 또는 시간 중 먼저 충족할 때 진행",
@@ -1475,7 +1475,8 @@ class Events(Engine):
             유동성 = fields.get("유동성", "중")
             if 유동성 not in FREEDOM:
                 raise Notice("[유동성]은 하, 중, 상, 최상 중 하나를 적어 주세요.")
-            모델 = fields.get("모델")
+            # 명령에서 직접 고른 무료 모델이 원고나 서버 유료 기본값에 밀리지 않도록 한다.
+            모델 = "무료" if 모델 == "무료" else fields.get("모델")
             if 모델 in ("기본", "자동", "서버 기본"):
                 모델 = None
             포럼 = file_forum(self.api, fields.get("포럼", ""))
@@ -1813,7 +1814,7 @@ class Events(Engine):
             for module in (event_ai, event_scene, event_format)
         ):
             raise Notice(
-                "이벤트 파일 버전이 달라요. R3 파일과 업데이트 패치를 같은 배포에 적용해 주세요."
+                "이벤트 파일 버전이 달라요. RP-R4 패치 파일을 같은 배포에 적용해 주세요."
             )
 
         task = self.jobs.get(번호)

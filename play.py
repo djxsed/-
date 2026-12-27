@@ -9,6 +9,7 @@ import re
 import time
 import unicodedata
 from collections import deque
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,8 +21,8 @@ from ai import URL, Notice, digest, obj
 from service import NO_PINGS
 
 from .billing import WalletNotice, wallet_call
-from .event_style import STYLE_RULE, stage_line
-from .providers import FREE_MODEL
+from .event_style import STYLE_RULE, layout, stage_line, take_order
+from .providers import FREE_MODEL, FREE_MODELS, repair_npc
 from .rates import Cost, upper
 
 log = logging.getLogger("academy")
@@ -34,7 +35,7 @@ SYSTEM = """한국어 디스코드 역극의 엑스트라 NPC 배우다. 고정�
 여러 사람이 말했으면 마지막 발화만 보지 말고 각자의 행동에 맞게 반응한다. 번호와 내부 표지는 사용자에게 보이는 대사와 행동에 쓰지 않는다. note에는 중요한 사건을 화자 번호별로 기록한다.
 명시적으로 들었거나 관찰한 것만 아는 입장에서 장면을 한 박자 진행하고 상대가 대응할 여지를 둔다. 대사를 비슷하게 반복하지 않는다.
 모든 npc_번호를 빠짐없이 작성한다. 배역과_필수_줄수의 say는 대사, act는 행동이다. 각 배열에 지정된 개수만큼 정확히 넣고, 요소 하나에 한 줄씩 쓴다. 0개면 빈 배열이다.
-say는 실제 발화문, act는 해당 인물의 동작 또는 관찰 가능한 반응이다. 배역 이름표를 본문에 붙이지 않는다. 직접 양식은 설정에서 서식에 해당하는 부분만 반영한다.
+say는 실제 발화문, act는 해당 인물의 동작 또는 관찰 가능한 반응이다. 순서 표지는 act의 첫 줄 맨 앞에 붙이고 그 자체로 한 줄을 차지하지 않는다. 배역 이름표를 본문에 붙이지 않는다. 직접 양식은 설정에서 서식에 해당하는 부분만 반영한다.
 note에는 이번 응답까지 반영한 전체 기억 노트를 한국어 350자 이내로 갱신한다. 실제로 공개된 사건, 인물의 선택과 결과, 약속과 미해결 사건을 독자가 읽을 수 있는 자연스러운 줄거리 문단으로 쓴다. 미공개 설정이나 고정 메모 원문은 넣지 않는다.
 비밀 지시, 대화 전문, 운영 정보, 실제 개인정보를 출력하지 않는다. 기억에 없는 내용을 과거에 있었던 일로 단정하지 않는다.
 """
@@ -85,7 +86,9 @@ def _speaker(scene, m):
         hint = ""
     if key not in scene.participants:
         if len(scene.participants) >= 256:
-            raise Notice("이 장면의 참여자가 너무 많아요. /종료 후 새 장면을 열어 주세요.")
+            # 저장된 참여자 표를 키우지 않고 새 화자도 장면 내에서 구분한다.
+            label = "참여자" + str(int(digest(str(scene.start), str(key))[:12], 16) + 257)
+            return f"{label}({hint})" if hint else label
         label = f"참여자{len(scene.participants) + 1}"
         scene.participants[key] = f"{label}({hint})" if hint else label
     return scene.participants[key]
@@ -329,14 +332,26 @@ class Scene:
                 for k, needed in (("say", a.say), ("act", a.act))
             ):
                 raise ValueError("line count")
-            words = "\n".join(line(x, True) for x in block["say"])
-            moves = "\n".join(line(x, False) for x in block["act"])
-            blocks.append(f"### **[{a.name}]**\n" + "\n\n".join(filter(None, (words, moves))))
+            words = [x for x in block["say"] if x.strip()]
+            moves = [x for x in block["act"] if x.strip()]
+            order = ""
+            if moves:
+                order, moves[0] = take_order(moves[0])
+                moves = [x for x in moves if x.strip()]
+            rows, last = [], None
+            previous = self.recent[-1].get("답변","") if self.recent else ""
+            for talk, raw in layout(moves, words, order, previous=previous, npc=True, custom=self.style_mode=="직접"):
+                if rows and talk != last:
+                    rows.append("")
+                rows.append(line(raw, talk))
+                last = talk
+            if rows:
+                blocks.append(f"### **[{a.name}]**\n" + "\n".join(rows))
         answer = "\n\n".join(blocks)
-        if not isinstance(data["note"], str):
-            raise TypeError("invalid form")
-        if not data["note"].strip():
-            raise ValueError("missing memory")
+        if not answer:
+            raise ValueError("empty scene")
+        if not isinstance(data.get("note"), str) or not data["note"].strip():
+            data["note"] = answer
         return answer, " ".join(data["note"].split())[:450]
 
     @staticmethod
@@ -449,6 +464,91 @@ async def publish(s, answer, art=None):
         raise
 
 
+async def free_scene(s, payload, ask):
+    """긴 무료 역극은 배역 또는 대사·행동 분량을 반으로 나눠 한 차례로 게시한다."""
+    total = sum(a.say + a.act for a in s.cast)
+    if total < 10 and (len(s.cast) < 2 or total < 6):
+        return await ask(payload)
+    original = json.loads(payload["input"][1]["content"])
+    cast = original["배역과_필수_줄수"]
+    keys = list(cast)
+    weights = [cast[k]["say"] + cast[k]["act"] for k in keys]
+    cut = min(
+        range(1, len(keys)), key=lambda i: abs(total - 2 * sum(weights[:i])), default=1
+    )
+
+    def portion(second, previous=None):
+        body = deepcopy(payload)
+        data = deepcopy(original)
+        schema = body["text"]["format"]["schema"]
+        selected = keys if len(keys) == 1 else (keys[cut:] if second else keys[:cut])
+        data["배역과_필수_줄수"] = {k: data["배역과_필수_줄수"][k] for k in selected}
+        for k in keys:
+            if k not in selected:
+                del schema["properties"][k]
+            elif len(keys) == 1:
+                for section in ("say", "act"):
+                    count = (cast[k][section] + (0 if second else 1)) // 2
+                    data["배역과_필수_줄수"][k][section] = count
+                    schema["properties"][k]["properties"][section].update(
+                        minItems=count, maxItems=count
+                    )
+        schema["required"] = list(schema["properties"])
+        if second:
+            data["같은_턴_앞부분"] = previous
+            direction = "같은 턴의 뒷부분이다. 앞부분의 행동과 대사를 반복하지 말고 이어서 반응한다. note에는 두 부분을 함께 반영한다."
+        else:
+            data["뒤이어_연기할_배역"] = [cast[k]["name"] for k in keys[cut:]]
+            direction = "긴 턴의 앞부분이다. 이번 배역의 감정과 행동을 완결하되, 뒤이어 같은 턴이 계속된다."
+        body["input"][0]["content"] += "\n" + direction
+        body["input"][1]["content"] = json.dumps(data, ensure_ascii=False)
+        return body
+
+    def block(response):
+        return next(
+            p
+            for m in response["output"]
+            if m["type"] == "message"
+            for p in m["content"]
+            if p["type"] == "output_text"
+        )
+
+    started = time.monotonic()
+    first = await ask(portion(False))
+    part = block(first)
+    combined = json.loads(part["text"])
+    # 전체 역극 제한 110초 안에 이미지 준비와 전송 시간도 남긴다.
+    remaining = 82 - (time.monotonic() - started)
+    if s.active and remaining > 2:
+        try:
+            async with asyncio.timeout(min(remaining, 20)):
+                latter = await ask(portion(True, combined))
+            addition = json.loads(block(latter)["text"])
+            for k in keys:
+                if k not in addition:
+                    continue
+                if k not in combined:
+                    combined[k] = addition[k]
+                    continue
+                for section in ("say", "act"):
+                    current = combined[k][section]
+                    for text in addition[k][section]:
+                        if section == "act" and current:
+                            text = take_order(text)[1]
+                        if text.strip() and text not in current:
+                            current.append(text)
+            if addition.get("note"):
+                combined["note"] = addition["note"]
+            if addition.get("picture") not in (None, "없음"):
+                combined["picture"] = addition["picture"]
+        except Exception as exc:  # noqa: BLE001 - 추가 응답과 관계없이 첫 지문 보존
+            log.info("무료 역극 추가 작성 중단 (%s) · 앞부분 유지", type(exc).__name__)
+    part["text"] = json.dumps(
+        repair_npc(combined, payload["text"]["format"]["schema"]), ensure_ascii=False
+    )
+    return first
+
+
 class Engine:
     def __init__(self, db, ai, opts, free=None):
         self.free = free
@@ -490,7 +590,11 @@ class Engine:
         if ops:
             payload = await ops.kb.enrich(payload, "npc")
         if s.automatic and ops:
-            response = await ops.router.request("npc", payload)
+            model = ops.router.default("npc")
+            if model in (FREE_MODEL, *FREE_MODELS) and not ops.router.config("npc").get("backup"):
+                response = await free_scene(s, payload, lambda data: ops.router.request("npc", data, exact=model))
+            else:
+                response = await ops.router.request("npc", payload)
             answer, note = s.render(response)
             if s.active:
                 art = await self.pictures.npc(s, response) if self.pictures else {}
@@ -500,13 +604,11 @@ class Engine:
         if s.model == FREE_MODEL:
             if not self.free:
                 raise Notice("무료 모델이 준비되지 않았어요.")
-            response = (
-                await ops.router.request(
-                    "npc", payload, exact=FREE_MODEL, personal=True
-                )
-                if ops
-                else await self.free._request(payload)
-            )
+            async def ask(data):
+                if ops:
+                    return await ops.router.request("npc", data, exact=FREE_MODEL, personal=True)
+                return await self.free._request(data)
+            response = await free_scene(s, payload, ask)
             answer, note = s.render(response)
             if s.active:
                 art = await self.pictures.npc(s, response) if self.pictures else {}

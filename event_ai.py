@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 
 from ai import Notice, digest, obj
 
-from .event_format import align_actors
+from .event_format import align_actors, validate_event
 from .event_routes import key, scene_place
 from .event_scene import (
     BEAT,
@@ -27,8 +27,16 @@ from .event_scene import (
     select_leads,
     staged,
     visible_previous,
+    voice_hints,
 )
-from .event_style import STYLE_RULE, combat_parts, quality_issue, signals, stats
+from .event_style import (
+    STYLE_RULE,
+    combat_parts,
+    quality_issue,
+    signals,
+    stats,
+    format_parts,
+)
 from .event_timing import PACE, ranges
 from .event_timing import minutes as minutes  # noqa: PLC0414 - 구버전 import 호환
 from .play import WORLD
@@ -36,7 +44,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R3"
+SCENE_REV = "RP-R4"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -66,7 +74,10 @@ EFFECTS = {
     "섬광": "abstract light flare",
     "방어": "abstract blue light waves",
     "회상": "abstract bokeh lights",
-    "파편": "shattered glass texture",
+    "파편": "shattered glass fragments",
+    "폭발": "explosion fireball",
+    "붕괴": "building demolition debris",
+    "충돌": "impact sparks",
 }
 PHOTOS = {**PLACES, **EFFECTS}
 DEFAULT_TIMERS = "3-7,5-9,10-15"
@@ -303,6 +314,12 @@ PLAN = obj(
 )
 SUMMARY = obj(summary=STR, weekend=INT, reason=STR, complete=BOOL)
 COMPRESS = obj(record=STR)
+DETAIL = obj(additions=many(obj(after=INT, action=STR, speech=STR)))
+DETAIL_RULE = """이미 완성한 한 턴에서 감정이 꺾이는 순간, 복합 공격의 여파, 말 사이의 반응 등 가장 압축된 한두 곳을 좀 더 길게 연기한다.
+after는 덧붙일 원본 메시지의 번호(1부터 시작)다. 그 배역의 직후, 다음 글 바로 전에 이어질 새 대사와 동작만 쓴다.
+원문을 다시 쓰거나 사건을 앞뒤로 반복하지 않는다. 앞에서 무너진 호흡이나 말버릇이 다음 선택을 어떻게 바꾸는지 구체적으로 표현한다.
+이후 확정된 행동을 바꾸거나 추가 타격·결말·장소 이동·새 인물 등장·스탯 변경을 만들지 않는다. 참가자의 결과를 대신 정하지 않는다.
+필요 없으면 additions는 빈 목록이다. 번호나 설명을 본문에 쓰지 않는다."""
 TURN = obj(
     narration=STR,
     roles=many(obj(name=STR, action=STR, speech=STR)),
@@ -466,6 +483,8 @@ class Director:
             ):
                 raise ValueError()
             out = json.loads(parts[0]["text"], object_pairs_hook=_unique)
+            if task in ("turn", "beat") and not _matches(out, schema):
+                validate_event(out, payload["text"]["format"], data)
             if (
                 not _matches(out, schema)
                 or "\x00" in parts[0]["text"]
@@ -578,18 +597,33 @@ class Director:
                 packed.append(batch)
             lines = []
             for chunk in packed:
-                rec = await self.ask(
-                    e.model,
-                    e.world,
-                    "inputs",
-                    "이번 접수의 일부다. 각 화자 표지와 순서를 보존해 시도, 대상, 대사, 사진 첨부 여부, 수치와 조건을 빠짐없이 간추린다. 판정하지 않는다.",
-                    {"장소": r.place, "댓글": chunk},
-                    COMPRESS,
-                    2000,
-                    locked=e.model_locked,
-                )
-                if not rec["record"].strip():
-                    raise Notice("지문을 정리하지 못했어요.")
+                try:
+                    rec = await self.ask(
+                        e.model,
+                        e.world,
+                        "inputs",
+                        "이번 접수의 일부다. 각 화자 표지와 순서를 보존해 시도, 대상, 대사, 사진 첨부 여부, 수치와 조건을 빠짐없이 간추린다. 판정하지 않는다.",
+                        {"장소": r.place, "댓글": chunk},
+                        COMPRESS,
+                        2000,
+                        locked=e.model_locked,
+                    )
+                except (Notice, TimeoutError) as exc:
+                    if any(
+                        word in str(exc)
+                        for word in ("401", "403", "API_KEY", "하루 무료 요청 한도")
+                    ):
+                        raise
+                    rec = {}
+                if not rec.get("record", "").strip():
+                    # 보조 요약 실패 시 화자별 원문의 앞뒤를 남긴다.
+                    size = max(80, 14000 // max(1, len(packed) * len(chunk)))
+                    for row in chunk:
+                        text = row["지문"]
+                        if len(text) > size:
+                            text = text[: size // 2] + " … " + text[-(size // 2) :]
+                        lines.append({**row, "지문": text})
+                    continue
                 lines.append({"화자": "시간순 묶음", "지문": rec["record"]})
         data.update(
             {
@@ -671,17 +705,30 @@ class Director:
             if r.cue.get("signature") == signature:
                 cue = r.cue["beat"]
             else:
-                cue = await self.ask(
-                    e.model,
-                    e.world,
-                    "beat",
-                    PLAN_BEAT,
-                    data,
-                    BEAT,
-                    1850,
-                    locked=e.model_locked,
-                    cache_id=e.eid,
-                )
+                try:
+                    cue = await self.ask(
+                        e.model,
+                        e.world,
+                        "beat",
+                        PLAN_BEAT,
+                        data,
+                        BEAT,
+                        1850,
+                        locked=e.model_locked,
+                        cache_id=e.eid,
+                    )
+                except Notice as exc:
+                    if "event_beat · 무료 응답 검증 실패" not in str(exc):
+                        raise
+                    # 비공개 연출은 선택 단계다. 원고를 공개 작가에게 넘기지 않는다.
+                    cue = {
+                        "focus": r.focus or next(iter(available), ""),
+                        "support": "",
+                        "trigger": "",
+                        "beat": "",
+                        "voice": "",
+                    }
+                    log.info("이벤트 #%s · 무료 연출 생략 · 공개 장면에서 계속", e.eid)
             allowed = select_leads(cue, available, r, lines)
             reasons = []
             beat, voice = scene_brief(
@@ -742,11 +789,15 @@ class Director:
             for name in allowed
             if not directed and stats(e.cast[name]["info"])
         }
+        if hints := voice_hints(e.cast, allowed):
+            data["배역별_말투_단서"] = hints
         if actor_stats:
             data["배역별_기재수치"] = actor_stats
         focus = (
             "현재_주연이 비면 roles를 비운다. 화자가 셋 이상이면 마지막 행동까지 한 장면으로 묶는다. "
-            "연속정체가 있으면 즉시 목적과 다음 사건을 행동으로 보여 준다."
+            "연속정체가 있으면 즉시 목적과 다음 사건을 행동으로 보여 준다. "
+            "모든 장면을 배경으로 열지 않는다. 긴박한 첫 외침이나 대화로 시작하면 narration은 비우고 상황 변화는 해당 배역의 action에 배치한다. "
+            "picture는 실제로 보이는 파편, 충돌, 폭발, 붕괴 등 순간의 효과를 우선하고 장소 전환에만 배경을 고른다."
         )
         if not catalog:
             focus += " 이번에는 branches를 빈 배열로 둔다."
@@ -796,26 +847,33 @@ class Director:
                 model_max=e.output_tokens == -1,
             )
 
-            align_actors(result, allowed)
+            align_actors(result, r.leads)
+            if len(allowed) == 1:
+                for part in result["roles"]:
+                    if not part["name"]:
+                        part["name"] = allowed[0]
             return result
 
         out = await write(data)
         # 무료 자동 순환에서 반복·정지한 초안만 한 번 다시 쓴다. 유료 대체가 있으면 호출을 늘리지 않는다.
         ops = getattr(self.rp, "ops", None)
-        free_only = e.model == FREE_MODEL and (
+        selected = (
+            e.model
+            if e.model_locked or not ops
+            else ops.router.default("event", e.model)
+        )
+        free_only = selected in (FREE_MODEL, *FREE_MODELS) and (
             not ops
             or e.model_locked
-            or (
-                ops.router.default("event", e.model) == FREE_MODEL
-                and not ops.router.config("event").get("backup")
-            )
+            or ops.router.config("event").get("backup") not in MODELS
         )
         issue = (
             quality_issue(out, r.recent, profile)
             if lines and allowed and not closing
             else ""
         )
-        if issue and free_only:
+        rewritten = bool(issue and free_only)
+        if rewritten:
             try:
                 async with asyncio.timeout(18):
                     candidate = await write({**data, "재작성_필수": issue})
@@ -826,14 +884,22 @@ class Director:
         if issue:
             out["progress"] = False
         combat_parts(
-            out, allowed, profile, original, closing=closing, safe=safe_fragment
+            out,
+            list(dict.fromkeys([*allowed, *available])),
+            profile,
+            original,
+            closing=closing,
+            safe=safe_fragment,
         )
         if issue and profile["공격후보_행번호"] and not out.get("short_window"):
             out["progress"] = True
-        if not catalog:
-            out["branches"] = []
+        if not catalog and out["branches"]:
+            out.update(branches=[], finished=False)
         for move in out["branches"]:
             resolve_code(move, catalog)
+            route = e.routes.get(key(move["place"]), {})
+            if route.get("forum") in {f.id for f in catalog.values()}:
+                move["target_forum"] = route["forum"]
         out = public_turn(e, r, out, allowed, lines, closing, directed)
         if not clean(out["note"]) or not (
             clean(out["narration"])
@@ -848,6 +914,37 @@ class Director:
             )
         ):
             raise Notice("장소의 지문이나 기억이 비어 있어요. 모델을 확인해 주세요.")
+        if free_only and not rewritten and not out.get("short_window"):
+            visible = out["roles"]
+            multiple = len(visible) > 1 or (
+                visible
+                and (
+                    len(
+                        format_parts(
+                            e,
+                            visible[0]["action"],
+                            visible[0]["speech"],
+                            previous=r.recent,
+                        )
+                    )
+                    > 1
+                    or (
+                        profile["화자수"] >= 3
+                        and len(visible[0]["speech"] + visible[0]["action"]) < 200
+                        and len(out["roles"]) == 1
+                    )
+                )
+            )
+            if multiple:
+                try:
+                    async with asyncio.timeout(22):
+                        await self.expand(e, r, out, data, selected, budget)
+                except Exception as exc:  # noqa: BLE001 - 보강 실패는 발행·이동을 막지 않는다.
+                    log.info(
+                        "이벤트 #%s · 무료 추가 묘사 생략 (%s) · 완성한 장면 그대로 발행",
+                        e.eid,
+                        type(exc).__name__,
+                    )
         log.info(
             "%s · 이벤트 #%s · %s턴 · 공개 지문 검증 완료 · 배역 글 %s개",
             SCENE_REV,
@@ -856,6 +953,81 @@ class Director:
             len(out["roles"]),
         )
         return out
+
+    async def expand(self, e, r, out, data, model, budget):
+        """두 번째 무료 호출은 완성본에 짧은 장면만 삽입한다. 이동·타이머·결말은 보존한다."""
+        roles = out["roles"]
+        context = {
+            key: data[key]
+            for key in (
+                "현재_장소",
+                "배역별_말투_단서",
+                "말투와_동작",
+                "메시지별_줄수",
+                "지문_양식",
+                "운영진_지문분량과_서술방식",
+            )
+            if key in data
+        }
+        context["완성_장면"] = [dict(part, 번호=j) for j, part in enumerate(roles, 1)]
+        context["상황"] = out["narration"]
+        context["현장_입력"] = data.get("이번_지문", [])
+        response = await self.ask(
+            model,
+            "",
+            "detail",
+            DETAIL_RULE + "\n" + STYLE_RULE,
+            context,
+            DETAIL,
+            budget,
+            locked=True,
+            cache_id=e.eid,
+        )
+        used = {
+            re.sub(r"\W", "", part[k]) for part in roles for k in ("action", "speech")
+        }
+        eligible = list(dict.fromkeys(part["name"] for part in roles))
+        extra = {}
+        for item in response["additions"]:
+            index = item["after"]
+            if index not in range(1, len(roles) + 1) or index in extra:
+                continue
+            if index == len(roles) and (out["branches"] or out["finished"]):
+                continue
+            part = {"name": roles[index - 1]["name"]}
+            for field in ("action", "speech"):
+                value = clean(item[field])
+                key = re.sub(r"\W", "", value)
+                if (
+                    not key
+                    or key in used
+                    or not safe_fragment(value, len(value))
+                    or re.search(r"〔[^〕]*(?:공격|위력|스탯)|\d+\s*(?:→|->)", value)
+                ):
+                    value = ""
+                part[field] = value
+                used.add(key)
+            if part["action"] or part["speech"]:
+                extra[index] = part
+            if len(extra) >= 2:
+                break
+        if not extra:
+            return
+        draft = dict(
+            out,
+            roles=list(extra.values()),
+            extras=[],
+            narration="",
+            branches=[],
+            finished=False,
+        )
+        checked = public_turn(e, r, draft, eligible, [], False, True)["roles"]
+        combined = []
+        for j, part in enumerate(roles, 1):
+            combined.append(part)
+            if extra.get(j) in checked:
+                combined.append(extra[j])
+        out["roles"] = combined
 
     async def summarize(self, e, slots):
         # 공개 줄거리를 만들 때는 미공개 스토리와 캐릭터 설정을 전송하지 않는다.

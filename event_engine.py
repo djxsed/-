@@ -19,6 +19,7 @@ from service import NO_PINGS, plain
 from .artwork import Pictures
 from .bulletin import Bulletins
 from .event_ai import (
+    SCENE_REV,
     Director,
     cast_of,
     clean,
@@ -169,7 +170,10 @@ def restart(e):
 def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
-    intro = stage_line(clean(out["narration"]), mode=e.style_mode, indent=e.indent)
+    intro = "\n".join(
+        stage_line(line, mode=e.style_mode, indent=e.indent)
+        for line in clean(out["narration"]).splitlines()
+    )
     from .recruitment import public_place
 
     place = e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
@@ -178,14 +182,21 @@ def event_dialogue(e, r, out, final):
     )
     if intro or header:
         messages.append(["", "\n".join(filter(None, (header, intro)))])
+    sound = "효과음" not in intro and not any(
+        "효과음" in part["action"] for part in out["roles"]
+    )
+    previous = r.recent
     for part in out["roles"]:
         name = part["name"]
         if name not in r.leads or name not in e.cast:
             continue
         move = labeled_move(clean(part["action"]), e.cast[name].get("info", ""))
         speech = clean(part["speech"])
-        for body in format_parts(e, move, speech):
+        for body in format_parts(e, move, speech, previous=previous, sound=sound):
+            if chr(96) in body:
+                sound = False
             messages.append([name, body])
+            previous = body
     extras = []
     for item in out["extras"]:
         name = plain(item["name"], 32)
@@ -709,6 +720,7 @@ class Engine:
         return digest(
             json.dumps(
                 [
+                    SCENE_REV,
                     e.episode,
                     e.version,
                     e.model,
@@ -832,14 +844,25 @@ class Engine:
         r.failed_at = r.failed_at or now()
         r.failures += 1
         # 유료 요청은 자동 재청구하지 않는다. 다른 장소는 계속 진행한다.
+        recoverable = isinstance(exc, Notice) and any(
+            word in str(exc)
+            for word in (
+                "무료 응답 검증 실패",
+                "장소의 지문이나 기억이 비어",
+                "무료 모델 응답이 완성되지",
+            )
+        )
         pause = (
-            r.failures >= 3
+            (r.failures >= 3 and not recoverable)
             or self.paid_event(e)
             or isinstance(exc, discord.NotFound)
-            or (r.failures >= 2 and "무료 응답 검증 실패" in str(exc))
             or permanent_issue(exc)
         )
-        r.retry = PAUSED if pause else now() + 60
+        # 형식 문제만으로 자동 정지하지 않는다. 회차 종료 뒤에는 무한 재요청하지 않는다.
+        if recoverable and (e.closing or now() >= e.end) and r.failures >= 3:
+            pause = True
+        delay = min(300, 60 * r.failures) if recoverable else 60
+        r.retry = PAUSED if pause else now() + delay
         await save()
         if r.failures > 1 and not pause:
             return

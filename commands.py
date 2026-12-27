@@ -1,789 +1,639 @@
+"""기능별 설정과 상태를 서버별 /운영 메뉴 하나로 제공한다."""
+
 from __future__ import annotations
-
-import asyncio
-import json
-import logging
-from datetime import timedelta, timezone
 from typing import Literal
-
-import asyncpg
 import discord
 from discord import app_commands as ac
+from ai import Notice
+from roleplay.providers import FREE_MODEL, FREE_MODELS, READERS
+from roleplay.rates import MODELS, UNIT
+from roleplay.event_ai import clean, clip, pages
+from roleplay import recruitment
+from service import NO_PINGS
+from . import actions, records, knowledge, ui
+from .models import FEATURES
 
-from ai import AI, Notice
-from service import NO_PINGS, plain
-
-from .billing import Bill, WalletNotice, wallet_call
-from .checkout import Checkout
-from .panel import Panel
-from .play import LENGTH_LABELS, MAX_ACTORS, MAX_BATCH, MAX_LINES, Engine, Scene, actors
-from .providers import FREE_MODEL, FREE_MODELS, OpenRouter
-from .rates import MODELS, cash, rate_text
-from .storage import Store, WalletMismatch
-
-log = logging.getLogger("academy")
-KST = timezone(timedelta(hours=9))
-
-
-def interval(batch, distinct):
-    if not batch:
-        return "기본 · 연속 지문 자동 묶기"
-    return f"서로 다른 화자 {batch}명마다 1회" if distinct else f"지문 {batch}개마다 1회"
-
-
-def counting_mode(batch, group, mode):
-    if batch is not None and (type(batch) is not int or not 1 <= batch <= MAX_BATCH):
-        raise Notice(f"응답간격은 지문 1~{MAX_BATCH}개 중에서 정해 주세요.")
-    if mode not in ("지문 수", "화자 수"):
-        raise Notice("집계기준을 다시 골라 주세요.")
-    if mode == "화자 수" and (not group or not batch):
-        raise Notice("화자 수를 쓰려면 주변지문을 켜고 응답간격에 인원수를 입력해 주세요.")
-    return mode == "화자 수"
+F = [ac.Choice(name=v, value=k) for k, v in FEATURES.items()]
+M = (
+    [ac.Choice(name="무료 자동 순환", value=FREE_MODEL)]
+    + [ac.Choice(name=f"{label} · {mid}", value=mid) for mid, label in MODELS.items()]
+    + [ac.Choice(name=mid, value=mid) for mid in FREE_MODELS]
+)
+ID = ac.Range[int, 1, 9007199254740991]
+Action = Literal[
+    "공지",
+    "개발",
+    "역할지급",
+    "역할회수",
+    "채널주제",
+    "저속모드",
+    "자동미니",
+    "규정",
+    "FAQ",
+]
 
 
-def cast_summary(cast, batch, distinct=False):
-    names = " · ".join(f"{a.name}/{a.say}/{a.act}" for a in cast)
-    total = sum(a.say + a.act for a in cast)
-    mode = interval(batch, distinct)
-    return (
-        f"{names}\n"
-        "-# 이름/대사줄/행동줄 · 하린/2/3은 하린의 대사 2줄과 행동 3줄이에요.\n"
-        f"NPC {len(cast)}명 · 합계 {total}줄 · {mode}"
+async def reply(i, text):
+    await i.edit_original_response(content=clip(text, 1930), allowed_mentions=NO_PINGS)
+
+
+async def listing(i, lines):
+    await ui.paginate(
+        i,
+        [
+            page
+            for k in range(0, len(lines), 8)
+            for page in pages("\n".join(lines[k : k + 8]))
+        ],
     )
 
 
-class Roleplay:
-    def __init__(self, service, opts, db):
-        self.cfg, self.opts, self.db = service.cfg, opts, db
-        self.service = service
-        self.free = (
-            OpenRouter(service.ai.session, self.cfg.openrouter_key, service.ai.rules)
-            if self.cfg.openrouter_key
-            else None
+class Commands:
+    def install(self):
+        g = ac.Group(
+            name="운영",
+            description="관리 카테고리에서 설정을 열거나 업무를 처리합니다",
         )
-        self.clients = {FREE_MODEL: self.free} if self.free else {}
-        if db is not None and self.cfg.api_key:
-            self.clients.update(
-                {
-                    mid: AI(service.ai.session, self.cfg.api_key, mid, service.ai.rules)
-                    for mid in opts.models
-                }
-            )
-        self.engine = Engine(db, service.ai, opts, self.free)
-        self.pay = (
-            Checkout(db, service.ai.session, opts)
-            if db is not None and opts.mode in ("test", "live")
-            else None
-        )
-        self.opening = set()
-        self.event_threads = set()
-        self.event_archive = None
-
-    @classmethod
-    async def open(cls, service, opts):
-        db = None
-        if opts.dsn:
-            try:
-                db = await Store.open(service.cfg.guild, opts.dsn, opts.wallet_lock)
-            except WalletMismatch:
-                log.error(
-                    "지갑 잠김 · WALLET_LOCK_ID 불일치. 기존 Supabase 프로젝트와 GUILD_ID를 확인하세요. 새 지갑을 만들지 않았습니다."
-                )
-            except Exception as exc:  # noqa: BLE001 - DB 장애 시 무료 기능은 계속 제공
-                log.error(
-                    "Supabase 연결 실패 (%s) · DATABASE_URL, DB 비밀번호, 풀러 및 프로젝트 상태를 확인하고 재배포하세요. 지갑과 유료 모델을 잠급니다.",
-                    type(exc).__name__,
-                )
-        return cls(service, opts, db)
-
-    def require_wallet(self):
-        if not self.db:
-            raise WalletNotice(
-                "지갑 연결이 꺼져 있어요. 입금하지 마세요. 운영진이 Supabase 연결을 확인해야 해요."
-            )
-
-    async def select_school(self, command, *, tier=None, question=None):
-        if hasattr(self, "ops"):
-            return await self.ops.school(command, tier=tier, question=question)
-        kind = "review" if tier else "qa"
-        heading = (
-            f"**{tier} 검사** · 신청서 본문과 작성자 댓글을 전송해요. 결과는 이 글에 공개돼요."
-            if tier
-            else "**세계관 질문** · 질문을 전송하고 질문과 답변을 질의응답방에 공개해요."
-        )
-
-        async def run(i, model, length):
-            client = self.clients[model]
-
-            async def request(bill=None):
-                if tier:
-                    return await self.service.review(i, tier, publish=True, ai=client, bill=bill)
-                return await self.service.ask(i, question, publish=True, ai=client, bill=bill)
-
-            if model == FREE_MODEL:
-                return await request() + f"\n{FREE_MODEL} · 0 캐시"
-            async with Bill(self, i, model, kind) as bill:
-                result = await request(bill)
-            receipt = bill.receipt()
-            if bill.sponsored or bill.usage is None:
-                return result + "\n" + MODELS[model] + " · " + receipt
-            await self.personal_receipt(i, receipt)
-            return result + "\n" + MODELS[model]
-
-        view = Panel(self, command, kind, heading, run)
-        if tier:
-            await command.response.edit_message(
-                content=view.text(), view=view, allowed_mentions=NO_PINGS
-            )
-        else:
-            await command.response.send_message(
-                view.text(), view=view, ephemeral=False, allowed_mentions=NO_PINGS
-            )
-
-    @staticmethod
-    async def personal_receipt(i, text):
-        try:
-            await i.followup.send(text, ephemeral=True, allowed_mentions=NO_PINGS)
-        except (discord.HTTPException, OSError, TimeoutError):
-            log.warning("개인 영수증 전송 실패 · /캐시 내역에서 확인")
-
-    async def account_free(self, kind, model, usage):
-        try:
-            async with asyncio.timeout(4):
-                await self.db.free_cost(kind, model, usage, self.opts.fx)
-        except (
-            asyncpg.PostgresError,
-            asyncpg.InterfaceError,
-            OSError,
-            TimeoutError,
-            TypeError,
-            ValueError,
-            OverflowError,
-        ) as exc:
-            log.warning("무료 기능 운영비 기록 실패 (%s)", type(exc).__name__)
-
-    async def close(self):
-        await self.engine.close()
-        if self.db:
-            await self.db.pool.close()
-
-    def install(self, tree, server):
-        for name, description, callback in (
+        for k, desc, func in [
+            ("설정", "통합 설정 열기 · 지정한 값만 갱신", self.setup),
+            ("권한", "열람 및 티켓 처리 담당 역할 지정 또는 해제", self.access),
+            ("허용역할", "승인으로 지급·회수할 수 있는 일반 역할 관리", self.grants),
+            ("모델", "기능별 모델과 대체 모델 · 유료는 운영자 API 부담", self.models),
             (
-                "역극",
-                "이 글에서 NPC 역극 시작 · 서버 설정에 따라 자동 또는 직접 모델 선택",
-                self.start,
+                "진단",
+                "짧은 실제 요청으로 연결 확인 · 무료는 전환 가능 · 유료는 운영자 비용 발생",
+                self.test,
+            ),
+            ("사용량", "최근 7일 모델별 요청·오류·지연·토큰·추정 원가", self.metrics),
+            ("자료", "규정·FAQ·공지 등 수집 또는 제외 채널 지정", self.source),
+            ("갱신", "지정 채널에서 최신 운영진 문서 수집", self.sync),
+            ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
+            ("채팅요약", "채널·포스트의 지정 구간을 무료 모델로 요약 · 본인에게만 표시", self.chat_summary),
+            ("티켓", "티켓 응답 상태와 채널 권한 점검 · 중지 또는 재개", self.ticket),
+            (
+                "제안",
+                "회의 제안·티켓 조치 검토판 만들기 · 변경 전후와 문안 확인",
+                self.propose,
             ),
             (
-                "역극수정",
-                "시작자 전용 · 현재 역극의 모델과 분량, NPC, 설정, 응답간격을 수정합니다",
-                self.revise,
+                "처리목록",
+                "미처리·완료 작업 확인 · 번호로 관리 카드 다시 열기",
+                self.jobs,
             ),
-            ("종료", "이 글의 NPC 역극과 대기 중인 응답을 종료합니다", self.end),
+            ("이력", "승인과 실제 변경 이력 조회", self.history),
             (
-                "기억",
-                "진행 중인 장면의 기억 노트를 보거나 고정 메모를 바꿉니다",
-                self.memory,
+                "공고수정",
+                "기존 모집 글과 진행 포스트를 새 형식으로 변경 · 재멘션 없음",
+                self.repair,
             ),
-            ("요금", "모델별 캐시 단가와 사용 방법을 확인합니다", self.prices),
+            ("기록", "이벤트·역극·초안·휴지통 목록", self.catalog),
+            ("분류", "정사·세계관·연계·중요도 승인 · 지정한 값만 변경", self.mark),
+            ("회고", "사건·보상·충돌·후속 가능성·밸런스 분석", self.review),
             (
-                "무료진단",
-                "운영진 전용 · 생성 없이 무료 모델 연결과 이 글의 역극 상태를 확인합니다",
-                self.diagnose,
+                "기록삭제",
+                "기록 요약을 남기고 휴지통으로 옮기기 · 먼저 번호와 사유만 입력",
+                self.remove,
             ),
-            ("캐시", "내 잔액·충전 주문·사용 내역을 확인합니다", self.wallet),
-            ("충전", "내 계정에 유료 모델용 캐시를 충전합니다", self.order),
-            (
-                "입금확인",
-                "관리실 전용 · 은행 앱에서 입금 확인 후 충전을 승인합니다",
-                self.approve,
-            ),
-            (
-                "입금반환",
-                "관리실 전용 · 직접 전액 반환한 계좌 주문의 캐시를 회수합니다",
-                self.reverse,
-            ),
-            (
-                "운영비",
-                "관리실 전용 · 역극 원가와 캐검·질문 운영비를 확인합니다",
-                self.totals,
-            ),
-        ):
-            tree.command(name=name, description=description, guild=server)(callback)
-        if self.pay:
-            tree.command(
-                name="결제동기화",
-                description="관리실 전용 · 토스 승인·취소를 다시 조회합니다",
-                guild=server,
-            )(self.sync)
+            ("복구", "보관한 번호의 원본과 회차를 DB에 복구", self.restore),
+            ("영구삭제", "휴지통 보관 30일 후 별도 확인 · 되돌릴 수 없음", self.purge),
+        ]:
+            g.command(name=k, description=desc)(func)
+        self.bot.tree.add_command(g, guild=self.bot.server)
+        from .proposals import IdeaButton
 
-    def check(self, i):
-        if i.guild_id != self.cfg.guild:
-            raise Notice("지정한 서버에서만 사용할 수 있어요.")
+        self.bot.add_dynamic_items(actions.ActionButton, IdeaButton)
 
-    def admin(self, i):
-        self.check(i)
-        from operations.access import in_management
-
-        if not in_management(i, self.cfg) or i.user.id not in {
-            i.guild.owner_id,
-            *self.opts.managers,
-        }:
-            raise Notice(
-                "서버장과 지정된 정산 담당자만 관리실 또는 관리 카테고리에서 사용할 수 있어요."
-            )
-        self.require_wallet()
-
-    def scene(self, i, allow_staff=False):
-        self.check(i)
-        s = self.engine.scenes.get(i.channel_id)
-        if not s:
-            raise Notice("이 글에서 진행 중인 역극이 없어요.")
-        if s.owner != i.user.id and not (allow_staff and i.permissions.manage_threads):
-            raise Notice("역극을 시작한 본인만 이 기능을 쓸 수 있어요.")
-        return s
-
-    def scene_picture(self, value):
-        from .artwork import picture_option
-
-        pics = getattr(self.engine, "pictures", None)
-        return picture_option(value, pics.events.api.photos if pics else {})
-
-    @ac.rename(
-        names="이름",
-        setting="설정",
-        say="대사줄",
-        act="행동줄",
-        group="주변지문",
-        batch="응답간격",
-        mode="집계기준",
+    @ac.choices(
+        정리모델=[
+            ac.Choice(name="무료 자동 · 제공 중인 모델 순서대로", value="auto"),
+            *[ac.Choice(name=x + " 우선", value=x) for x in READERS],
+            *[
+                ac.Choice(name=f"{label} · {mid} · 운영자 비용 발생", value=mid)
+                for mid, label in MODELS.items()
+            ],
+            ac.Choice(name="끄기 · 바로 작성", value="off"),
+        ]
     )
     @ac.describe(
-        names=f"최대 {MAX_ACTORS}명 · 쉼표로 구분 · 이름/대사줄/행동줄 예시 하린/2/3은 대사 2줄, 행동 3줄 · 전체 합계 {MAX_LINES}줄까지",
-        setting="장소·상황·성격·말투 등. 기존 포스트는 읽지 않아요",
-        say="이름만 쓴 NPC의 대사 줄 수 · 기본 1줄 · 전체 대사와 행동 합계 24줄까지",
-        act="이름만 쓴 NPC의 행동 줄 수 · 기본 1줄 · 전체 대사와 행동 합계 24줄까지",
-        batch=f"1~{MAX_BATCH} 입력 · 마지막 NPC 답변 이후부터 집계 · 시간 제한 없음 · 생략 시 연속 지문 자동 묶기",
-        mode="기본은 지문 수 · 화자 수는 같은 화자를 한 번만 세요. Tupperbox는 캐릭터별로 구분해요.",
-        group="기본 켜짐 · 다른 유저와 Tupperbox에도 답해요. 유료는 시작자가 부담해요. 끄면 본인 일반 글만 사용",
+        정리모델="자료 정리 전용 · 유료 선택 시 자동 작업에도 운영자 비용 발생 · 작성은 /운영 모델",
+        티켓="티켓 봇이 채널을 만드는 전용 카테고리",
+        로그="삭제 전 요약을 보관할 비공개 채널",
+        공지="승인한 업데이트를 올릴 채널 · 이벤트 모집은 /이벤트 설정",
+        직원자동중지="켜면 관리자가 티켓에 말할 때 AI 중지 · 기본은 관리자도 질문 가능",
+        티켓끄기="전체 티켓 자동 응답을 끕니다",
+        자동회고="회차 종료 후 충돌·보상·밸런스 분석 · 켜면 추가 AI 요청",
+        범프알림="지정 채널에서 두 시간마다 수동 실행 알림",
+        갱신분="5~1440분 · 0은 수동",
     )
-    @ac.describe(지문사진="자동, 없음, 분류, 승인 사진 번호 또는 등록 주소", 지문양식="직접 선택 시 설정란의 양식 적용", 들여쓰기="문장 앞 공백 수 · 0은 끄기")
-    async def start(
+    async def setup(
         self,
         i: discord.Interaction,
-        names: ac.Range[str, 1, 200],
-        setting: ac.Range[str, 1, 1300],
-        say: ac.Range[int, 0, MAX_LINES] = 1,
-        act: ac.Range[int, 0, MAX_LINES] = 1,
-        group: bool = True,
-        batch: ac.Range[int, 1, MAX_BATCH] | None = None,
-        mode: Literal["지문 수", "화자 수"] = "지문 수",
-        지문사진: str = "자동",
-        지문양식: Literal["기본", "자동", "직접"] = "기본",
-        들여쓰기: ac.Range[int, 0, 8] = 1,
+        티켓: discord.CategoryChannel | None = None,
+        로그: discord.TextChannel | None = None,
+        공지: discord.TextChannel | None = None,
+        갱신분: ac.Range[int, 0, 1440] | None = None,
+        범프알림: bool | None = None,
+        티켓끄기: bool = False,
+        자동회고: bool | None = None,
+        직원자동중지: bool | None = None,
+        정리모델: str | None = None,
     ):
-        self.check_forum(i)
-        layout = {"scene_art":self.scene_picture(지문사진), "style_mode":지문양식, "indent":들여쓰기}
-        if not setting.strip():
-            raise Notice("장면과 배역 설정을 한 줄 이상 입력해 주세요.")
-        distinct = counting_mode(batch, group, mode)
-        cast = actors(names, say, act)
-        info = cast_summary(cast, batch, distinct)
-        scope = (
-            "모든 참여자와 Tupperbox 등 웹훅의 새 지문에 답해요."
-            if group
-            else "혼자 진행 · 본인 일반 채팅만 사용해요. 웹훅은 제외돼요."
-        )
-        heading = f"**NPC 역극**　{info}\n{scope} 시작 전 글은 읽지 않아요.\n설정은 모델로 전송돼요. /기억 내용과 답변은 공개돼요."
-
-        async def run(button, model, length):
-            return await self.begin(
-                button, model, cast, setting.strip(), group, length, batch, distinct, **layout
-            )
-
-        if hasattr(self, "ops") and self.ops.router.auto("npc"):
-            await i.response.defer(thinking=True)
-            chosen = self.ops.router.default("npc")
-            self.ops.router.client("npc", chosen)
-            text = await self.begin(
-                i,
-                chosen if chosen in MODELS else FREE_MODEL,
-                cast,
-                setting.strip(),
-                group,
-                "중",
-                batch,
-                distinct,
-                automatic=True, **layout,
-            )
-            return await i.edit_original_response(
-                content=text, allowed_mentions=NO_PINGS
-            )
-        view = Panel(self, i, "npc", heading, run, group=group)
-        await i.response.send_message(
-            view.text(), view=view, ephemeral=False, allowed_mentions=NO_PINGS
+        await self.begin(i, shared=True)
+        if 정리모델 in MODELS:
+            self.router.client("reader", 정리모델)
+        if 로그 and 로그.permissions_for(i.guild.default_role).view_channel:
+            raise Notice("비공개 로그 채널을 선택하세요.")
+        if 갱신분 and 갱신분 < 5:
+            raise Notice("자동 갱신은 5분 이상, 수동은 0이에요.")
+        p = {
+            "category": 0 if 티켓끄기 else getattr(티켓, "id", None),
+            "logs": getattr(로그, "id", None),
+            "announce": getattr(공지, "id", None),
+            "refresh": 갱신분,
+            "bump": 범프알림,
+            "review": 자동회고,
+            "pause_staff": 직원자동중지,
+            "reader": 정리모델,
+        }
+        await self.configure(i.user.id, {k: v for k, v in p.items() if v is not None})
+        await i.edit_original_response(
+            content=ui.settings(self),
+            view=ui.Dashboard(self),
+            allowed_mentions=NO_PINGS,
         )
 
-    def check_forum(self, i):
-        self.check(i)
-        ch = i.channel
-        if (
-            not isinstance(ch, discord.Thread)
-            or ch.parent_id not in self.opts.forums
-            or not isinstance(ch.parent, discord.ForumChannel)
+    @ac.choices(
+        기능=[
+            ac.Choice(name=y, value=x)
+            for x, y in [
+                ("ticket", "티켓"),
+                ("server", "서버 분석"),
+                ("meeting", "회의 열람"),
+                ("records", "기록 열람"),
+                ("models", "사용량"),
+            ]
+        ]
+    )
+    async def access(
+        self, i: discord.Interaction, 기능: str, 역할: discord.Role | None = None
+    ):
+        await self.begin(i, shared=True)
+        if 역할 and (
+            역할.is_default() or 역할.managed or 역할.id in self.cfg.get("grant", [])
         ):
-            raise Notice("도시·학교·AML 등 지정된 역극 포럼의 개별 글에서 실행해 주세요.")
-        if ch.id in self.event_threads:
-            raise Notice("이벤트 전용 포스트예요. 접수 시간에 바로 지문을 보내 주세요.")
-        if ch.id in self.opening or ch.id in self.engine.scenes:
-            raise Notice("이 글에는 진행 중인 역극이 있어요. 먼저 /종료 해 주세요.")
+            raise Notice("지급 가능한 역할과 관리 역할을 분리하세요.")
+        d = dict(self.cfg.get("managers", {}))
+        if 역할:
+            d[기능] = 역할.id
+        else:
+            d.pop(기능, None)
+        await self.configure(i.user.id, {"managers": d})
+        await reply(i, ui.settings(self, "권한"))
 
-    async def begin(
+    async def grants(self, i: discord.Interaction, 역할: discord.Role, 허용: bool):
+        await self.begin(i, shared=True)
+        d = set(self.cfg.get("grant", []))
+        if 허용:
+            if (
+                역할.is_default()
+                or 역할.managed
+                or not 역할.is_assignable()
+                or 역할.permissions.administrator
+                or 역할.id in self.cfg.get("managers", {}).values()
+            ):
+                raise Notice("봇보다 아래의 일반 역할을 지정하세요.")
+            d.add(역할.id)
+        else:
+            d.discard(역할.id)
+        await self.configure(i.user.id, {"grant": sorted(d)})
+        await reply(i, ui.settings(self, "권한"))
+
+    @ac.choices(기능=F, 기본=M, 대체=M + [ac.Choice(name="사용 안 함", value="-")])
+    async def models(
         self,
-        i,
-        model,
-        cast,
-        setting,
-        group,
-        length,
-        batch=None,
-        distinct=False,
-        automatic=False,
-        *, scene_art="자동", style_mode="기본", indent=1,
+        i: discord.Interaction,
+        기능: str,
+        기본: str | None = None,
+        대체: str | None = None,
+        방식: Literal["자동", "직접"] | None = None,
     ):
-        self.check_forum(i)
-        ch = i.channel
-        if model not in self.clients:
-            raise Notice("사용할 수 없는 모델이에요.")
-        self.opening.add(ch.id)
-        try:
-            if self.event_archive and await self.event_archive.owner(ch.id):
-                raise Notice("이벤트에서 사용 중인 장소예요.")
-            free = model == FREE_MODEL
-            if not free and not automatic:
-                self.require_wallet()
-                if await wallet_call(self.db.balance(i.user.id)) <= 0:
-                    raise WalletNotice(
-                        "잔액이 없어요. /충전 후 다시 시작하거나 무료 모델을 선택해 주세요."
+        await self.begin(i, shared=True)
+        if 방식 == "직접" and 기능 not in ("event", "npc"):
+            raise Notice("직접 선택은 이벤트와 역극만 지원해요.")
+        cfg = dict(self.router.config(기능))
+        if 기본:
+            cfg["main"] = 기본
+        if 대체:
+            cfg["backup"] = None if 대체 == "-" else 대체
+        if 방식:
+            cfg["auto"] = 방식 == "자동"
+        if 기능 == "npc" and 기본 and not 방식:
+            cfg["auto"] = True
+        if 기능 == "event" and 기본 and not 방식:
+            cfg["auto"] = True
+        for k in ("main", "backup"):
+            if cfg.get(k):
+                self.router.client(기능, cfg[k])
+        if cfg.get("backup") and cfg["backup"] == cfg.get("main", FREE_MODEL):
+            raise Notice("대체 모델이 기본 모델과 같아요.")
+        await self.configure(i.user.id, {"model_" + 기능: cfg})
+        await reply(
+            i,
+            ui.model_text(self)
+            + "\n자동 선택의 유료 모델은 운영자 API 비용이며 개인 잔액을 차감하지 않아요.",
+        )
+
+    @ac.choices(
+        기능=F + [ac.Choice(name="자료 정리", value="reader")],
+        모델=M + [ac.Choice(name="자료 정리 · " + mid, value=mid) for mid in READERS],
+    )
+    async def test(self, i: discord.Interaction, 기능: str, 모델: str | None = None):
+        await self.begin(i)
+        if 기능 == "reader":
+            await self.router.read_brief(
+                "연결 진단",
+                {"참고": "테스트 회의에서 일정은 미정으로 결정했다."},
+                model=모델,
+            )
+            return await reply(i, "자료 정리 응답 확인 · " + self.router.last[기능])
+        if 모델 in READERS:
+            raise Notice("자료 정리 전용 모델은 기능에서 자료 정리를 선택하세요.")
+        mid = 모델 or self.router.default(기능)
+        await self.router.ask(
+            기능,
+            "answer에 OK만 출력한다.",
+            {"확인": "연결 테스트"},
+            tokens=1200,
+            exact=mid,
+        )
+        await reply(i, "응답 및 JSON 검증 성공 · " + self.router.last[기능])
+
+    async def metrics(self, i: discord.Interaction):
+        await self.begin(i, "models")
+        rows = await self.pool.fetch(
+            """SELECT model,feature,sum(calls) n,sum(in_tok) a,sum(out_tok) b,sum(failures) f,sum(cost) c,
+            sum(millis) ms,(array_agg(last_error ORDER BY day DESC) FILTER(WHERE last_error<>''))[1] err FROM academy_events.metrics WHERE guild=$1 AND day>current_date-7 GROUP BY model,feature ORDER BY n DESC""",
+            self.gid,
+        )
+        await listing(
+            i,
+            [
+                f"**{'자료 정리' if r['feature'] == 'reader' else FEATURES.get(r['feature'], r['feature'])} · {r['model']}**\n{r['n']}회 · 오류 {r['f']} · 평균 {r['ms'] / r['n'] / 1000:.1f}초 · 입력 {r['a']} / 출력 {r['b']} · 약 {r['c'] / UNIT:,.3f}원\n{(r['err'] or '')[:100]}"
+                for r in rows
+            ],
+        )
+
+    async def source(
+        self,
+        i: discord.Interaction,
+        채널: discord.TextChannel,
+        유형: Literal["규정", "FAQ", "공지", "세계관", "심사", "사례", "회의", "제외"],
+        범위: Literal["공개", "관리실"] = "관리실",
+        최신한건: bool = True,
+    ):
+        await self.begin(i, shared=True)
+        d = dict(self.cfg.get("sources", {}))
+        key = str(채널.id)
+        scope = "public" if 범위 == "공개" else "admin"
+        if 유형 == "제외":
+            d.pop(key, None)
+        else:
+            if not self.kb.allowed(채널, scope):
+                raise Notice(
+                    "이 채널은 관리실·로그 또는 티켓 범위예요. 별도 규정이나 FAQ 채널을 고르세요."
+                    if 채널.id in (self.staff, self.cfg.get("logs"))
+                    or (
+                        self.cfg.get("category")
+                        and 채널.category_id == self.cfg.get("category")
                     )
-            rid, record_channel = (
-                await self.event_archive.begin_npc()
-                if self.event_archive
-                else (i.id, 0)
+                    else "봇의 채널 보기·기록 보기 권한을 확인하세요. 비공개 채널은 범위를 관리실로 지정하세요."
+                )
+            if 유형 in ("사례", "회의") and scope == "public":
+                raise Notice("사례와 회의는 관리실 범위로만 등록하세요.")
+            d[key] = {"scope": scope, "label": 유형, "latest": 최신한건}
+        await self.configure(i.user.id, {"sources": d})
+        if 유형 == "제외":
+            await self.pool.execute(
+                "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2",
+                self.gid,
+                채널.id,
             )
-            recording = (
-                f"종료 시 줄거리·캐릭터 이름이 <#{record_channel}>에 게시돼요.\n"
-                if record_channel
-                else ""
+        else:
+            await self.kb.refresh(채널.id)
+        self.kb.invalidate()
+        await reply(i, ui.settings(self, "자료"))
+
+    async def sync(self, i: discord.Interaction):
+        await self.begin(i, shared=True)
+        n = await self.kb.refresh()
+        await reply(
+            i, f"활성 문서 {n}건 · 편집 전 문서와 제외한 채널은 검색에서 빠져요."
+        )
+
+    @ac.describe(
+        채널="읽을 텍스트 채널 또는 포럼 포스트·스레드",
+        시작="포함할 첫 메시지 링크·ID 또는 한국 시각 YYYY-MM-DD [HH:MM]",
+        종료="포함할 마지막 메시지 링크·ID 또는 한국 시각 YYYY-MM-DD [HH:MM]",
+        최근개수="지정한 구간에서 최신 N건 · 범위와 개수 모두 생략하면 최근 100건",
+        초점="예시 · 사건 전개와 미회수 복선, 합의 내용과 후속 일정",
+        봇포함="역극 웹훅과 봇 메시지 포함 여부 · 기본 포함",
+    )
+    async def chat_summary(
+        self,
+        i: discord.Interaction,
+        채널: discord.TextChannel | discord.Thread,
+        시작: str | None = None,
+        종료: str | None = None,
+        최근개수: ac.Range[int, 1, None] | None = None,
+        초점: ac.Range[str, 1, 400] | None = None,
+        봇포함: bool = True,
+    ):
+        from .chat_summary import summarize
+
+        await self.begin(i, "server")
+        report = await summarize(self, i, 채널, 시작, 종료, 최근개수, 초점, 봇포함)
+        await ui.paginate(i, list(pages(report)))
+
+    async def analysis(
+        self,
+        i: discord.Interaction,
+        질문: ac.Range[
+            str, 1, 900
+        ] = "현재 서버의 미처리 업무와 규정 충돌, 참여율·활동 변화, 오류를 분석해 줘",
+    ):
+        await self.begin(i, "server")
+        await ui.paginate(i, list(pages(await knowledge.analyze(self, 질문))))
+
+    @ac.describe(
+        채널="비우면 카테고리 전체를 점검합니다",
+        동작="기본은 상태 확인 · 중지와 재개는 해당 티켓만 적용",
+    )
+    async def ticket(
+        self,
+        i: discord.Interaction,
+        채널: discord.TextChannel | None = None,
+        동작: Literal["점검", "중지", "재개", "이전중지해제"] = "점검",
+    ):
+        await self.begin(i, "ticket", shared=동작 != "점검")
+        if 동작 == "이전중지해제":
+            if not self.is_admin(i) or 채널:
+                raise Notice(
+                    "관리자 전용 일괄 작업이에요. 채널을 비우거나 개별 재개를 사용하세요."
+                )
+            n = await self.tickets.release_legacy(i.user.id)
+            return await reply(
+                i,
+                f"이전 버전 중지 티켓 {n}개를 재개했어요. 미결 건은 /운영 처리목록에서 확인하세요.",
             )
-            place = self.opts.forums[ch.parent_id] or ch.parent.name
-            provider = (
-                "서버 지정 AI"
-                if automatic
-                else "OpenRouter와 모델 제공사"
-                if free
-                else "OpenAI"
+        if 동작 == "점검":
+            return await listing(i, await self.tickets.inspect(채널))
+        if not self.tickets.valid(채널):
+            raise Notice("설정한 티켓 카테고리에서 골라 주세요.")
+        await self.tickets.pause(채널.id, 동작 == "중지", i.user.id)
+        await reply(i, f"<#{채널.id}> AI {동작} 완료")
+
+    @ac.describe(
+        배경설명="이번 회의 제안에만 참고할 주제 또는 보충 설명",
+        안건="직접 쓴 안건 또는 규정·FAQ 문서의 고유 제목",
+        제안번호="가장 최근 /서버정보 제안의 번호",
+        변경값="주제·규정·FAQ 본문, 저속모드 초, 자동미니 켜기/끄기",
+        티켓="신청자에게 역할 지급 등 실제 처리가 필요한 티켓",
+        대상채널="주제·저속 모드를 바꿀 채널",
+        공지채널="제안·업데이트 게시처. 생략하면 통합 설정 사용",
+    )
+    async def propose(
+        self,
+        i: discord.Interaction,
+        작업: Action,
+        안건: ac.Range[str, 1, 800] | None = None,
+        제안번호: ac.Range[int, 1, 10] | None = None,
+        변경값: ac.Range[str, 1, 450] = "",
+        대상채널: discord.TextChannel | None = None,
+        대상자: discord.Member | None = None,
+        역할: discord.Role | None = None,
+        공지채널: discord.TextChannel | None = None,
+        티켓: discord.TextChannel | None = None,
+        배경설명: ac.Range[str, 1, 900] | None = None,
+    ):
+        await self.begin(i)
+        from roleplay.bulletin import context_once
+
+        focus = context_once(배경설명)
+        if 티켓 and focus:
+            raise Notice("배경설명은 회의 제안에만 사용할 수 있어요.")
+        if 제안번호:
+            ideas = (await self.bot.events.db.automation())["report"].get("ideas", [])
+            if len(ideas) < 제안번호:
+                raise Notice("최근 제안 번호가 없어요.")
+            안건 = ideas[제안번호 - 1]
+        if not 안건:
+            raise Notice("안건이나 기존 제안 번호가 필요해요.")
+        if 티켓 and (not self.tickets.valid(티켓) or 작업 not in actions.REVERSIBLE):
+            raise Notice("유효한 티켓과 변경 작업을 골라 주세요.")
+        if 작업 in ("역할지급", "역할회수") and not (대상자 and 역할):
+            raise Notice("대상자와 허용 역할을 선택하세요.")
+        if 작업 in ("채널주제", "저속모드") and not 대상채널:
+            raise Notice("변경할 채널을 선택하세요.")
+        dest = getattr(공지채널, "id", self.cfg.get("announce"))
+        if not 티켓 and not dest:
+            raise Notice("공지 채널을 골라 주세요.")
+        b = dict(
+            summary=clean(안건, 460),
+            combined=not bool(티켓),
+            action=작업,
+            value=변경값,
+            target=getattr(대상채널, "id", None),
+            uid=getattr(대상자, "id", None),
+            role=getattr(역할, "id", None),
+            dest=티켓.id if 티켓 else dest,
+            ticket=getattr(티켓, "id", None),
+            label=작업 + " · " + clean(안건, 86),
+        )
+        await actions.prepare(self, b)
+        if 티켓:
+            b["solution"] = (
+                "표시된 변경만 실행합니다. 신청자에게 보낼 안내는 기존 티켓 검토판에서 승인하세요."
             )
-            info = cast_summary(cast, batch, distinct)
-            scope = (
-                "모든 참여자와 Tupperbox 등 웹훅의 새 지문에 답해요."
-                if group
-                else "시작자의 일반 채팅에만 답해요. 웹훅은 제외돼요."
+        else:
+            try:
+                await actions.generate(self, 안건, b, background=focus)
+            except Notice as exc:
+                b.update(
+                    cause=f"AI 초안 보류 · {exc}",
+                    proposal=clean(안건, 700),
+                    text=clean(안건, 700),
+                    solution="직접 문안을 확인하고 수정하세요.",
+                )
+        jid = await actions.create(self, "ticket" if 티켓 else "meeting", i.user.id, b)
+        await reply(
+            i,
+            f"[검토 #{jid} 열기](https://discord.com/channels/{self.gid}/{self.staff}/"
+            + str(
+                await self.pool.fetchval(
+                    "SELECT message FROM academy_events.jobs WHERE guild=$1 AND id=$2",
+                    self.gid,
+                    jid,
+                )
             )
-            posted = await ch.send(
-                f"**NPC 역극 시작** · #{rid}\n{info}\n{recording}"
-                f"{scope} 지문은 {provider}로 전송돼요. 제외할 글은 //로 시작하세요.\n"
+            + ") · 변경 전후를 확인하세요. 승인만 선택하면 실행과 게시를 따로 진행할 수 있어요.",
+        )
+
+    async def jobs(
+        self,
+        i: discord.Interaction,
+        번호: ID | None = None,
+        대상: Literal["티켓", "회의"] = "티켓",
+        전체: bool = False,
+    ):
+        kind = "ticket" if 대상 == "티켓" else "meeting"
+        await self.begin(i, kind)
+        if 번호:
+            j = actions.unpack(
+                await self.pool.fetchrow(
+                    "SELECT * FROM academy_events.jobs WHERE guild=$1 AND id=$2 AND kind=$3",
+                    self.gid,
+                    번호,
+                    kind,
+                )
+            )
+            await actions.display(self, j)
+            return await reply(i, f"검토 #{번호} 갱신 완료")
+        rows = await self.pool.fetch(
+            """SELECT id,state,message,body->>'summary' title FROM academy_events.jobs
+           WHERE guild=$1 AND kind=$2 AND ($3 OR state NOT IN ('done','reject','reverted')) ORDER BY updated DESC LIMIT 300""",
+            self.gid,
+            kind,
+            전체,
+        )
+        await listing(
+            i,
+            [
+                f"**#{r['id']} · {actions.OPS[r['state']]}** {clean(r['title'], 85)}"
                 + (
-                    "진행 설정과 기억은 재시작을 위해 종료 전까지 저장해요.\n"
-                    if self.event_archive
+                    f" [열기](https://discord.com/channels/{self.gid}/{self.staff}/{r['message']})"
+                    if r["message"]
                     else ""
                 )
-                + f"시작자 <@{i.user.id}> · /기억 공개 · /역극수정 으로 변경 · /종료 로 끝내세요.",
-                allowed_mentions=NO_PINGS,
-            )
-            start_id = posted.id if type(getattr(posted, "id", None)) is int else i.id
-            scene = Scene(
-                ch,
-                i.user.id,
-                max(start_id, i.id),
-                model,
-                place,
-                cast,
-                setting,
-                group=group,
-                batch=batch,
-                distinct=distinct,
-                length=length,
-                rid=rid,
-                record_channel=record_channel,
-                automatic=automatic, scene_art=scene_art, style_mode=style_mode, indent=indent,
-            )
-            scene.track(posted)
-            for ident in (
-                getattr(i, "application_id", None),
-                getattr(getattr(i.guild, "me", None), "id", None),
-            ):
-                if type(ident) is int:
-                    scene.bot_ids.add(ident)
-            if hasattr(self, "ops"):
-                await self.ops.save_scene(scene)
-            self.engine.scenes[ch.id] = scene
-            name = FREE_MODEL if free else MODELS[model]
-            log.info(
-                "역극 시작 · %s · %s · 첫 지문 대기",
-                name,
-                "전체" if group else "혼자",
-            )
-            payment = (
-                "개인 차감 없음" if automatic else "0 캐시" if free else "시작자 부담"
-            )
-            mode = interval(batch, distinct)
-            return f"**{name} · 분량 {LENGTH_LABELS[length]} · {payment}**\n{mode} · NPC 답변은 세지 않아요. /역극수정 으로 바꿀 수 있어요."
-        finally:
-            self.opening.discard(ch.id)
+                for r in rows
+            ],
+        )
 
-    @ac.rename(
-        names="이름",
-        setting="설정",
-        say="대사줄",
-        act="행동줄",
-        group="주변지문",
-        batch="응답간격",
-        mode="집계기준",
-    )
+    async def history(self, i: discord.Interaction, 번호: ID | None = None):
+        await self.begin(i)
+        rows = await self.pool.fetch(
+            "SELECT * FROM academy_events.audit WHERE guild=$1 AND ($2::bigint IS NULL OR job=$2) ORDER BY created DESC LIMIT 300",
+            self.gid,
+            번호,
+        )
+        await listing(
+            i,
+            [
+                f"<t:{int(r['created'].timestamp())}:f> <@{r['actor']}> · #{r['job'] or '-'} {r['action']} · {clip(r['detail'], 130)}"
+                for r in rows
+            ],
+        )
+
     @ac.describe(
-        names="전체 명단 교체 · 쉼표로 구분 · 이름/대사줄/행동줄 · 생략하면 현재 명단 유지",
-        setting="장소·상황·성격 등 기존 설정 전체를 교체해요. 생략하면 그대로 유지해요.",
-        say="모든 NPC의 대사 줄 수 변경 · 이름 뒤에 직접 지정한 줄 수가 우선해요.",
-        act="모든 NPC의 행동 줄 수 변경 · 이름 뒤에 직접 지정한 줄 수가 우선해요.",
-        group="켜면 모두와 Tupperbox, 끄면 시작자의 일반 지문만 사용해요.",
-        batch=f"1~{MAX_BATCH} 입력 · 0은 연속 지문 자동 묶기로 복귀 · 생략하면 현재 간격 유지",
-        mode="지문 수는 매 지문을 세고, 화자 수는 한 차례에 같은 화자를 한 번만 세요.",
+        번호="이벤트 번호 · /이벤트 찾기로 확인",
+        모집인원="0은 제한 없음",
+        소개="공개할 소개만 입력하세요",
+        장소표시="공개 장소 이름만 변경 · 포스트 이동 없음",
     )
-    @ac.describe(지문사진="자동, 없음, 분류, 승인 사진 번호 또는 등록 주소", 지문양식="직접 선택 시 설정란의 양식 적용", 들여쓰기="문장 앞 공백 수 · 0은 끄기")
-    async def revise(
+    async def repair(
         self,
         i: discord.Interaction,
-        names: ac.Range[str, 1, 200] | None = None,
-        setting: ac.Range[str, 1, 1300] | None = None,
-        say: ac.Range[int, 0, MAX_LINES] | None = None,
-        act: ac.Range[int, 0, MAX_LINES] | None = None,
-        group: bool | None = None,
-        batch: ac.Range[int, 0, MAX_BATCH] | None = None,
-        mode: Literal["지문 수", "화자 수"] | None = None,
-        지문사진: str | None = None,
-        지문양식: Literal["기본", "자동", "직접"] | None = None,
-        들여쓰기: ac.Range[int, 0, 8] | None = None,
+        번호: ID,
+        제목: ac.Range[str, 1, 90] | None = None,
+        소개: ac.Range[str, 1, 3000] | None = None,
+        모집인원: ac.Range[int, 0, 9999] | None = None,
+        참가조건: ac.Range[str, 1, 120] | None = None,
+        보상: ac.Range[str, 1, 130] | None = None,
+        진행방식: ac.Range[str, 1, 130] | None = None,
+        장소표시: ac.Range[str, 1, 55] | None = None,
     ):
-        scene = self.scene(i)
-        picture = self.scene_picture(지문사진) if 지문사진 else scene.scene_art
-        version = scene.revision
-        group = scene.group if group is None else group
-        batch = scene.batch if batch is None else (batch or None)
-        if mode is None:
-            mode = "화자 수" if scene.distinct and batch and group else "지문 수"
-        distinct = counting_mode(batch, group, mode)
-        if names is None:
-            names = ",".join(a.name for a in scene.cast)
-        cast = actors(names, say, act, scene.cast)
-        next_setting = scene.setting if setting is None else setting.strip()
-        if not next_setting:
-            raise Notice("장면과 배역 설정을 한 줄 이상 입력해 주세요.")
-        scope = "모두와 Tupperbox" if group else "시작자의 일반 지문만"
-        status = "설정 유지" if setting is None else "새 설정으로 교체"
-        heading = (
-            f"**역극 수정**　{cast_summary(cast, batch, distinct)}\n"
-            f"{scope} · {status} · 대기 지문 {len(scene.queue)}개\n"
-            "모델과 분량을 고른 뒤 **변경 적용**을 눌러 주세요. 기억은 유지돼요."
-        )
+        await self.begin(i)
+        en = self.bot.events
+        async with en.db.claim(번호) as (e, save):
+            if 모집인원:
+                registered = set(e.participants)
+                if e.rooms and not e.migrated:
+                    registered.update(await recruitment.voters(await en.api.signup(e)))
+                if 모집인원 < len(registered):
+                    raise Notice("기존 신청자보다 작은 정원으로 변경할 수 없어요.")
+            if not e.rooms and not e.recruitment and e.state != "draft":
+                raise Notice("수정할 공고가 없어요.")
+            for k, v in dict(
+                title=제목,
+                brief=소개,
+                capacity=모집인원,
+                conditions=참가조건,
+                reward=보상,
+                method=진행방식,
+                place_label=장소표시,
+            ).items():
+                if v is not None:
+                    setattr(e, k, v if isinstance(v, int) else clean(v))
+            if e.state == "draft":
+                e.change()
+                await save()
+                text = "모집 초안을 수정했어요."
+            else:
+                await recruitment.refresh(en.api, e, save, repair=True)
+                text = f"[기존 모집 글](https://discord.com/channels/{self.gid}/{e.news}/{e.recruitment}) 갱신 · 신청 {len(e.participants)}명"
+            await self.audit(i.user.id, "공고 수정", {"번호": 번호})
+        await reply(i, text)
 
-        async def apply(button, model, length):
-            # 기존 응답의 모델·단가·출력 형식이 중간에 바뀌지 않도록 전송과 정산까지 기다린다.
-            async with scene.turn_lock:
-
-                def check_current():
-                    if (
-                        self.scene(button) is not scene
-                        or not scene.active
-                        or scene.revision != version
-                    ):
-                        raise Notice(
-                            "이미 다른 설정이나 장면으로 바뀌었어요. /역극수정 을 다시 열어 주세요."
-                        )
-
-                check_current()
-                if model not in self.clients or length not in LENGTH_LABELS:
-                    raise Notice("사용 가능한 모델과 분량을 다시 골라 주세요.")
-                if model != FREE_MODEL and not scene.automatic:
-                    self.require_wallet()
-                    if await wallet_call(self.db.balance(button.user.id)) <= 0:
-                        raise WalletNotice(
-                            "잔액이 없어 설정을 바꾸지 않았어요. /충전 후 다시 시도해 주세요."
-                        )
-                    check_current()
-                reset = model != scene.model or group != scene.group
-                if reset:
-                    # 이전 모델이나 참여 범위로 받은 지문을 새 설정으로 결제하지 않는다.
-                    scene.queue.clear()
-                    scene.last_id = max(scene.last_id, button.id)
-                scene.model, scene.length, scene.cast = model, length, cast
-                scene.setting, scene.group = next_setting, group
-                scene.scene_art = picture
-                scene.style_mode = 지문양식 or scene.style_mode
-                if 들여쓰기 is not None:
-                    scene.indent = 들여쓰기
-                scene.batch, scene.distinct = batch, distinct
-                scene.revision += 1
-                if hasattr(self, "ops"):
-                    await self.ops.save_scene(scene)
-                scene.progress = scene.progress_text()
-                self.engine.schedule(scene)
-                name = FREE_MODEL if model == FREE_MODEL else MODELS[model]
-                pending = "대기 지문을 비우고 새로 세요." if reset else scene.progress_text()
-                return (
-                    f"**역극 변경 완료**　{name} · 분량 {LENGTH_LABELS[length]}\n"
-                    f"{cast_summary(cast, batch, distinct)}\n{scope} · {status} · {pending}"
-                )
-
-        if scene.automatic:
-            await i.response.defer(thinking=True)
-            text = await apply(i, scene.model, scene.length)
-            return await i.edit_original_response(
-                content=text, allowed_mentions=NO_PINGS
-            )
-        view = Panel(self, i, "npc", heading, apply, group=group, editing=scene)
-        await i.response.send_message(
-            view.text(), view=view, ephemeral=False, allowed_mentions=NO_PINGS
-        )
-
-    async def end(self, i: discord.Interaction):
-        s = self.scene(i, True)
-        await i.response.defer(ephemeral=False, thinking=True)
-        result = await self.engine.end(s, self.event_archive)
-        await i.edit_original_response(
-            content=f"**NPC 역극 종료 · #{s.rid or s.start}** · {s.turns}회 응답 · 이후 지문은 읽지 않아요.\n{result}".strip(),
-            allowed_mentions=NO_PINGS,
-        )
-        if s.owner == i.user.id and s.spent:
-            await self.personal_receipt(i, f"이 장면에서 사용한 금액 · {cash(s.spent)}")
-
-    @ac.rename(note="고정메모")
-    @ac.describe(
-        note="내용은 공개됩니다. 생략하면 현재 기억 확인. 새 메모로 기존 메모를 교체합니다. 지우려면 '삭제' 입력"
-    )
-    async def memory(self, i: discord.Interaction, note: ac.Range[str, 1, 500] | None = None):
-        s = self.scene(i)
-        if note is not None:
-            s.pinned = "" if note.strip() == "삭제" else note.strip()
-            if hasattr(self, "ops"):
-                await self.ops.save_scene(s)
-        await i.response.send_message(
-            f"**고정 메모**\n{plain(s.pinned, 660) or '없음'}\n\n**자동 기억**\n{plain(s.note, 660) or '첫 답변 후 기록해요.'}\n"
-            f"\n응답 {s.turns}회 · 분량 {LENGTH_LABELS[s.length]}"
-            + f" · {s.progress_text()} · /역극수정",
-            allowed_mentions=NO_PINGS,
-            ephemeral=False,
-            suppress_embeds=True,
-        )
-
-    async def prices(self, i: discord.Interaction):
-        self.check(i)
-        lines = [
-            "**직접 선택 역극 요금**",
-            "검사와 질문은 서버 지정 모델로 즉시 처리되며 개인 차감이 없어요.",
-        ]
-        if self.free:
-            lines.append(f"{FREE_MODEL} · 0 캐시 · 혼잡하면 다른 무료 모델로 자동 전환해요.")
-        if not self.db or not self.cfg.api_key:
-            lines.append("유료 모델 연결 대기 중 · 입금하지 마세요.")
-        else:
-            lines.append(
-                f"\n**유료 모델 · 100만 토큰당 USD**　1캐시 = 1원 · $1 = {self.opts.fx:,}캐시 · 원가 × 1.1"
-            )
-            for m in self.opts.models:
-                lines.append(f"**{MODELS[m]}**\n{rate_text(m)}")
-            lines.append(
-                "\n선택한 모델에 보낸 설정과 기억, 출력과 추론도 포함돼요. 실제 사용량으로 정산해요."
-            )
-            if self.opts.sponsor:
-                lines.append(
-                    f"{MODELS[self.opts.sponsor]} 검사·질문은 운영자가 부담해요."
-                )
-        await i.response.send_message("\n".join(lines), ephemeral=False, allowed_mentions=NO_PINGS)
-
-    async def diagnose(self, i: discord.Interaction):
-        self.check(i)
-        if (
-            i.user.id not in (i.guild.owner_id, *self.opts.managers)
-            and not i.permissions.manage_guild
-        ):
-            raise Notice(
-                "서버장, 서버 관리 권한이 있는 운영진 또는 지정 담당자만 진단할 수 있어요."
-            )
-        await i.response.defer(ephemeral=False, thinking=True)
-        result = (
-            await self.free.diagnose() if self.free else "OPENROUTER_API_KEY가 등록되지 않았어요."
-        )
-        if self.free:
-            result += f"\n무료 모델 자동 전환 · {len(FREE_MODELS)}종 등록 · 일시 대기 {self.free.waiting()}종"
-        scene = self.engine.scenes.get(i.channel_id)
-        if not scene:
-            state = "진행 중인 장면 없음 · /역극 에서 모델을 고르고 시작 버튼까지 눌러 주세요."
-        else:
-            model = FREE_MODEL if scene.model == FREE_MODEL else MODELS[scene.model]
-            group = "전체 · 웹훅 포함" if scene.group else "시작자 일반 채팅만"
-            state = f"{model} · {group} · {scene.progress}"
-        await i.edit_original_response(
-            content=f"**무료 연결 진단**\n{result}\n**이 글**　{state}\n생성 요청과 캐시 차감은 없어요. 공급사 혼잡은 실제 요청 때 확인할 수 있어요.",
-            allowed_mentions=NO_PINGS,
-        )
-
-    async def wallet(self, i: discord.Interaction):
-        self.check(i)
-        self.require_wallet()
-        await i.response.defer(ephemeral=True, thinking=True)
-        b, h, rows, orders = await self.db.history(i.user.id)
-        lines = [f"**사용 가능 {cash(b - h)}** · 예약 중 {cash(h)}"]
-        for r in orders:
-            lines.append(
-                f"대기 {r['memo']} · {r['won']:,}원 · {r['channel']} (같은 금액과 방식으로 다시 열기)"
-            )
-        lines.append("\n**최근 내역 · 한국 시간**")
-        for r in rows:
-            data = json.loads(r["data"])
-            usage = data.get("usage", {})
-            desc = (
-                data.get("memo", "")
-                if not usage
-                else f"{MODELS.get(data.get('model'), '유료 모델')} · 입력 {usage['input_tokens']:,} / 출력 {usage['output_tokens']:,}"
-            )
-            lines.append(
-                f"{r['created'].astimezone(KST):%m/%d %H:%M}  {r['kind']}  {cash(r['delta'])}  {desc}"
-            )
-        await i.edit_original_response(
-            content="\n".join(lines) if rows else "\n".join(lines) + "\n아직 내역이 없어요."
-        )
-
-    @ac.rename(won="금액", method="방식")
-    @ac.describe(
-        won="1,000원~50,000원 · 1원당 1캐시",
-        method="직접 입금은 운영진 확인 후 지급, 토스는 승인 후 자동 반영",
-    )
-    async def order(
+    async def catalog(
         self,
         i: discord.Interaction,
-        won: ac.Range[int, 1000, 50000],
-        method: Literal["직접입금", "토스결제"] | None = None,
+        대상: Literal[
+            "전체", "미진행", "중복후보", "오류", "연계없음", "휴지통"
+        ] = "전체",
     ):
-        self.check(i)
-        self.require_wallet()
-        if not self.cfg.api_key:
-            raise Notice("유료 모델이 준비될 때까지 충전할 수 없어요.")
-        bank = method == "직접입금" or (method is None and bool(self.opts.bank))
-        if (bank and not self.opts.bank) or (
-            method is None and not self.opts.bank and not self.pay
-        ):
-            raise Notice(
-                "직접입금 계좌가 등록되지 않았어요. 운영진이 Render의 NPC_BANK_INFO에 은행명·계좌번호·예금주를 넣고 재배포해야 해요."
-            )
-        if not bank and not self.pay:
-            hint = (
-                "방식에서 직접입금을 선택해 주세요."
-                if self.opts.bank
-                else "운영진에게 문의해 주세요."
-            )
-            raise Notice("토스결제가 꺼져 있어요. " + hint)
-        await i.response.defer(ephemeral=True, thinking=True)
-        r, new = await self.db.order(i.user.id, won, "bank" if bank else self.opts.mode)
-        if bank:
-            memo = r["memo"]
-            await i.edit_original_response(
-                content=f"**직접 입금 · {won:,}원 → {won:,} 캐시**\n{self.opts.bank}\n"
-                f"받는 분 통장에 표시될 이름을 `{memo}`로 바꿔 정확한 금액을 한 번만 보내 주세요.\n"
-                "운영진의 실입금 확인 후 충전돼요. 이미 보냈다면 재송금하지 말고 /캐시 로 확인하세요. "
-                "24시간이 지난 주문은 새로 신청하세요.",
-                allowed_mentions=NO_PINGS,
-            )
-            if new:
-                staff = i.guild.get_channel(self.cfg.staff)
-                if staff:
-                    try:
-                        await staff.send(
-                            f"**직접 입금 신청** · <@{i.user.id}> · {won:,}원 · `{memo}`\n"
-                            "아직 입금이 확인되지 않았어요. 은행 앱에서 표시 이름과 금액을 확인한 뒤 /입금확인 을 실행하세요.",
-                            allowed_mentions=NO_PINGS,
-                        )
-                    except discord.HTTPException:
-                        log.warning("충전 주문 관리실 알림 실패")
-            return
-        view = discord.ui.View(timeout=None)
-        view.add_item(
-            discord.ui.Button(
-                label="결제창 열기", url=self.opts.base_url + "/pay/order/" + r["oid"]
-            )
-        )
-        label = (
-            "**테스트 모드 · 실제 결제 및 캐시 지급 없음**"
-            if self.opts.mode == "test"
-            else f"**{won:,}원 → {won:,} 캐시**"
-        )
-        await i.edit_original_response(
-            content=f"{label}\n주문번호 `{r['memo']}` · 결제창은 최초 발급 후 20분간 유효합니다. "
-            "링크를 다른 사람에게 공유하지 마세요.",
-            view=view,
-        )
+        await self.begin(i, "records")
+        await listing(i, await records.catalog(self, 대상))
 
-    @ac.rename(memo="주문번호", amount="실입금액")
-    @ac.describe(
-        memo="은행 입금 내역에 표시된 N으로 시작하는 주문번호",
-        amount="은행에서 실제로 확인한 입금액",
-    )
-    async def approve(self, i: discord.Interaction, memo: str, amount: ac.Range[int, 1000, 50000]):
-        self.admin(i)
-        await i.response.defer(ephemeral=True, thinking=True)
-        uid = await self.db.bank_approve(memo, amount, i.user.id)
-        await i.edit_original_response(
-            content=f"<@{uid}> 계정에 {amount:,}캐시를 충전했어요.", allowed_mentions=NO_PINGS
-        )
-
-    @ac.rename(memo="주문번호", confirmation="확인")
-    async def reverse(
-        self, i: discord.Interaction, memo: str, confirmation: Literal["은행에서 전액 반환 완료"]
+    async def mark(
+        self,
+        i: discord.Interaction,
+        번호: ID,
+        정사: bool | None = None,
+        세계관반영: bool | None = None,
+        연계가능: bool | None = None,
+        중요: bool | None = None,
     ):
-        self.admin(i)
-        await i.response.defer(ephemeral=True, thinking=True)
-        uid = await self.db.bank_reverse(memo, i.user.id)
-        await i.edit_original_response(
-            content=f"<@{uid}> 계정의 해당 충전 캐시를 회수했어요. 은행 송금은 봇이 처리하지 않습니다.",
-            allowed_mentions=NO_PINGS,
+        await self.begin(i)
+        await records.flags(
+            self,
+            i.user.id,
+            번호,
+            dict(canon=정사, world=세계관반영, sequel=연계가능, important=중요),
+        )
+        await reply(
+            i,
+            "기록 분류를 저장했어요. 정사와 세계관 반영이 모두 승인된 공개 기록만 검색해요.",
         )
 
-    @ac.rename(memo="주문번호")
-    async def sync(self, i: discord.Interaction, memo: str):
-        self.admin(i)
-        await i.response.defer(ephemeral=True, thinking=True)
-        amount = await self.pay.sync(await self.db.by_memo(memo))
-        await i.edit_original_response(
-            content=f"결제사 기준 잔여 승인액 {amount:,}원 · {self.opts.mode}"
-        )
+    async def review(self, i: discord.Interaction, 번호: ID):
+        await self.begin(i, "records")
+        text = await records.review(self, 번호)
+        await ui.paginate(i, list(pages(text)))
+        await self.audit(i.user.id, "회고 요청", {"번호": 번호})
 
-    async def totals(self, i: discord.Interaction):
-        self.admin(i)
-        await i.response.defer(ephemeral=True, thinking=True)
-        t = await self.db.totals()
-        event_cost = t.get("event", 0)
-        other = t.get("operations", 0)
-        left = t["support"] - t["qa"] - t["review"] - event_cost - other
-        flag = "보호 중" if self.opts.wallet_lock else "Render에 등록 권장"
-        await i.edit_original_response(
-            content=f"**기록 시작부터 누적한 예상 운영비**\n"
-            f"역극 원가 {cash(t['npc'])} · 유료 검사·질문 원가 {cash(t['paid_help'])}\n전체 가산분 {cash(t['support'])}\n"
-            f"운영자 지원 검사 {cash(t['review'])} · 질문 {cash(t['qa'])} · 이벤트 {cash(event_cost)} · 기타 운영 {cash(other)} · 차액 {cash(left)}\n"
-            f"가격 미확인 {t['unknown']}건 · 결제 수수료, 세금, 실패 호출 등은 별도예요."
-            + f"\n지갑 보호 코드 WALLET_LOCK_ID · {flag}\n{self.db.lock_id}"
-            + (
-                f"\n\n토스 웹훅 등록 주소 · 외부 공유 금지\n`{self.pay.hook_url}`"
-                if self.pay
-                else ""
-            )
-        )
+    async def remove(
+        self,
+        i: discord.Interaction,
+        번호: ID,
+        사유: ac.Range[str, 1, 200],
+        확인: str = "",
+    ):
+        await self.begin(i)
+        await records.remove(self, i, 번호, 사유, 확인)
+
+    async def restore(self, i: discord.Interaction, 번호: ID):
+        await self.begin(i)
+        await reply(i, await records.trash_action(self, i, 번호))
+
+    async def purge(self, i: discord.Interaction, 번호: ID, 확인: str = ""):
+        await self.begin(i)
+        await reply(i, await records.trash_action(self, i, 번호, 확인))
