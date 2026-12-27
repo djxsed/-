@@ -767,7 +767,9 @@ class Forum(Routing):
                         else f"**{plain(e.title, 100)} · {reason}**",
                         allowed_mentions=NO_PINGS,
                     )
-        except DELIVERY_ERRORS:
+        except DELIVERY_ERRORS as exc:
+            if isinstance(exc, discord.HTTPException) and exc.status == 429:
+                raise
             await self.warn(
                 f"이벤트 #{e.eid} · 공고 갱신 실패. /운영 공고수정으로 복구하세요."
             )
@@ -813,7 +815,9 @@ class Forum(Routing):
                             save,
                             allowed_mentions=user_pings(group) if group else NO_PINGS,
                         )
-                except DELIVERY_ERRORS:
+                except DELIVERY_ERRORS as exc:
+                    if isinstance(exc, discord.HTTPException) and exc.status == 429:
+                        raise
                     await self.warn(
                         f"#{e.eid} · <#{room.thread}>에 {reason} 안내를 보낼 수 없어요. 다른 장소는 계속 진행해요."
                     )
@@ -838,9 +842,9 @@ class Forum(Routing):
                 try:
                     msg = await ch.fetch_message(r.after)
                     if self.mine(msg) and r.after != r.anchor and "접수" in msg.content:
-                        await msg.edit(
-                            content=window_text(e, r), allowed_mentions=NO_PINGS
-                        )
+                        updated = window_text(e, r)
+                        if msg.content != updated:
+                            await msg.edit(content=updated, allowed_mentions=NO_PINGS)
                         continue
                 except (discord.NotFound, KeyError):
                     pass
@@ -852,7 +856,9 @@ class Forum(Routing):
                     save,
                     allowed_mentions=NO_PINGS,
                 )
-            except DELIVERY_ERRORS:
+            except DELIVERY_ERRORS as exc:
+                if isinstance(exc, discord.HTTPException) and exc.status == 429:
+                    raise
                 await self.warn(
                     f"#{e.eid} · <#{r.thread}>의 접수 시간 표시는 갱신하지 못했어요."
                 )
@@ -919,7 +925,7 @@ class Forum(Routing):
             if saving:
                 raise
             if isinstance(exc, discord.HTTPException) and (
-                exc.status >= 500 or exc.status == 408
+                exc.status >= 500 or exc.status in (408, 429)
             ):
                 raise
             self.hooks.pop(f.id, None)

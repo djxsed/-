@@ -151,6 +151,20 @@ async def get_post(api, e):
     return post
 
 
+async def update_board(post, e, guild, *, force=False):
+    """재시작 후에도 투표는 대조하되 내용과 버튼이 같은 공고는 다시 쓰지 않는다."""
+    content, buttons = board(e), view(e, guild)
+    if not force and post.content == content:
+        current = [b for row in post.components for b in row.children]
+        fields = ("custom_id", "url", "style", "label", "disabled")
+        if len(current) == len(buttons.children) and all(
+            all(getattr(old, key, None) == getattr(new, key, None) for key in fields)
+            for old, new in zip(current, buttons.children)
+        ):
+            return
+    await post.edit(content=content, view=buttons, allowed_mentions=NO_PINGS)
+
+
 async def refresh(api, e, save, *, repair=False):
     post = await get_post(api, e)
     old = None
@@ -197,9 +211,7 @@ async def refresh(api, e, save, *, repair=False):
             await api.warn(
                 "보관 또는 잠금 상태라 진행 포스트는 유지했어요. 잠금 해제 후 공고수정을 다시 실행하세요."
             )
-    await post.edit(
-        content=board(e), view=view(e, api.cfg.guild), allowed_mentions=NO_PINGS
-    )
+    await update_board(post, e, api.cfg.guild, force=repair)
     if e.state in OPEN and (repair or old):
         await post.add_reaction(CHECK)
     if repair:
@@ -294,11 +306,7 @@ class Signup(
                         e.participants.remove(uid)
                     body = "신청을 취소했어요. 남아 있는 체크는 다시 누르기 전까지 반영되지 않아요."
                 await save()
-                await post.edit(
-                    content=board(e),
-                    view=view(e, i.guild_id),
-                    allowed_mentions=NO_PINGS,
-                )
+                await update_board(post, e, i.guild_id)
         except Notice as exc:
             body = str(exc)
         except Exception as exc:

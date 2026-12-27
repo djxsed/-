@@ -38,6 +38,8 @@ class Operations(Commands):
         self.config_lock = asyncio.Lock()
         self.router = Router(self)
         self.kb = Knowledge(self)
+        self.source_batches = {}
+        self.pending_sources = set()
         self.tickets = Tickets(self)
         self.hits = Counter()
         self.warnings = {}
@@ -108,7 +110,7 @@ class Operations(Commands):
             self.worker = asyncio.create_task(self.run())
 
     async def close(self):
-        tasks = [t for t in [self.worker, *self.tickets.work.values()] if t]
+        tasks = [t for t in [self.worker, *self.tickets.work.values(), *self.source_batches.values()] if t]
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -259,7 +261,20 @@ class Operations(Commands):
                 cid,
             )
             self.kb.invalidate()
-            await self.kb.refresh(cid)
+            # 연속 편집·삭제는 한 번만 읽는다. 조회 도중의 변경은 다음 묶음으로 받는다.
+            self.pending_sources.add(cid)
+            if cid not in self.source_batches:
+                self.source_batches[cid] = asyncio.create_task(self.refresh_batch(cid))
+            await asyncio.shield(self.source_batches[cid])
+
+    async def refresh_batch(self, cid):
+        try:
+            while cid in self.pending_sources:
+                await asyncio.sleep(0.8)
+                self.pending_sources.discard(cid)
+                await self.kb.refresh(cid)
+        finally:
+            self.source_batches.pop(cid, None)
 
     async def flush(self):
         data = self.hits
@@ -434,12 +449,14 @@ class Operations(Commands):
             self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
 
         await self.tickets.recover(scan=True)
+        self.bot.traffic.report("초기 동기화 완료")
 
     async def run(self):
         first = True
         while not self.bot.is_closed():
             if self.bot.is_ready():
                 try:
+                    await self.bot.traffic.wait()
                     if not self.bot.events.db:
                         await self.bot.events.open()
                         self.bot.events.ready()

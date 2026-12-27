@@ -54,6 +54,7 @@ class Tickets:
         self.recent = OrderedDict()
         self.deleted_ids = OrderedDict()
         self.next_scan = 0
+        self.bot_tail = {}
         self.locks = {}
         self.limits = asyncio.Semaphore(3)
 
@@ -319,6 +320,8 @@ class Tickets:
         o = self.o
         if not o.cfg.get("category"):
             return
+        if scan:
+            self.bot_tail.clear()
         scan = scan or time.monotonic() >= self.next_scan
         rows = await o.pool.fetch(
             "SELECT channel,seen,pending,paused FROM academy_events.tickets WHERE guild=$1 AND ($2::boolean OR (NOT paused AND pending>seen))",
@@ -343,14 +346,16 @@ class Tickets:
             if (
                 scan
                 and type(ch.last_message_id) is int
+                and self.bot_tail.get(ch.id) != ch.last_message_id
                 and ch.last_message_id > max(row["seen"], row["pending"])
             ):
                 try:
                     async for m in ch.history(limit=8):
-                        if (
-                            m.id <= max(row["seen"], row["pending"])
-                            or m.author.id == o.bot.user.id
-                        ):
+                        if m.author.id == o.bot.user.id:
+                            # 답변 뒤 변화가 없는 채널은 주기마다 같은 기록을 읽지 않는다.
+                            self.bot_tail[ch.id] = m.id
+                            break
+                        if m.id <= max(row["seen"], row["pending"]):
                             break
                         if not m.author.bot and not m.webhook_id:
                             await self.accept(m)

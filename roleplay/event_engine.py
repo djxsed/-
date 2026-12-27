@@ -5,15 +5,18 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import re
 import secrets
+import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import discord
 
 from ai import Notice, digest
+from discord_traffic import retry_seconds
 from service import NO_PINGS, plain
 
 from .artwork import Pictures
@@ -313,6 +316,13 @@ class Engine:
             return
         if not proxy and message.author.bot:
             return
+        if (
+            (getattr(message, "content", "") or "")
+            .lstrip()
+            .lower()
+            .startswith(("/", "((", "tul!", "tul;"))
+        ):
+            return
         t = now()
         # Tupperbox의 원문 제거와 짧은 연속 댓글을 한 묶음으로 기다린다.
         self.signals.setdefault(tid, t + 3)
@@ -401,6 +411,7 @@ class Engine:
         while not self.bot.is_closed():
             if self.bot.is_ready() and self.bot.connected:
                 try:
+                    await self.bot.traffic.wait()
                     self.jobs = {k: v for k, v in self.jobs.items() if not v.done()}
                     t = now()
                     due = set()
@@ -541,6 +552,19 @@ class Engine:
             )
             return await self.db.create(e)
 
+    def rate_retry(self, exc):
+        if not (
+            isinstance(exc, discord.RateLimited)
+            or isinstance(exc, discord.HTTPException)
+            and exc.status == 429
+        ):
+            return 0
+        traffic = getattr(self.bot, "traffic", None)
+        left = max(0, getattr(traffic, "until", 0) - time.monotonic())
+        delay = math.ceil(max(left, retry_seconds(exc)) or 60) + 1
+        log.warning("이벤트 Discord 429 · 전송 위치 보존 · %d초 뒤 재개", delay)
+        return now() + delay
+
     async def run(self, eid):
         try:
             async with self.db.claim(eid) as (e, save):
@@ -562,6 +586,10 @@ class Engine:
                     self.auto_photos = cfg.get("auto_photos", False)
                     await self.advance(e, save)
                 except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
+                    if until := self.rate_retry(exc):
+                        e.retry = until
+                        await save()
+                        return
                     e.failures += 1
                     billable = self.paid_event(e) and (
                         e.relocation or (e.auto_scene and not e.rooms)
@@ -773,6 +801,12 @@ class Engine:
             ch = await self.api.thread(e, reader)
         cutoff = min(end, t) if early else end
         lines = await collect(ch, e, reader, cutoff, self.bot.user.id)
+        # 다음 접수 공지가 늦어져도 마감 후 작성한 지문은 유실하지 않는다.
+        cursor = (
+            discord.utils.time_snowflake(datetime.fromtimestamp(cutoff, UTC), high=True)
+            if r.after and not r.source
+            else 0
+        )
         if early:
             r.check_at = t + RESCAN
             if trigger and len(lines) >= threshold(e, r):
@@ -794,7 +828,7 @@ class Engine:
             if early:
                 r.preview = {"empty": True}
                 return
-            return {"idle": True}
+            return {"idle": True, "cursor": cursor}
         catalog = (
             self.api.catalog(e.notify)
             if (e.kind == STANDARD or e.cap != 1) and not closing
@@ -803,10 +837,8 @@ class Engine:
         signature = self.preview_key(e, r, lines, closing, catalog)
         if not early and r.preview.get("key") == signature:
             pending = r.preview["result"]
-            if "cursor" in pending:
-                pending["cursor"] = discord.utils.time_snowflake(
-                    datetime.fromtimestamp(cutoff, UTC), high=True
-                )
+            if cursor:
+                pending["cursor"] = cursor
             r.preview = {}
             return pending
         r.preview = {}
@@ -830,17 +862,25 @@ class Engine:
                 if (m := re.fullmatch(r"배역[a-f0-9]{10}\((.+)\)", line["화자"]))
             )
         )
-        if reactive(e, r) and r.after and not r.source:
-            # 새 안내가 올라오기를 기다리는 사이 쓴 지문을 다음 턴에 넘긴다.
-            pending["cursor"] = discord.utils.time_snowflake(
-                datetime.fromtimestamp(cutoff, UTC), high=True
-            )
+        if cursor:
+            pending["cursor"] = cursor
         if early:
             r.preview = {"key": signature, "result": pending}
             return
         return pending
 
     async def fail_room(self, e, r, exc, save):
+        if until := self.rate_retry(exc):
+            # 이미 작성된 지문은 pending에 남기고 다음 미발송 부분만 재시도한다.
+            # 접수 안내가 거절된 동안 참가자에게 주어진 시간이 지나지 않게 한다.
+            p = r.pending
+            receipt = p.get("receipts", {}).get(f"{r.thread}:next-turn")
+            if receipt and not receipt.get("id"):
+                p.pop("opened", None)
+                p.pop("deadline", None)
+            r.retry = until
+            await save()
+            return
         r.failed_at = r.failed_at or now()
         r.failures += 1
         # 유료 요청은 자동 재청구하지 않는다. 다른 장소는 계속 진행한다.
@@ -890,6 +930,9 @@ class Engine:
                 if isinstance(out, BaseException):
                     if not isinstance(out, Exception):
                         raise out
+                    if until := self.rate_retry(out):
+                        r.retry = until
+                        continue
                     if (
                         not self.paid_event(e)
                         and not permanent_issue(out)
@@ -1027,6 +1070,8 @@ class Engine:
             await self.branch(e, r, move, await self.api.thread(e, r), save)
             return True
         except DELIVERY_ERRORS as exc:
+            if isinstance(exc, discord.HTTPException) and exc.status == 429:
+                raise
             # 이동 실패로 원래 장소의 마감이나 같은 차례의 다른 이동을 중지하지 않는다.
             place = clean(move["place"])
             previous = next(
@@ -1086,14 +1131,13 @@ class Engine:
                     notice,
                     ch,
                     "idle-end",
-                    "**이번 회차 접수를 마쳤어요.** 다음 일정은 관리실에서 결정해요.",
+                    "-# 이번 회차 접수 마감",
                     save,
                     allowed_mentions=NO_PINGS,
                 )
                 r.done = True
                 return
             # 참여자가 없으면 반복 생성·과금하지 않고 접수 구간만 연장한다.
-            previous_deadline = r.deadline
             period = ranges(e.timers)[0][1]
             length = seconds(period)
             if e.turn_mode == "지문":
@@ -1101,45 +1145,29 @@ class Engine:
             deadline = p.setdefault(
                 "deadline", min(now() + length, e.end) if length else e.end
             )
-            if r.idle <= 2 or not length:
-                hint = (
-                    r.clue
-                    if r.idle == 1 and r.clue and not staged(e)
-                    else "주변을 살피거나 동료와 다음 행동을 정해 보세요."
+            # 첫 연장에만 한 줄 남긴다. 연속 무응답이면 시계만 갱신한다.
+            if r.idle == 1:
+                hint = f"{r.clue}\n" if r.clue and not staged(e) else ""
+                cadence = (
+                    "지문이 오면 진행"
+                    if not length
+                    else (
+                        f"{e.batch_size}개 또는 최대 {period}분 간격"
+                        if e.turn_mode == "혼합"
+                        else f"최대 {period}분 간격"
+                    )
                 )
                 r.after = await self.api.once(
                     notice,
                     ch,
                     "idle-next",
-                    ("" if staged(e) else f"**💡 단서** · {hint}\n")
-                    + (
-                        "**지문 접수** · 지문이 오면 진행"
-                        if not length
-                        else (
-                            f"**지문 접수** · {e.batch_size}개 또는 <t:{deadline}:T> 마감"
-                            if e.turn_mode == "혼합"
-                            else f"**지문 접수** · <t:{deadline}:T> 마감"
-                        )
-                    ),
+                    f"{hint}-# 지문 접수 중 · {cadence} · <t:{e.end}:T>까지",
                     save,
                     allowed_mentions=NO_PINGS,
-                )
-            elif r.idle == 3:
-                r.after = await self.api.once(
-                    notice,
-                    ch,
-                    "idle-open",
-                    f"**자유 참여** · <t:{e.end}:T>까지 지문이 들어오면 최대 {period}분 간격으로 확인해요.",
-                    save,
-                    allowed_mentions=NO_PINGS,
-                )
-            else:
-                r.after = discord.utils.time_snowflake(
-                    datetime.fromtimestamp(previous_deadline, UTC), high=True
                 )
             r.deadline = deadline
             r.pace, r.span, r.instant = "휴식", length, not length
-            r.cursor = 0
+            r.cursor = p.get("cursor", 0)
             r.check_at = now() + RESCAN
             return
         while p["index"] < len(p["messages"]):
@@ -1216,7 +1244,7 @@ class Engine:
                 notice,
                 ch,
                 "end-turn",
-                "**이 장소의 접수를 마쳤어요.** 회차 종료와 다음 일정은 관리실에서 결정해요.",
+                "-# 이 장소의 접수 마감",
                 save,
                 allowed_mentions=NO_PINGS,
             )

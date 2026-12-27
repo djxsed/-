@@ -129,7 +129,7 @@ def window_text(e, r, *, resume=False):
     title = "진행 재개" if resume else "지문 접수"
     if e.turn_mode == "지문" or r.instant:
         detail = "지문이 오면 진행"
-        return f"**{title}** · {detail} · 회차 종료 <t:{e.end}:T>"
+        return f"-# {title} · {detail} · 회차 종료 <t:{e.end}:T>"
     if e.turn_mode == "혼합":
-        return f"**{title}** · {e.batch_size}개 접수 또는 <t:{r.deadline}:T> 마감"
-    return f"**{title}** · {r.pace} · <t:{r.deadline}:T> 마감 (<t:{r.deadline}:R>)"
+        return f"-# {title} · {e.batch_size}개 또는 <t:{r.deadline}:T> 마감"
+    return f"-# {title} · {r.pace} · <t:{r.deadline}:T> 마감"

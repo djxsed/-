@@ -73,6 +73,8 @@ class Knowledge:
         o = self.ops
         async with self.lock:
             count = 0
+            # 메시지 기록에는 Member 대신 User가 올 수 있다. 이번 동기화에만 조회 결과를 공유한다.
+            members = {}
             for k, config in list(o.cfg.get("sources", {}).items()):
                 cid = int(k)
                 if only is not None and only != cid:
@@ -85,9 +87,16 @@ class Knowledge:
                             continue
                         author = m.author
                         if not isinstance(author, discord.Member):
-                            try:
-                                author = await ch.guild.fetch_member(author.id)
-                            except discord.HTTPException:
+                            uid = author.id
+                            if uid not in members:
+                                try:
+                                    members[uid] = await ch.guild.fetch_member(uid)
+                                except discord.HTTPException as exc:
+                                    if exc.status == 429:
+                                        raise
+                                    members[uid] = None
+                            author = members[uid]
+                            if author is None:
                                 continue
                         if not (
                             author.guild_permissions.administrator
