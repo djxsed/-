@@ -13,29 +13,31 @@ from urllib.parse import urlsplit
 from ai import Notice, digest, obj
 
 from .event_format import align_actors, validate_event
+from .event_performance import battle_context, past_actions, recent_location, tactics
 from .event_routes import key, scene_place
 from .event_scene import (
     BEAT,
     DIRECT,
     LOCATION,
     LOCATION_RULE,
+    PERFORMANCE,
     PLAN_BEAT,
     available_now,
+    performance_profiles,
     public_turn,
     safe_fragment,
     scene_brief,
     select_leads,
     staged,
     visible_previous,
-    voice_hints,
 )
 from .event_style import (
     STYLE_RULE,
     combat_parts,
+    format_parts,
     quality_issue,
     signals,
     stats,
-    format_parts,
 )
 from .event_timing import PACE, ranges
 from .event_timing import minutes as minutes  # noqa: PLC0414 - 구버전 import 호환
@@ -44,7 +46,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R4"
+SCENE_REV = "RP-R5"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -547,7 +549,7 @@ class Director:
 
     async def turn(self, e, r, lines, closing, remaining, catalog=None):
         original = lines
-        profile = signals(lines)
+        profile = signals(lines, r.leads)
         data = context(e)
         # 방 수가 늘어도 타 장소의 과거 묘사는 총 4,000자 안에서 유지한다.
         rooms = data["각_장소"]
@@ -556,6 +558,8 @@ class Director:
             if item["장소"] != r.place:
                 item["기억"] = clip(item["기억"], limit) if limit else ""
         available = available_now(e, r)
+        acting = performance_profiles(e.cast, available)
+        history = past_actions if acting else str
         if len(available) < len(r.leads):
             # 다음 회차의 인물을 현재 역할표에서 숨긴다.
             for name in set(r.leads) - set(available):
@@ -629,10 +633,12 @@ class Director:
             {
                 "현재_장소": r.place,
                 "현재_주연": available,
-                "직전_연기": r.recent,
+                "직전_연기": history(r.recent),
+                "전투_이력": battle_context(e, r, available),
                 "직전_중심": r.focus,
                 "첫_장면": not r.after and not r.turns and not r.entry,
                 "장소_진입": r.entry,
+                "최근_실제도착": recent_location(r),
                 "이번_지문": lines,
                 "장면_단서": profile
                 if lines is original
@@ -677,6 +683,7 @@ class Director:
                         e.extra,
                         e.world,
                         e.cast,
+                        e.battle,
                         e.writing,
                         e.style_mode,
                         e.scene_art,
@@ -686,6 +693,7 @@ class Director:
                         e.timers,
                         e.end,
                         r.recent,
+                        recent_location(r),
                         r.note,
                         r.place,
                         available,
@@ -710,7 +718,7 @@ class Director:
                         e.model,
                         e.world,
                         "beat",
-                        PLAN_BEAT,
+                        PLAN_BEAT + "\n" + PERFORMANCE,
                         data,
                         BEAT,
                         1850,
@@ -752,6 +760,7 @@ class Director:
                     "회차",
                     "현재_장소",
                     "장소_진입",
+                    "최근_실제도착",
                     "첫_장면",
                     "이번_지문",
                     "장면_단서",
@@ -777,25 +786,40 @@ class Director:
                 {
                     "현재_주연": allowed,
                     "이번_장면의_진행": beat,
-                    "직전_연기": visible_previous(r),
+                    "직전_연기": history(visible_previous(r)),
                     "말투와_동작": voice,
                     "공개된_장소": [room.place for room in e.rooms if room.linked],
-                    "공개_기억": older[-room_left:] if room_left else "",
+                    "공개_기억": history(older[-room_left:]) if room_left else "",
                 }
             )
-        # 작가에게는 원고 전체 대신 수치 표기용으로 공개 허용된 자료만 전달한다.
+        profiles = performance_profiles(e.cast, allowed)
+        if profiles:
+            data["최신_연기원문"] = profiles
+            if len(profiles) == len(allowed):
+                data.pop("말투와_동작", None)
+        memory = battle_context(e, r, allowed)
+        if memory:
+            data["전투_이력"] = memory
         actor_stats = {
-            name: stats(e.cast[name]["info"])
-            for name in allowed
-            if not directed and stats(e.cast[name]["info"])
+            name: stats(text) for name, text in profiles.items() if stats(text)
         }
-        if hints := voice_hints(e.cast, allowed):
-            data["배역별_말투_단서"] = hints
         if actor_stats:
             data["배역별_기재수치"] = actor_stats
+        if profile["공격후보_행번호"] and (
+            len(profile["공격후보_행번호"]) > 1 or memory
+        ):
+            data["전술_판단"] = (
+                "합공 또는 교전 지속. 이전 반격을 반복하지 말고 사용 가능한 큰 기술의 조건·표적·대가부터 확인한다."
+            )
+        if techniques := tactics(profiles, memory, len(profile["공격후보_행번호"])):
+            data["주력기_검토순서"] = techniques
+            data["전술_판단"] = (
+                "합공 또는 교전 지속. 사거리·발동 조건·재사용·아군 위치가 맞는 주력기를 이번 반격에 골라 기술명과 실제 효과를 쓴다. 모두 불가능하면 다른 전술과 그 이유를 행동으로 보여 준다."
+            )
         focus = (
             "현재_주연이 비면 roles를 비운다. 화자가 셋 이상이면 마지막 행동까지 한 장면으로 묶는다. "
             "연속정체가 있으면 즉시 목적과 다음 사건을 행동으로 보여 준다. "
+            "장면_단서의 답할_행번호는 질문·제안·도움 요청이다. 실제 수신자에 맞게 반응하며 참가자간_행동을 주연에게 향한 것으로 오인하지 않는다. "
             "모든 장면을 배경으로 열지 않는다. 긴박한 첫 외침이나 대화로 시작하면 narration은 비우고 상황 변화는 해당 배역의 action에 배치한다. "
             "picture는 실제로 보이는 파편, 충돌, 폭발, 붕괴 등 순간의 효과를 우선하고 장소 전환에만 배경을 고른다."
         )
@@ -814,13 +838,15 @@ class Director:
             focus += (
                 " combat.actor는 공격받은 현재 주연의 이름. combat.impact에 첫 충돌과 연계 공격 전부의 방어·피격 결과를, "
                 "combat.counter에 즉시 실제로 날린 반격의 경로와 대상을 담는다. 두 항목은 각각 처음과 끝에 별도 메시지로 게시된다. "
-                "roles는 둘 사이의 대사와 연계 행동이며 중복시키지 않는다. 각 행동에 〔방어 · 힘 5〕 같은 확인된 수치를 덧붙인다. "
+                "roles는 둘 사이의 대사와 연계 행동이며 중복시키지 않는다. 각 행동에 〔반격 · 기술명 · 위력 수치 · 힘 수치〕 형식으로 주연 자신의 확인된 수치만 적는다. 상대 수치를 가져오지 않는다. "
                 "state는 반격이 기본. 무력화된 때만 반격불가, 공격 자체가 아니거나 다른 대상이면 대상아님과 빈 문자열을 쓴다."
             )
         system = (
             DIRECT
             + "\n"
             + STYLE_RULE
+            + "\n"
+            + PERFORMANCE
             + "\n직전_연기와 공개_기억은 사건의 연속성에만 사용한다. 과거 글의 조판을 모방하지 말고 이번 지문_양식을 적용한다.\n"
             + focus
             + (ROUTE_RULES if catalog else "")
@@ -890,6 +916,7 @@ class Director:
             original,
             closing=closing,
             safe=safe_fragment,
+            previous=r.recent,
         )
         if issue and profile["공격후보_행번호"] and not out.get("short_window"):
             out["progress"] = True
@@ -901,6 +928,7 @@ class Director:
             if route.get("forum") in {f.id for f in catalog.values()}:
                 move["target_forum"] = route["forum"]
         out = public_turn(e, r, out, allowed, lines, closing, directed)
+        out["answer_due"] = bool(profile["질문수"])
         if not clean(out["note"]) or not (
             clean(out["narration"])
             or any(
@@ -961,7 +989,11 @@ class Director:
             key: data[key]
             for key in (
                 "현재_장소",
-                "배역별_말투_단서",
+                "최근_실제도착",
+                "최신_연기원문",
+                "전투_이력",
+                "장면_단서",
+                "마감",
                 "말투와_동작",
                 "메시지별_줄수",
                 "지문_양식",
@@ -976,7 +1008,7 @@ class Director:
             model,
             "",
             "detail",
-            DETAIL_RULE + "\n" + STYLE_RULE,
+            DETAIL_RULE + "\n" + STYLE_RULE + "\n" + PERFORMANCE,
             context,
             DETAIL,
             budget,

@@ -21,7 +21,7 @@ from ai import URL, Notice, digest, obj
 from service import NO_PINGS
 
 from .billing import WalletNotice, wallet_call
-from .event_style import STYLE_RULE, layout, stage_line, take_order
+from .event_style import STYLE_RULE, direct_template, layout, stage_line, take_order
 from .providers import FREE_MODEL, FREE_MODELS, repair_npc
 from .rates import Cost, upper
 
@@ -311,6 +311,8 @@ class Scene:
             raise ValueError("refusal")
         data = json.loads(parts[0]["text"])
 
+        headings, direct_order = direct_template(self.setting) if self.style_mode == "직접" else ({}, "")
+
         def line(x, talk):
             if not isinstance(x, str) or not x.strip():
                 raise ValueError("empty line")
@@ -319,7 +321,7 @@ class Scene:
             x = re.sub(r"(?:https?://|www\.|discord\.gg/)\S+|<(?:@!?|@&|#)\d+>", "", x, flags=re.IGNORECASE)
             x = x.replace("@", "＠").replace("://", "∶//")
             x = x.encode("utf-16-le")[:2*self.limit].decode("utf-16-le", "ignore")
-            text = stage_line(x, speech=talk, mode=self.style_mode, indent=self.indent)
+            text = stage_line(x, speech=talk, mode=self.style_mode, indent=self.indent, template=headings.get(talk, ""))
             if not text:
                 raise ValueError("empty line")
             return text
@@ -340,7 +342,7 @@ class Scene:
                 moves = [x for x in moves if x.strip()]
             rows, last = [], None
             previous = self.recent[-1].get("답변","") if self.recent else ""
-            for talk, raw in layout(moves, words, order, previous=previous, npc=True, custom=self.style_mode=="직접"):
+            for talk, raw in layout(moves, words, direct_order or order, previous=previous, npc=True, custom=self.style_mode=="직접"):
                 if rows and talk != last:
                     rows.append("")
                 rows.append(line(raw, talk))

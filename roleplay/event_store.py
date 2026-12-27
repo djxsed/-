@@ -144,6 +144,7 @@ class Event:
     style_mode: str = "기본"
     indent: int = 1
     window_update: bool = False
+    battle: dict = field(default_factory=dict)
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)
@@ -581,11 +582,15 @@ class Archive:
     async def choices(self, prefix, completed):
         return await self.db.pool.fetch(
             """SELECT eid, state, left(body->>'title', 80) AS title
-               FROM academy_events.work_items WHERE guild=$1 AND starts_with(eid::text,$2)
+               FROM academy_events.work_items WHERE guild=$1 AND (starts_with(eid::text,$2)
+                OR strpos(lower(body->>'title'),lower($2))>0
+                OR EXISTS (SELECT 1 FROM jsonb_object_keys(body->'cast') n
+                           WHERE strpos(lower(n),lower($2))>0))
                AND (NOT $3::boolean OR state IN ('closed','rejected'))
-               ORDER BY (state NOT IN ('closed','rejected')) DESC, eid DESC LIMIT 25""",
+               ORDER BY (eid::text=$2) DESC, (state IN ('live','finishing','waiting')) DESC,
+                        (state NOT IN ('closed','rejected')) DESC, eid DESC LIMIT 25""",
             self.guild,
-            prefix,
+            prefix.strip().removeprefix("#").strip(),
             completed,
         )
 
@@ -595,13 +600,15 @@ class Archive:
                       ARRAY(SELECT jsonb_object_keys(r.body->'cast')) AS names
                FROM academy_events.work_items r
                WHERE r.guild=$1 AND ($2::text IS NULL OR r.state=$2)
-               AND ($3='' OR strpos(lower(r.body->>'title'),lower($3))>0
+               AND ($3='' OR r.eid::text=$3
+                       OR strpos(lower(regexp_replace(r.body->>'title','[[:space:]]','','g')),lower($3))>0
                        OR EXISTS (SELECT 1 FROM jsonb_object_keys(r.body->'cast') n
-                                  WHERE strpos(lower(n),lower($3))>0))
-               ORDER BY eid DESC LIMIT 9 OFFSET $4""",
+                                  WHERE strpos(lower(regexp_replace(n,'[[:space:]]','','g')),lower($3))>0))
+               ORDER BY (r.eid::text=$3) DESC, (state IN ('waiting','finishing','live')) DESC,
+                        eid DESC LIMIT 9 OFFSET $4""",
             self.guild,
             state,
-            query,
+            "".join(query.split()).removeprefix("#"),
             offset,
         )
 

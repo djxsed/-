@@ -8,6 +8,8 @@ import logging
 import random
 import re
 import secrets
+from contextlib import asynccontextmanager
+from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -43,11 +45,12 @@ from .event_discord import (
     link,
     report_text,
 )
+from .event_performance import battle_page, distinct_scene, remember_battle
 from .event_recovery import PAUSED, ensure_location, queue_relocation
 from .event_routes import auto_forum_name, key
-from .event_scene import staged
+from .event_scene import performance_profiles, staged
 from .event_store import Archive, Event, now
-from .event_style import format_parts, labeled_move, stage_line
+from .event_style import format_parts, has_sound, stage_line, take_order
 from .event_timing import (
     PREPARE_SECONDS,
     RESCAN,
@@ -123,7 +126,7 @@ def new_event(
         plot=draft_field(plot),
         composing=composing,
         panel=not composing,
-        cast=cast,
+        cast=deepcopy(cast),
         place=draft_field(place).replace("\n", " "),
         forum=forum or cfg["forum"],
         category=cfg.get("category") or 0,
@@ -171,9 +174,10 @@ def restart(e):
 def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
+    narration, roles = distinct_scene(out)
     intro = "\n".join(
         stage_line(line, mode=e.style_mode, indent=e.indent)
-        for line in clean(out["narration"]).splitlines()
+        for line in clean(take_order(narration)[1]).splitlines()
     )
     from .recruitment import public_place
 
@@ -183,31 +187,42 @@ def event_dialogue(e, r, out, final):
     )
     if intro or header:
         messages.append(["", "\n".join(filter(None, (header, intro)))])
-    sound = "효과음" not in intro and not any(
-        "효과음" in part["action"] for part in out["roles"]
+    sound = not has_sound(intro) and not any(
+        has_sound(part["action"] + "\n" + part["speech"]) for part in roles
+    )
+    profiles = performance_profiles(
+        e.cast, {p["name"] for p in roles if p["name"] in e.cast}
     )
     previous = r.recent
-    for part in out["roles"]:
+    for part in roles:
         name = part["name"]
         if name not in r.leads or name not in e.cast:
             continue
-        move = labeled_move(clean(part["action"]), e.cast[name].get("info", ""))
+        move = clean(part["action"])
         speech = clean(part["speech"])
         for body in format_parts(e, move, speech, previous=previous, sound=sound):
-            if chr(96) in body:
+            if has_sound(body):
                 sound = False
-            messages.append([name, body])
+            for page in pages(body, 1660):
+                rendered = battle_page(
+                    page,
+                    profiles.get(name, ""),
+                    part.get("kind", ""),
+                    out.get("combat_actor") == name,
+                    e.indent,
+                )
+                messages.append([name, rendered])
             previous = body
     extras = []
     for item in out["extras"]:
         name = plain(item["name"], 32)
-        body = clean(item["body"])
+        body = clean(take_order(item["body"])[1])
         if name and name not in e.cast and body:
             extras.append(f"**[{name}]** {body}")
     if extras:
         messages.append(["", "\n".join(extras)])
     slow = 0 if out["progress"] else r.slow + 1
-    clue = clean(out["clue"], 260)
+    clue = clean(take_order(out["clue"])[1], 260)
     if (
         not staged(e)
         and not final
@@ -291,6 +306,7 @@ class Engine:
         self.db = None
         self.loop_task = None
         self.jobs = {}
+        self.generating = {}
         self.wakes = {}
         self.signals = {}
         self.cast_hooks = {}
@@ -567,6 +583,34 @@ class Engine:
         log.warning("이벤트 Discord 429 · 해당 전송만 %d초 뒤 재개", delay)
         return now() + delay
 
+    @asynccontextmanager
+    async def edit_claim(self, eid):
+        """작성 중에는 기존 DB 처리권 안에서 편집한다. 생성기는 별도 복사본만 읽는다."""
+        slot = self.generating.get(eid)
+        if slot:
+            current, persist, lock, tasks = slot
+            async with lock:
+                if self.generating.get(eid) is slot:
+                    edited = deepcopy(current)
+
+                    async def commit():
+                        before = vars(current).copy()
+                        vars(current).update(vars(edited))
+                        try:
+                            await persist()
+                        except BaseException:
+                            vars(current).update(before)
+                            raise
+                        # 저장이 성공한 뒤에만 작성을 중단한다. 전송 작업은 포함하지 않는다.
+                        for task in tasks:
+                            task.cancel()
+                        self.track(current)
+
+                    yield edited, commit
+                    return
+        async with self.db.claim(eid) as claim:
+            yield claim
+
     async def run(self, eid):
         try:
             async with self.db.claim(eid) as (e, save):
@@ -679,7 +723,8 @@ class Engine:
                 await self.api.refresh_windows(e, save)
             if e.retry_routes:
                 await self.retry_moves(e, save)
-            await self.rounds(e, save)
+            if await self.rounds(e, save) is False:
+                return
             if all(r.done for r in e.rooms if r.linked):
                 e.deferred.clear()
                 e.retry_routes = False
@@ -733,6 +778,7 @@ class Engine:
         e.start = times[slot]
         e.end = e.start + duration
         e.closing = False
+        e.suspended_at = 0
         e.change("waiting")
         await save(summary=True)
         if e.recruitment:
@@ -753,6 +799,15 @@ class Engine:
                     SCENE_REV,
                     e.episode,
                     e.version,
+                    e.cast,
+                    e.plot,
+                    e.extra,
+                    e.world,
+                    e.writing,
+                    e.battle,
+                    r.recent,
+                    r.public_log,
+                    r.entry,
                     e.model,
                     e.model_locked,
                     e.freedom,
@@ -922,10 +977,29 @@ class Engine:
         todo = [r for r in due if not r.pending]
         # 같은 시점의 기억으로 각 장소를 독립 생성. 전송 순서와 주연 이동은 한 번만 확정한다.
         if todo:
-            results = await asyncio.gather(
-                *(self.prepare(e, r) for r in todo), return_exceptions=True
-            )
+            snapshot = deepcopy(e)
+            rooms = {room.thread: room for room in snapshot.rooms}
+            lock = asyncio.Lock()
+            tasks = [
+                asyncio.create_task(self.prepare(snapshot, rooms[r.thread]))
+                for r in todo
+            ]
+            self.generating[e.eid] = e, save, lock, tasks
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                async with lock:
+                    self.generating.pop(e.eid, None)
+            if snapshot.version != e.version:
+                # 같은 마감·접수 경계로 즉시 다시 검사한다. 취소를 무시한 늦은 응답도 버린다.
+                return False
             for r, out in zip(todo, results):
+                prepared = rooms[r.thread]
+                r.preview, r.cue, r.check_at = (
+                    prepared.preview,
+                    prepared.cue,
+                    prepared.check_at,
+                )
                 if out is None:
                     r.retry = 0
                     continue
@@ -1269,6 +1343,7 @@ class Engine:
             r.cursor = p.get("cursor", 0)
             if r.cursor and reactive(e, r):
                 r.check_at = now() + 3
+        remember_battle(e, p["messages"])
         r.note = p["note"]
         r.recent = recent_dialogue(p["messages"])
         r.public_log = (r.public_log + "\n" + r.recent).strip()[-5500:]
