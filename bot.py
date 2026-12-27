@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+import time
 
 import aiohttp
 import discord
@@ -12,6 +13,7 @@ from aiohttp import web
 from discord import app_commands
 
 from ai import AI, Notice
+from discord_traffic import DiscordTraffic
 from operations.runtime import Operations
 from roleplay.recruitment import reaction
 from roleplay.commands import Roleplay
@@ -115,7 +117,11 @@ class AcademyBot(discord.Client):
         intents = discord.Intents.none()
         intents.guilds = intents.guild_messages = intents.message_content = True
         intents.guild_reactions = True
-        super().__init__(intents=intents, allowed_mentions=NO_PINGS, max_messages=None)
+        self.traffic = DiscordTraffic(rp.db, service.cfg.guild)
+        super().__init__(
+            intents=intents, allowed_mentions=NO_PINGS, max_messages=None,
+            http_trace=self.traffic.trace,
+        )
         self.service = service
         self.server = discord.Object(id=service.cfg.guild)
         self.connected = False
@@ -155,9 +161,9 @@ class AcademyBot(discord.Client):
     async def setup_hook(self):
         await self.events.open()
         await self.ops.open()
-        await self.tree.sync(guild=self.server)
+        await self.traffic.sync(self)
         log.info(
-            "명령어 등록 완료 · 무료 %s · 지갑 %s · GPT %d종 · NPC 포럼 %d개",
+            "명령어 준비 완료 · 무료 %s · 지갑 %s · GPT %d종 · NPC 포럼 %d개",
             "켜짐" if self.rp.free else "꺼짐",
             "연결" if self.rp.db else "잠김",
             len(self.rp.clients) - int(bool(self.rp.free)),
@@ -165,6 +171,7 @@ class AcademyBot(discord.Client):
         )
 
     async def on_ready(self):
+        self.traffic.recovering = False
         self.connected = True
         self.events.ready()
         self.ops.ready()
@@ -371,8 +378,12 @@ def make_web(bot):
     async def live(_request):
         return web.Response(text="alive")
 
-    async def ready(_request):
+    async def ready(request):
         ok = bot.connected and bot.is_ready() and not bot.is_closed()
+        traffic = getattr(bot, "traffic", None)
+        if (not ok and request.path != "/readyz" and not bot.is_closed()
+                and traffic and (traffic.recovering or traffic.until > time.monotonic())):
+            return web.Response(status=200, text="discord-retry", headers={"Cache-Control": "no-store"})
         return web.Response(
             status=200 if ok else 503,
             text="ready" if ok else "offline",
@@ -382,6 +393,7 @@ def make_web(bot):
     app = web.Application()
     app.router.add_get("/", ready)
     app.router.add_get("/healthz", ready)
+    app.router.add_get("/readyz", ready)
     app.router.add_get("/livez", live)
     if getattr(bot, "rp", None) and bot.rp.pay:
         bot.rp.pay.mount(app)
@@ -406,7 +418,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                await bot.start(cfg.token)
+                await bot.traffic.start(bot, cfg.token)
             finally:
                 await bot.ops.close()
                 await bot.events.close()
