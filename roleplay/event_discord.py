@@ -280,7 +280,7 @@ def openverse_photo(item, tag):
     }
 
 
-async def search_photos(client, tag, query=""):
+async def search_photos(client, tag, query="", *, page=0):
     if tag not in PHOTOS:
         raise Notice("목록에서 사진 종류를 선택해 주세요.")
     data = await client.fetch(
@@ -290,6 +290,7 @@ async def search_photos(client, tag, query=""):
             "license": "cc0,pdm",
             "mature": "false",
             "page_size": 20,
+            **({"page": page} if page else {}),
         },
     )
     if not isinstance(data.get("results"), list):
@@ -298,6 +299,9 @@ async def search_photos(client, tag, query=""):
     for item in data["results"]:
         if row := openverse_photo(item, tag):
             found[row["url"]] = row
+    # 관리실 카드는 네 장만, 자동 연출은 안전 필터를 통과한 한 페이지 전체를 보관한다.
+    if page:
+        return list(found.values())
     return random.sample(list(found.values()), min(4, len(found)))
 
 

@@ -28,6 +28,7 @@ from .event_scene import (
     public_turn,
     safe_fragment,
     scene_brief,
+    scene_rhythm,
     select_leads,
     staged,
     visible_previous,
@@ -47,7 +48,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R6"
+SCENE_REV = "RP-R7"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -320,7 +321,7 @@ COMPRESS = obj(record=STR)
 DETAIL = obj(additions=many(obj(after=INT, action=STR, speech=STR)))
 DETAIL_RULE = """이미 완성한 한 턴에서 감정이 꺾이는 순간, 복합 공격의 여파, 말 사이의 반응 등 가장 압축된 한두 곳을 좀 더 길게 연기한다.
 after는 덧붙일 원본 메시지의 번호(1부터 시작)다. 그 배역의 직후, 다음 글 바로 전에 이어질 새 대사와 동작만 쓴다.
-원문을 다시 쓰거나 사건을 앞뒤로 반복하지 않는다. 앞에서 무너진 호흡이나 말버릇이 다음 선택을 어떻게 바꾸는지 구체적으로 표현한다.
+충돌·피격·방어·반격을 다시 요약하지 않는다. 하나의 질문에 대한 미처 못한 답, 지금의 선택으로 잃게 될 것, 드러나는 속내처럼 본문에 없는 내용만 더한다. 원문을 다시 쓰거나 사건을 앞뒤로 반복하지 않는다. 앞에서 무너진 호흡이나 말버릇이 다음 선택을 어떻게 바꾸는지 구체적으로 표현한다.
 이후 확정된 행동을 바꾸거나 추가 타격·결말·장소 이동·새 인물 등장·스탯 변경을 만들지 않는다. 참가자의 결과를 대신 정하지 않는다.
 필요 없으면 additions는 빈 목록이다. 번호나 설명을 본문에 쓰지 않는다."""
 TURN = obj(
@@ -637,6 +638,7 @@ class Director:
             {
                 "현재_장소": r.place,
                 "현재_주연": available,
+                "장면_호흡": scene_rhythm(r, original, profile, closing),
                 "직전_연기": history(r.recent),
                 "전투_이력": battle_context(e, r, available),
                 "직전_중심": r.focus,
@@ -679,6 +681,7 @@ class Director:
             signature = digest(
                 SCENE_REV,
                 str(r.turns),
+                data["장면_호흡"],
                 e.model,
                 str(closing),
                 json.dumps(
@@ -770,6 +773,7 @@ class Director:
                     "첫_장면",
                     "이번_지문",
                     "장면_단서",
+                    "장면_호흡",
                     "메시지별_줄수",
                     "지문_사진",
                     "지문_양식",
@@ -1011,7 +1015,10 @@ class Director:
                     )
                 )
             )
-            if multiple:
+            enough = sum(
+                len(p["action"]) + len(p["speech"]) for p in visible
+            ) >= 320 and any(p["speech"].strip() for p in visible)
+            if multiple and not enough:
                 try:
                     async with asyncio.timeout(22):
                         await self.expand(e, r, out, data, selected, budget)
@@ -1041,6 +1048,7 @@ class Director:
                 "최신_연기원문",
                 "전투_이력",
                 "장면_단서",
+                "장면_호흡",
                 "마감",
                 "말투와_동작",
                 "메시지별_줄수",

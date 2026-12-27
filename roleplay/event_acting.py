@@ -6,14 +6,14 @@ import re
 
 from .event_performance import distinct_scene
 from .event_scene import available_now, performance_profiles, safe_fragment
-from .event_style import DISABLED, MARKER, PAUSE, has_sound, take_order
+from .event_style import DISABLED, MARKER, PAUSE, has_sound, sound_only, take_order
 
 ACTOR_RULE = """중심 인물의 입으로 말하고 그 몸으로 움직여라. 한 턴을 관찰자 시점으로 요약하지 않는다.
-먼저 speech에 이 인물이 지금 참지 못한 말을 쓴다. action에는 그 말과 어긋나거나 그것을 증명하는 구체적인 행동을 쓴다. 통증은 '경련이 심해진다'를 반복하는 대신 쥐던 것을 떨어뜨리거나 싸우는 손을 바꾸는 등 다음 수를 바꾼다.
-기본 양식에서 결정적인 외침·기술명만 # 또는 ## 로, 낮게 내리꽂는 한마디는 ### **강조**로 쓴다. 소리가 나는 행동에는 〔효과음: 짧은 의성어〕를 독립 행으로 넣는다. 상황 보고와 화자별 요약을 앞뒤에 붙이지 않는다.
+먼저 speech에 지금 건넨 말에 대한 자기 입장을 쓴다. 일상에서는 취향과 이해관계가 묻어나는 짧은 이야기를 건넨다. action에는 그 말과 어긋나거나 그것을 증명하는 구체적인 행동을 쓴다. 통증은 '경련이 심해진다'를 반복하는 대신 쥐던 것을 떨어뜨리거나 싸우는 손을 바꾸는 등 다음 수를 바꾼다.
+기본 양식에서는 평상시 제목 없이 대화한다. 결정적인 외침·기술 선언 한 줄만 # 또는 ## 로 강조할 수 있다. 소리가 나는 행동에는 〔효과음: 짧은 의성어〕를 독립 행으로 넣는다. 상황 보고와 화자별 요약을 앞뒤에 붙이지 않는다.
 호흡의 예시. 성격과 상황에 맞춰 다른 말로 새로 쓴다.
 • 허세가 깨진 결투. speech는 '## 하, 하하…!\\n**봤지? 이게 내가 왼손을 아껴 둔 이유야!**', action은 '〔순서:행대행대〕〔효과음: 짜각—!〕오른손에서 부러진 손잡이가 툭, 떨어진다.\\n왼손이 부러진 날을 낚아채 그대로 빈틈을 찌른다.'
-• 말수가 적은 인물. speech는 '…내가 남는다.\\n### **너까지 잃을 순 없어.**', action은 '〔순서:대행대〕등 뒤의 빗장을 손수 걸어 잠근다.'
+• 일상 대화. speech는 '난 끝자리.\\n별 이유 없어. 여기서만 주방장이 면 뽑는 게 보이거든.', action은 '〔순서:대행대〕제 옆 의자도 발끝으로 쓱 빼둔다.'
 싸움·변신·도주·고백의 박자를 똑같이 맞추지 않는다. 참가자가 시도한 것만 받아 주고, 그 사람의 다음 대사·피해·행동을 창작하지 않는다."""
 
 _SILENT = re.compile(
@@ -56,21 +56,9 @@ def can_speak(e, name, action):
     )
 
 
-def _only_noise(row):
-    clean = re.sub(r"^(?:-#|#{1,3})\s+", "", row.strip()).strip('“”"*_ ')
-    return has_sound(clean) and (
-        clean.startswith(("〔효과음", chr(96)))
-        or bool(
-            re.fullmatch(
-                r"[가-힣]{1,9}[!！~.…—\-]+(?:\s+[가-힣]{1,9}[!！~.…—\-]+)*", clean
-            )
-        )
-    )
-
-
 def _has_voice(speech):
     return any(
-        row.strip(' "#“”*_　') and not _only_noise(row)
+        row.strip(' "#“”*_　') and not sound_only(row)
         for row in take_order(speech)[1].splitlines()
     )
 
@@ -91,7 +79,7 @@ def needs_voice(e, out, eligible):
     action = "\n".join(p["action"] for p in parts) or out["narration"]
     if any(
         _QUOTES.fullmatch(row.strip().removeprefix("-# ").strip())
-        and not _only_noise(row)
+        and not sound_only(row)
         for row in action.splitlines()
     ):
         return False
@@ -116,7 +104,7 @@ def _spoken_lines(action, speech):
     if (
         speech
         and not _has_voice(speech)
-        and any(_only_noise(x) for x in speech.splitlines())
+        and any(sound_only(x) for x in speech.splitlines())
     ):
         action = take_order(speech)[1] + "\n" + action
         speech = ""
@@ -125,7 +113,7 @@ def _spoken_lines(action, speech):
         if not row:
             continue
         content = row.removeprefix("-# ").strip()
-        if _QUOTES.fullmatch(content) and not _only_noise(content):
+        if _QUOTES.fullmatch(content) and not sound_only(content):
             if content.strip('“”"*_ ') not in speech:
                 words.append(content)
                 timing.append("대")
@@ -269,7 +257,7 @@ def _reaction(info, body, prev, turns, combat):
 
 def actor_script(e, r, out, clue=""):
     """모든 공개 묘사를 같은 장소의 허용된 인물 지문에 넣는다. Discord용 화자 이름은 등록명만 쓴다."""
-    narration, parts = distinct_scene(out)
+    narration, parts = distinct_scene(out, r.recent)
     local = available_now(e, r)
     parts = [p for p in parts if p["name"] in local]
     if not local:

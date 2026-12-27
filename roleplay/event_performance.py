@@ -106,22 +106,58 @@ def _overlap(key, previous):
             r"\d+|않|못|없|아니|왼|오른|다시|두번째", other
         ):
             continue
-        if SequenceMatcher(None, key, other, autojunk=False).ratio() >= 0.83:
+        matcher = SequenceMatcher(None, key, other, autojunk=False)
+        if matcher.ratio() >= 0.83:
+            return True
+        # 긴 피격 문장 앞에 무기나 주어만 덧붙여 반복하는 경우. 문장 끝에 새 행동이 붙었다면 살린다.
+        common = matcher.find_longest_match()
+        if (
+            common.size >= 14
+            and common.size >= 0.71 * min(len(key), len(other))
+            and len(key) - common.a - common.size <= 3
+            and len(other) - common.b - common.size <= 3
+        ):
             return True
     return False
 
 
-def _distinct(text, seen, name=""):
+def _previous_actions(recent, names):
+    """직전 메시지에서 실제로 공개된 같은 화자의 행동만 모은다."""
+    result = {}
+    speaker = ""
+    names = sorted(set(names), key=len, reverse=True)
+    for row in recent.splitlines():
+        for name in names:
+            if name and row.startswith(name + " "):
+                speaker = name
+                row = row[len(name) :].strip()
+                break
+        if not speaker or not row.strip().startswith("-# "):
+            continue
+        for sentence in re.split(r"(?<=[.?!。])\s+", row.strip()[3:]):
+            key = _key(sentence)
+            if len(key) >= 17:
+                result.setdefault(speaker, set()).add(key)
+    return result
+
+
+def _distinct(text, seen, name="", previous=()):
     order, body = take_order(text)
     keep = []
     for line in body.splitlines():
         parts = []
         for sentence in re.split(r'(?<=[.?!。])\s+(?![^“"]*”)', line.strip()):
+            sentence = re.sub(
+                r"^(?:이 이|그 그)(?=를 |가 |는 )", lambda m: m[0][-1], sentence
+            )
             key = _key(sentence)
-            if name and key.startswith(name):
-                key = key[len(name) :]
+            if key in previous and not MARKER.search(sentence):
+                continue
+            if name and key.startswith(_key(name)):
+                key = key[len(_key(name)) :]
                 key = re.sub(r"^[는은이가의]", "", key)
-            key = re.sub(r"^(그는|그녀는)", "", key)
+            key = re.sub(r"^(그는|그녀는)|(?<=[며고])그(?:녀)?는", "", key)
+            key = re.sub(r"(?:졌다|진다)$", "지다", key)
             key = re.sub(r"(?:했다|한다|하였다)$", "하다", key)
             key = re.sub(r"(?:접힌다|접혔다)$", "접히다", key)
             key = re.sub(r"(?:쏜다|쐈다|발사하다)$", "발사", key)
@@ -137,10 +173,11 @@ def _distinct(text, seen, name=""):
     return (f"〔순서:{order}〕" if order and keep else "") + "\n".join(keep)
 
 
-def distinct_scene(out):
+def distinct_scene(out, recent=""):
     """배역이 한 말을 같은 배역의 행동·보강 지문과 배경에서 다시 말하지 않는다."""
     roles = [dict(p) for p in out["roles"]]
     quotes, actions = {}, {}
+    previous = _previous_actions(recent, [p["name"] for p in roles])
     for part in roles:
         if out.get("answer_due"):
             # 답이 함께 있으면 단순 복창형 반문만 제거한다. 답 없이 대사를 통째로 없애지 않는다.
@@ -167,15 +204,24 @@ def distinct_scene(out):
             for line in part["action"].splitlines()
             if _key(line) not in quotes[name]
         )
-        part["action"] = _distinct(action, actions.setdefault(name, []), name)
+        part["action"] = _distinct(
+            action, actions.setdefault(name, []), name, previous.get(name, ())
+        )
     roles = [
         part
         for part in roles
         if part["speech"].strip()
-        or MARKER.sub("", take_order(part["action"])[1]).strip()
+        or re.sub(
+            r"〔효과음[^〕]*〕", "", MARKER.sub("", take_order(part["action"])[1])
+        ).strip()
+        or len(roles) == 1
     ]
     all_text = [a for values in (*actions.values(), *quotes.values()) for a in values]
-    intro = _distinct(out["narration"], all_text)
+    intro = _distinct(
+        out["narration"],
+        all_text,
+        previous={row for lines in previous.values() for row in lines},
+    )
     return (
         (intro, roles) if intro.strip() or roles else (out["narration"], out["roles"])
     )

@@ -9,6 +9,7 @@ from difflib import SequenceMatcher
 ATTACK = re.compile(
     r"(?:참격|검격|연격|일섬|베기|난타|타격|일격|연타|검기|공격)(?:을|를)?\s*(?:시도|가하|가한|날[리린]|퍼붓|쏟|이어|잇는|잇고|내리|휘두|꽂|뻗|발동|전개|시전|쏘|쏜)|"
     r"(?:향해|노리며|에게|한테).{0,28}(?:참격|검격|연격|연타|베기|난타)\s*$|"
+    r"(?:참격|검격|검기|화살|주먹|칼날|불길|일격|화염).{0,35}(?:강타|가르려|베려|향해.{0,10}(?:나아|쇄도|쏟아|날아|뻗)|덮친|내리꽂|강습|가른다)|"
     r"찌르려|찌르기|절단(?:시|한|하)|내리꽂|내려찍|쳐내려|쏘려|베려|"
     r"(?:킥|펀치|어퍼컷|발차기|몸통박치기)(?:\s*$|[을를]?\s*(?:날|가|시|때|먹|꽂|해|한|하))|"
     r"후려(?:치|친|차|찬)|찌른|찌르며|찔러|내리(?:치|친|꽂)|내려찍|찍어누르|"
@@ -83,6 +84,14 @@ def signals(lines, leads=()):
             )
             for row in lines
         ),
+        "개인질문_행번호": [
+            i
+            for i, row in enumerate(lines, 1)
+            if re.search(
+                r"후회|왜 |어째서|누구를 위해|무엇을 위해|원하는 게|무슨 목적|너는 뭐|넌 뭐|좋아하|어떤 마음|이유가",
+                row["지문"],
+            )
+        ],
         "답할_행번호": [
             i
             for i, row in enumerate(lines, 1)
@@ -145,14 +154,15 @@ STYLE_RULE = """한국어 실시간 극본이다. 인물마다 평소 호칭·�
 기본·자동 양식에서는 사건의 원인부터 시작한다. 급한 경고·명령·웃음은 대사가 먼저, 기습은 충격음이 먼저, 말이 끊기면 그 사이에 행동을 끼운다.
 한 메시지 안에서 말과 행동을 교차할 수 있다. 행동 첫머리에 〔순서:대행대행〕처럼 표기한다. 대=대사 묶음, 행=행동 묶음이다.
 대행, 행대행, 대행대, 대행대행 등 필요한 순서만 쓴다. 대사와 행동은 각각 해당 칸에 등장 순서대로 줄바꿈해 넣고 같은 종류를 두 번 배치할 때는 두 줄 이상 쓴다.
-직전 장면과 똑같은 시작·마무리가 반복되면 다른 호흡을 택한다. 한 배역의 대사를 2~3개의 짧은 호흡으로 나눌 수 있다. 한 턴을 무언의 해설로 끝내지 않는다. 효과음 앞에서 줄을 바꾼다.
+줄 수는 목표다. 분량을 채우는 복창이나 어색한 절단을 피하고, 한두 줄 차이가 나도 같은 호흡은 함께 둔다. 직전 장면과 똑같은 시작·마무리가 반복되면 다른 호흡을 택한다. 한 배역의 대사를 2~3개의 짧은 호흡으로 나눌 수 있다. 한 턴을 무언의 해설로 끝내지 않는다. 효과음 앞에서 줄을 바꾼다.
 기본은 시스템이 행동 묘사에만 -# 을 붙인다. 대사와 효과음·기술 선언은 별도 줄에 두고 대사에 -# 을 쓰지 않는다. 속삭임은 *기울임*, 외침과 기술 선언은 ## , 절정의 한 줄은 # 을 맨 앞에 붙인다.
+일상 대화·가벼운 감탄·설명에 제목을 달지 않는다. 감정이 터지거나 전황을 바꾸는 선언이 있을 때만 큰 글씨 한 줄을 고른다. 같은 줄 맨 앞에 서식 하나만 둔다. 대사는 인라인 코드로 감싸지 않는다.
+상대가 건넨 구체적 말이나 시도에 답하면서 내가 원하거나 숨기고 싶은 것, 취향, 두려움, 양보할 수 없는 이유 중 지금 관련된 하나를 드러낸다. 조용한 식사에선 좋아하는 맛과 이유로 내가 먼저 주문하듯, 전투에서도 그 이유가 표적·기술·희생을 바꾸게 한다. 상대가 바로 받아칠 제안·행동·빈틈을 남긴다. 설정에 없는 과거 사건은 만들지 않는다.
 실제 소리가 나는 큰 충돌·붕괴·변신은 재질에 맞는 독립된 〔효과음: 카가각—!〕과 물리적 여파를 보여 준다. 기술명과 수치는 확인된 것만 〔기술명 · 위력 6〕처럼 쓴다.
 자동은 장면에 따라 인용문·본문·제목을 직접 섞는다. 직접 양식에서는 사용자가 지정한 서식과 순서를 우선하며 순서 표지를 쓰지 않는다. 예시 복사, 링크, 이미지 번호, 코드 블록 금지."""
 
-_PREFIX = re.compile(r"^(#{1,3}|-#|>)\s+")
 _SOUND = re.compile(
-    r"^(?:쐐|쇄액|휘익|터엉|달그락|쿠르르|콰|쾅|쿵|쿠웅|탕|퍽|치직|치지|지직|쨍|파직|펑|쾌|카앙|철컥|카가|퍼억|퍽|빠각|콰직|우지|파앙|휙|슉|슈욱|끼익|탁|쿨럭|두근|바삭|쨍그랑)[가-힣!！.…~—\-]{0,14}[!！…—\-]$"
+    r"^(?:화아|촤아|찌걱|터덕|챙|짜각|파지직|파지지|콰직|쿵|쿵쾅|쩌엉|찰칵|철컹|쐐|쇄액|휘익|터엉|달그락|쿠르르|콰|쾅|쿵|쿠웅|탕|퍽|치직|치지|지직|쨍|파직|펑|쾌|카앙|철컥|카가|퍼억|퍽|빠각|콰직|우지|파앙|휙|슉|슈욱|끼익|탁|쿨럭|두근|바삭|쨍그랑)[가-힣!！.…~—\-]{0,14}[!！…—\-]$"
 )
 _TICK = chr(96)
 
@@ -276,13 +286,10 @@ def layout(moves, words, order="", *, previous="", npc=False, custom=False):
 def has_sound(text):
     text = MARKER.sub("", text)
     return bool(
-        _NOISE.search(text)
+        any(sound_only(row) for row in text.splitlines())
+        or _NOISE.search(text)
         or re.search(
             r"(?:쐐애*액|쇄액|콰아*앙|쾅|카가+각|빠각|퍼억|쿠웅|파지직|쨍그랑|휘익|우지끈|카앙|퍽|쿵)[!！…—\-]",
-            text,
-        )
-        or re.search(
-            r"[\x60ˋ](?![^\x60ˋ\n]*(?:위력|스탯|힘 |속도 ))[^\x60ˋ\n]{1,26}[!！…—\-][\x60ˋ]",
             text,
         )
     )
@@ -308,34 +315,74 @@ def direct_template(writing):
     return labels, "".join(order)
 
 
-def stage_line(text, *, speech=False, mode="기본", indent=1, template=""):
-    # 제목·작은 글씨 표시는 반드시 첫 열에 둔다. 일반 공백은 디스코드가 잘라낸다.
-    pad = "\u3000" * indent
-    text = _ORDER.sub("", text).strip().replace("ˋ", _TICK)
-    text = re.sub(r"^(-?)\\?[＃#]", r"\1#", text)
-    if speech and re.match(r'^[“"](?:#{1,3}|-#|>)\s', text):
-        text = text.strip('"“”')
-    if mode != "직접" and not speech and QUOTED.fullmatch(text):
-        speech = True
-    text = re.sub(_TICK + r"{2,}", "", text).strip()
-    if not text:
-        return ""
+# 모델이 따옴표, 강조, 인라인 코드 안쪽에 다시 제목을 쓰기도 한다.
+_NESTED = re.compile(
+    r'^([*~_"“「\x60]*\s*)(?:\\?(-?\#(?:\\?\#){0,2}|>))(?=\s|[#＃]|-#|[“"*_\x60])\s*'
+)
+_LOUD = re.compile(
+    r"비켜|피해|도망|멈춰|안 돼|살려|위험|덤벼|죽어|소리쳐|외친|절규|울부짖|고함|흐아|으아|꺄하|아하하|[!！]{2,}|FORM CHANGE|해방|변신|필살",
+    re.IGNORECASE,
+)
+_CLASH = re.compile(
+    r"발동|시전|참격|검격|검.{0,12}(?:휘둘|막아|쳐내|내리)|베어|돌진|폭발|번개|충돌|부딪|발사|기절|휘둘|내리찍|무너|변신|해방|포효|외친|고함|비명|오열|울부짖|절규|울음을 터뜨|경악|격분|웃음을 터뜨|힘\s*\d|위력\s*\d"
+)
+
+
+def split_heading(text):
+    text = text.strip().replace("ˋ", _TICK).replace("＃", "#")
     heading = ""
-    if match := _PREFIX.match(text):
-        heading, text = match[1] + " ", text[match.end() :].strip()
-    if heading == "-# " and speech and (inner := _PREFIX.match(text)):
-        heading, text = inner[1] + " ", text[inner.end() :].strip()
-    if text.startswith(_TICK) and text.endswith(_TICK) and text.count(_TICK) == 2:
-        return pad + text
-    text = text.replace(_TICK, "")
+    while match := _NESTED.match(text):
+        token = match[2].replace("\\", "")
+        if not heading or heading == "-#":
+            heading = token
+        text = (match[1].strip() + text[match.end() :]).strip()
+    return heading, text
+
+
+def sound_only(row):
+    _, raw = split_heading(row)
+    clean = raw.strip('“”"「」*_~\x60 ')
+    if _NOISE.fullmatch(clean):
+        return True
+    return bool(clean and all(_SOUND.fullmatch(word) for word in clean.split()))
+
+
+def stage_line(
+    text, *, speech=False, mode="기본", indent=1, template="", intense=False
+):
+    pad = "\u3000" * indent
+    text = _ORDER.sub("", text).strip()
+    text = re.sub(r"[\x60ˋ]{2,}", "", text)
+    token, text = split_heading(text)
     if not text:
         return ""
+    heading = token + " " if token else ""
+    if mode != "직접" and (QUOTED.fullmatch(text) or re.match(r'^[*_]+["“]', text)):
+        speech = True
+    if sound_only(text):
+        raw = text.strip('“”"「」*_~\x60 ')
+        if _NOISE.fullmatch(raw):
+            raw = re.sub(r"^효과음\s*[:：·]?\s*", "", raw[1:-1]).strip()
+            raw = split_heading(raw)[1].strip('“”"*_~\x60 ')
+        return pad + _TICK + raw + _TICK if raw else ""
+    if (
+        text.startswith(_TICK)
+        and text.endswith(_TICK)
+        and text.count(_TICK) == 2
+        and (mode == "직접" or STAT.search(text))
+    ):
+        return pad + text
+    text = text.replace(_TICK, "").strip()
+    if not text:
+        return ""
+    if mode != "직접" and token.startswith("#") and not (intense or _LOUD.search(text)):
+        heading = ""
+    if mode != "직접" and token.startswith("#") and not speech and _LOUD.search(text):
+        speech = True
     if text.startswith("〔") and text.endswith("〕"):
         inner = re.sub(r"^효과음\s*[:：·]?\s*", "", text[1:-1]).strip()
         if inner and (inner != text[1:-1] or STAT.search(inner)):
             return pad + _TICK + inner + _TICK
-    if _SOUND.fullmatch(text.strip("*")):
-        return pad + _TICK + text.strip("*") + _TICK
     if mode == "직접":
         heading = (template + " ") if template else heading
         return heading + text if heading else pad + text
@@ -345,7 +392,7 @@ def stage_line(text, *, speech=False, mode="기본", indent=1, template=""):
         text = text.strip(' "“”')
         if not text:
             return ""
-        if not heading and len(text) < 75:
+        if not heading and len(text) < 75 and (intense or _LOUD.search(text)):
             if re.search(r"[!！]{3,}$", text) or re.match(
                 r"^(?:으아아|흐아아|꺄하하).*[!！]$", text
             ):
@@ -409,11 +456,14 @@ def format_parts(e, move, speech, *, previous="", sound=True, impact_sound=""):
                     moves[0] = marker + "\n" + moves[0]
                 elif words:
                     moves.append(marker)
+    intense = bool(impact_sound or _CLASH.search(move))
     limits = {False: e.action_lines, True: e.speech_lines}
     counts = {False: 0, True: 0}
     blocks, rows = [], []
     last = None
-    for talk, raw in layout(moves, words, order, previous=previous, custom=custom):
+    entries = layout(moves, words, order, previous=previous, custom=custom)
+    prior = ""
+    for i, (talk, raw) in enumerate(entries):
         line = "\n".join(
             filter(
                 None,
@@ -424,6 +474,7 @@ def format_parts(e, move, speech, *, previous="", sound=True, impact_sound=""):
                         mode=e.style_mode,
                         indent=e.indent,
                         template=template.get(talk, ""),
+                        intense=intense,
                     )
                     for x in raw.splitlines()
                 ),
@@ -431,7 +482,34 @@ def format_parts(e, move, speech, *, previous="", sound=True, impact_sound=""):
         )
         if not line:
             continue
-        if limits[talk] and counts[talk] >= limits[talk]:
+        # 효과음·수치 행이 본문을 밀어내지 않게 한다. 인접 대구나 한 문장의 꼬리는 한 줄까지 함께 둔다.
+        attachment = not custom and (
+            sound_only(raw) or bool(MARKER.fullmatch(raw.strip()))
+        )
+        limit = limits[talk]
+        connected = (
+            not custom
+            and last == talk
+            and (
+                re.search(r"(?:[,，…—-]|며|고|지만|는데|다가|채로)[“”\"*_]*$", prior)
+                or re.match(
+                    r"^(?:그러나|그런데|그 순간|그래서|때문에|그러니|그대로|다만|하지만|대신|그러자|결국)\s",
+                    raw,
+                )
+                or (
+                    i + 1 == len(entries)
+                    and len(raw) < 52
+                    and re.search(r"[.!?。！？][”\"*_]*$", raw)
+                )
+            )
+        )
+        if (
+            limit
+            and counts[talk] >= limit
+            and not attachment
+            and not sound_only(prior)
+            and not (connected and counts[talk] == limit)
+        ):
             blocks.append("\n".join(rows))
             rows, counts, last = [], {False: 0, True: 0}, None
         if rows and (
@@ -447,11 +525,28 @@ def format_parts(e, move, speech, *, previous="", sound=True, impact_sound=""):
         ):
             rows.append("")
         rows.append(line)
-        counts[talk] += 1
-        last = talk
+        if not attachment:
+            counts[talk] += 1
+        last, prior = talk, raw
     if rows:
         blocks.append("\n".join(rows))
     return blocks
+
+
+_FAILED_COUNTER = re.compile(
+    r"(?:잡히지 않|잡지 못|못 잡|휘두르지 못|반격.{0,8}(?:못|불가)|힘이 풀|움직일 수 없|들어 올리려.{0,22}(?:떨|휘청|실패)|놓쳐 버|놓친다|준비한다|시작한다|멈춘다|대기한다|요동친다|주저앉는다|떨릴 뿐|기다린다|버티고 있다|반격할 수 없다)"
+)
+
+
+def failed_counter(text):
+    text = MARKER.sub("", take_order(text)[1]).strip()
+    if not text:
+        return True
+    last = PAUSE.split(text)[-1]
+    return bool(
+        _FAILED_COUNTER.search(last)
+        and not (is_attack(last) or COUNTER.search(last) and "못" not in last)
+    )
 
 
 def quality_issue(out, previous, profile):
@@ -465,7 +560,9 @@ def quality_issue(out, previous, profile):
         counter = combat.get("counter", "").strip()
         impact = combat.get("impact", "").strip()
         if not DISABLED.search(acted + impact):
-            if not (counter or is_attack(acted) or COUNTER.search(acted)):
+            if not (
+                not failed_counter(counter) or is_attack(acted) or COUNTER.search(acted)
+            ):
                 return "공격의 충돌 결과와 같은 턴의 실제 반격이 빠졌다."
             if not impact and not DEFLECT.search(acted):
                 return "선행 공격에 대한 방어나 피격 묘사가 빠졌다."
@@ -475,6 +572,16 @@ def quality_issue(out, previous, profile):
                 return "합공의 순서와 사각에서 이어진 공격까지 한 장면에서 처리한다."
     if profile.get("답할_행번호") and not said and STILL.search(acted) and not combat:
         return "이번 지문의 질문·제안·구조 요청을 행동이나 직접적인 답변으로 해결하고 구체적인 다음 선택을 남긴다."
+    if (
+        profile.get("개인질문_행번호")
+        and said
+        and re.search("세상|세계|필연|운명|알 바|무슨 상관|네가 먼저", said)
+        and not re.search(
+            "나는|난 |나도|나에겐|내가|내겐|내 |저는|제가|우리|잃|지키|살리|구하|위해|때문|싶어|약속|좋아하",
+            said,
+        )
+    ):
+        return "상대가 이유를 물었다. 추상적인 구호로 넘기지 말고 내 결정·취향·대가 중 하나로 답한다. 그 답이 바꾸는 행동을 지금 실행한다."
     if profile["질문수"] and said:
         plain = re.sub(r'["“”*#\s]+$', "", said)
         if (
@@ -575,10 +682,7 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
                     "\n방어가 끊긴 자리로, 방금 그 공격이 한 번 더 파고들 틈이 열린다."
                 )
         return
-    if counter and not re.search(
-        r"(?:준비한다|시작한다|멈춘다|대기한다|반격할 수 없다)[.!…]?$",
-        MARKER.sub("", counter).strip(),
-    ):
+    if counter and not failed_counter(counter):
         if counter not in action:
             roles.append(
                 {"name": name, "action": counter, "speech": "", "kind": "반격"}
@@ -587,6 +691,22 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
     if COUNTER.search(action) or is_attack(action):
         return
     if closing or out.get("finished"):
+        return
+    if (
+        counter
+        and failed_counter(counter)
+        and re.search("잡히지 않|못|경련|휘청|무너|쓰러|꺾|놓친|놓쳐", counter + impact)
+    ):
+        out["short_window"] = True
+        last_part = next((p for p in reversed(roles) if p["name"] == name), None)
+        if last_part and not re.search(
+            "약점|빈틈|틈이|빈다|노출|틈을", action + impact
+        ):
+            last_part["action"] += "\n" + (
+                "검을 쥔 손이 미끄러진다. 칼날이 돌아오기 전에 손목을 노릴 틈이 열린다."
+                if re.search("검을|검날|검끝|칼날", counter + impact)
+                else "버티던 힘이 풀린 순간, 방어가 늦은 쪽이 무방비로 열린다."
+            )
         return
     if not impact and not DEFLECT.search(action):
         # 표적이 불확실하면 강제 전투를 만들지 않는다.
@@ -608,10 +728,12 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
             detail = "방금 충격이 파고든 쪽만큼은 방어가 뒤늦게 따라붙는다. 같은 선을 노릴 틈이 한 번 더 열린다."
             roles.append({"name": name, "action": detail, "speech": "", "kind": "방어"})
         return
-    if not re.search("검|낫|칼|팔|주먹|킥|발차기|펀치|무릎|손톱|어퍼컷|몸통", last):
+    if not re.search(
+        "검|낫|칼|참격|검격|팔|주먹|킥|발차기|펀치|무릎|손톱|어퍼컷|몸통", last
+    ):
         out["short_window"] = True
         return
-    if re.search("낫|검|칼", last):
+    if re.search("낫|검|칼|참격", last):
         follow = (
             "날이 지나간 안쪽으로 몸을 접어 들어가 무기를 쥔 손목을 아래에서 쳐올린다."
         )

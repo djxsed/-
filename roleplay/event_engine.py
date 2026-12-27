@@ -49,7 +49,7 @@ from .event_discord import (
 from .event_performance import battle_page, remember_battle
 from .event_recovery import PAUSED, ensure_location, queue_relocation
 from .event_routes import auto_forum_name, key
-from .event_scene import performance_profiles, staged
+from .event_scene import major_beat, performance_profiles, staged
 from .event_store import Archive, Event, now
 from .event_style import format_parts, has_sound, take_order
 from .event_timing import (
@@ -155,6 +155,7 @@ def restart(e):
     e.guests.clear()
     e.public_text = ""
     for r in e.rooms:
+        r.last_twist = -10
         r.after = r.turns = r.retry = r.failures = r.idle = r.slow = r.deadline = 0
         # 전원 이동이 끝난 이전 장소에 다음 화를 다시 열지 않는다.
         r.done = bool(not r.leads and any(x.leads for x in e.rooms if x.linked))
@@ -226,6 +227,18 @@ def event_dialogue(e, r, out, final):
                 )
                 messages.append([name, rendered])
             previous = body
+    # 같은 동작의 여파에 '위력 미상 · 스탯 미상'을 여러 번 붙이지 않는다.
+    measured = {
+        name for name, text in messages if re.search(r"[\x60][^\x60\n]*위력 \d", text)
+    }
+    for message in messages:
+        name, text = message
+        if name in measured:
+            message[1] = re.sub(
+                r"\n\s*[\x60][^\x60\n]*위력 (?:미상|—) · 스탯 미상[\x60]$", "", text
+            )
+        elif "스탯 미상" in text:
+            measured.add(name)
     note = out["note"]
     if not out["roles"] and roles:
         # 해설에서 버린 문장·다른 인물의 행동이 다음 턴의 확정 사실로 살아나지 않게 한다.
@@ -806,6 +819,7 @@ class Engine:
                     e.battle,
                     r.recent,
                     r.public_log,
+                    r.last_twist,
                     r.entry,
                     e.model,
                     e.model_locked,
@@ -1308,6 +1322,8 @@ class Engine:
             p["branches"].pop(0)
             await save()
         e.guests = list(dict.fromkeys([*e.guests, *p.get("guests", [])]))
+        if major_beat(e, r, p["messages"]):
+            r.last_twist = r.turns + 1
         e.performed = list(
             dict.fromkeys([*e.performed, *(n for n, _ in p["messages"] if n)])
         )

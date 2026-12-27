@@ -60,6 +60,7 @@ class Room:
     instant: bool = False
     preview: dict = field(default_factory=dict)
     alternative: bool = False
+    last_twist: int = -10  # 실제 발행 완료한 장면 기준
 
 
 @dataclass
@@ -145,6 +146,9 @@ class Event:
     indent: int = 1
     window_update: bool = False
     battle: dict = field(default_factory=dict)
+    image_history: list[str] = field(
+        default_factory=list
+    )  # 이벤트 모든 장소에서 공유하는 사진 식별값
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)

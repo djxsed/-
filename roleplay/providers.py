@@ -252,7 +252,8 @@ def repair_npc(data, schema):
                 else []
             )
             visible.extend(rows)
-            out[name][key] = rows + [""] * (limit - len(rows))
+            minimum = spec["properties"][key].get("minItems", limit)
+            out[name][key] = rows + [""] * max(0, minimum - len(rows))
     if not visible:
         raise ValueError("empty npc_scene")
     note = data.get("note")

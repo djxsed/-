@@ -10,6 +10,7 @@ import random
 import re
 import time
 from typing import Literal
+from urllib.parse import urlsplit
 
 import aiohttp
 import discord
@@ -173,6 +174,20 @@ def picture_option(value, photos):
     )
 
 
+def image_key(photo):
+    """동일 파일의 만료 서명·크기·등록 번호 차이는 무시한다. 주소 자체는 진행 기록에 저장하지 않는다."""
+    url = urlsplit(photo["url"])
+    host = (url.hostname or "").lower()
+    if host == "media.discordapp.net":
+        host = "cdn.discordapp.com"
+    return digest(host, url.path.rstrip("/"))[:24]
+
+
+def remember_image(history, photo):
+    history.append(image_key(photo))
+    del history[:-256]
+
+
 class Pictures:
     def __init__(self, events):
         self.events = events
@@ -181,6 +196,7 @@ class Pictures:
         self.cache = {}
         self.source_ids = {}
         self.recent_images = {}
+        self.pages = {}
         self.shown_places = {}
         self.lock = asyncio.Lock()
         self.last = ""
@@ -216,11 +232,14 @@ class Pictures:
             and turn % self.cfg["every"] == 0
         )
 
-    async def find(self, tag, query="", *, automatic=False):
+    async def find(self, tag, query="", *, automatic=False, exclude=()):
         key = digest(tag, query.strip().casefold())
         async with self.lock:
             until, rows = self.cache.get(key, (0, []))
-            if until <= now():
+            depleted = (
+                automatic and rows and all(image_key(row) in exclude for row in rows)
+            )
+            if until <= now() or depleted:
                 if automatic:
                     self.provider.ready()
                     if not await self.events.db.reserve_search(
@@ -240,14 +259,27 @@ class Pictures:
                         raise Notice(
                             f"서버에서 설정한 자동 검색 간격을 기다리고 있어요. 다음 검색 가능 시각 <t:{ready}:T>"
                         )
-                rows = await search_photos(self.provider, tag, query)
+                if automatic:
+                    page = self.pages.get(key, 0) + 1
+                    rows = await search_photos(self.provider, tag, query, page=page)
+                    self.pages[key] = page if rows and page < 20 else 0
+                    if (
+                        rows
+                        and exclude
+                        and all(image_key(row) in exclude for row in rows)
+                    ):
+                        # 제공처가 같은 페이지를 다시 주어도 같은 장면에서 추가 요청하지 않는다.
+                        rows = []
+                else:
+                    rows = await search_photos(self.provider, tag, query)
+                    self.pages.pop(key, None)
                 self.cache[key] = (now() + (86400 if rows else 900), rows)
                 self.cache = dict(list(self.cache.items())[-80:])
             if not rows:
                 raise Notice(
                     "조건에 맞는 사진이 없어요. 검색어를 바꾸거나 파일을 직접 올려 주세요."
                 )
-            return [dict(row) for row in rows]
+            return [dict(row) for row in (rows if automatic else rows[:4])]
 
     def tags(self):
         if self.cfg["mode"] == "자동검색":
@@ -404,7 +436,13 @@ class Pictures:
         if not choices:
             self.last = "장면 전환이나 효과가 없어 이번 사진은 생략했어요."
             return {}
-        art = await self.pick(ch, choices, "이벤트", r.turns + 1)
+        art = await self.pick(
+            ch,
+            choices,
+            "이벤트",
+            r.turns + 1,
+            history=getattr(e, "image_history", None),
+        )
         if art and choices[0] not in EFFECTS and e.scene_art == "자동":
             self.shown_places[r.thread] = (
                 getattr(e, "eid", None),
@@ -416,14 +454,19 @@ class Pictures:
         return art
 
     async def scene(self, ch, tag, scope, turn):
-        return await self.pick(ch, [tag], scope, turn)
+        return await self.pick(ch, [tag], scope, turn, bucket=tag)
 
-    async def pick(self, ch, choices, scope, turn):
+    async def pick(self, ch, choices, scope, turn, *, history=None, bucket=""):
         if not self.due(scope, turn):
             return {}
         choices = [tag for tag in choices if tag in PHOTOS]
         if not choices:
             return {}
+        if history is None:
+            key = (scope, getattr(ch, "id", None), bucket)
+            history = self.recent_images.setdefault(key, [])
+            if len(self.recent_images) > 256:
+                self.recent_images.pop(next(iter(self.recent_images)))
         automatic = self.cfg["mode"] == "자동검색"
         if automatic and choices[0] in EFFECTS:
             # 공격 지문에 무관한 등록 배경을 붙이지 않는다.
@@ -437,7 +480,11 @@ class Pictures:
                         if not n:
                             try:
                                 async with asyncio.timeout(8):
-                                    rows = await self.find(tag, automatic=True)
+                                    rows = await self.find(
+                                        tag,
+                                        automatic=True,
+                                        **({"exclude": history} if history else {}),
+                                    )
                             except (
                                 Notice,
                                 TimeoutError,
@@ -454,26 +501,35 @@ class Pictures:
                         elif until <= now():
                             continue
                         if rows:
-                            urls = self.recent_images.get(tag, [])
-                            unseen = [row for row in rows if row["url"] not in urls]
+                            unseen = [
+                                row for row in rows if image_key(row) not in history
+                            ]
                             if not unseen:
-                                urls = urls[-1:]
-                                unseen = [row for row in rows if row["url"] not in urls]
-                            photo = random.choice(unseen or rows)
-                            self.recent_images[tag] = [*urls, photo["url"]][-8:]
+                                self.last = (
+                                    "이번 장면에 맞는 새 사진이 없어 생략했어요."
+                                )
+                                continue
+                            photo = random.choice(unseen)
+                            remember_image(history, photo)
                             self.last = f"{tag} · 자동검색 사진 준비 완료"
                             return {"embed": scene_embed(photo)}
                 for tag in choices:
                     ids = [
-                        k for k, p in self.events.api.photos.items() if p["tag"] == tag
+                        k
+                        for k, p in self.events.api.photos.items()
+                        if p["tag"] == tag and image_key(p) not in history
                     ]
                     random.shuffle(ids)
                     for key in ids[:3]:
+                        photo = self.events.api.photos[key]
                         if art := await self.selected(ch, key):
+                            if image_key(photo) in history:
+                                continue
+                            remember_image(history, photo)
                             self.last = f"{tag} · 등록 사진 준비 완료"
                             return art
                 if not automatic:
-                    self.last = f"{choices[0]} · 등록 사진 없음"
+                    self.last = f"{choices[0]} · 미사용 등록 사진 없음"
         except Exception as exc:  # noqa: BLE001 - 지문·결제 처리는 사진과 분리한다.
             self.last = "사진을 생략했어요. /이미지 진단으로 확인하세요."
             log.warning("장면 사진 생략 (%s)", type(exc).__name__)
@@ -498,7 +554,7 @@ class Pictures:
         if key.isdecimal():
             return await self.selected(s.channel, key)
         if key != "자동":
-            return await self.scene(s.channel, key, "일반역극", s.turns + 1)
+            return await self.pick(s.channel, [key], "일반역극", s.turns + 1)
         try:
             text = next(
                 p["text"]
