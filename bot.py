@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import signal
 import sys
-import time
 
 import aiohttp
 import discord
@@ -161,9 +161,8 @@ class AcademyBot(discord.Client):
     async def setup_hook(self):
         await self.events.open()
         await self.ops.open()
-        await self.traffic.sync(self)
         log.info(
-            "명령어 준비 완료 · 무료 %s · 지갑 %s · GPT %d종 · NPC 포럼 %d개",
+            "이벤트 설정 로드 · 무료 %s · 지갑 %s · GPT %d종 · NPC 포럼 %d개",
             "켜짐" if self.rp.free else "꺼짐",
             "연결" if self.rp.db else "잠김",
             len(self.rp.clients) - int(bool(self.rp.free)),
@@ -171,10 +170,10 @@ class AcademyBot(discord.Client):
         )
 
     async def on_ready(self):
-        self.traffic.recovering = False
         self.connected = True
         self.events.ready()
         self.ops.ready()
+        self.traffic.ready(self)
         log.info("디스코드 연결 완료 · 단체 역극 및 웹훅 지원 · /무료진단 사용 가능")
         cfg = self.service.cfg
         for name, cid, expected in (
@@ -378,12 +377,8 @@ def make_web(bot):
     async def live(_request):
         return web.Response(text="alive")
 
-    async def ready(request):
+    async def ready(_request):
         ok = bot.connected and bot.is_ready() and not bot.is_closed()
-        traffic = getattr(bot, "traffic", None)
-        if (not ok and request.path != "/readyz" and not bot.is_closed()
-                and traffic and (traffic.recovering or traffic.until > time.monotonic())):
-            return web.Response(status=200, text="discord-retry", headers={"Cache-Control": "no-store"})
         return web.Response(
             status=200 if ok else 503,
             text="ready" if ok else "offline",
@@ -398,6 +393,34 @@ def make_web(bot):
     if getattr(bot, "rp", None) and bot.rp.pay:
         bot.rp.pay.mount(app)
     return app
+
+
+async def run_discord(bot, token):
+    """정상 종료 신호가 오면 기존 finally 경로를 거쳐 소유한 이벤트 처리권을 돌려준다."""
+    loop = asyncio.get_running_loop()
+    current = asyncio.current_task()
+    stopping = False
+
+    def stop():
+        nonlocal stopping
+        if not stopping:
+            stopping = True
+            current.cancel()
+
+    try:
+        loop.add_signal_handler(signal.SIGTERM, stop)
+    except (NotImplementedError, RuntimeError, ValueError):
+        # Windows 또는 메인 스레드 밖의 실행 환경.
+        await bot.start(token)
+        return
+    try:
+        await bot.start(token)
+    except asyncio.CancelledError:
+        if not stopping:
+            raise
+        log.info("종료 신호 수신 · 이벤트 처리권 반환")
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
 
 
 async def main():
@@ -418,10 +441,12 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                await bot.traffic.start(bot, cfg.token)
+                log.info("Discord R4.2 · 로그인 시작 · 중복 요청 절감")
+                await run_discord(bot, cfg.token)
             finally:
-                await bot.ops.close()
                 await bot.events.close()
+                await bot.traffic.close()
+                await bot.ops.close()
                 await runner.cleanup()
                 await rp.close()
 

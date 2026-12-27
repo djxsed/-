@@ -432,8 +432,7 @@ class Operations(Commands):
         for e in await self.bot.events.db.active():
             if e.recruitment and e.migrated and e.state in recruitment.OPEN:
                 try:
-                    async with self.bot.events.db.claim(e.eid) as (event, save):
-                        await recruitment.refresh(self.bot.events.api, event, save)
+                    await recruitment.restore_board(self.bot.events, e)
                 except Notice:
                     pass
                 except Exception as exc:
@@ -456,7 +455,6 @@ class Operations(Commands):
         while not self.bot.is_closed():
             if self.bot.is_ready():
                 try:
-                    await self.bot.traffic.wait()
                     if not self.bot.events.db:
                         await self.bot.events.open()
                         self.bot.events.ready()
@@ -468,8 +466,9 @@ class Operations(Commands):
                     if first:
                         await self.startup()
                         first = False
+                    else:
+                        await self.tickets.recover()
                     await self.flush()
-                    await self.tickets.recover()
                     await self.bump()
                     await self.auto_review()
                     mins = self.cfg.get("refresh")

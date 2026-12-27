@@ -5,11 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import random
 import re
 import secrets
-import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -330,7 +328,10 @@ class Engine:
     def track(self, e):
         ids = {r.thread for r in e.rooms}
         self.wakes.pop(e.eid, None)
-        if e.state == "live" and not e.suspended_at and not e.retry:
+        if e.state == "scheduled" and not e.retry:
+            # 예약 시각은 다음 DB 일괄 조회를 기다리지 않고 기존 시계에서 감지한다.
+            self.wakes[e.eid] = (e.start, set())
+        elif e.state == "live" and not e.suspended_at and not e.retry:
             self.wakes[e.eid] = (
                 e.alarm(),
                 {
@@ -411,7 +412,6 @@ class Engine:
         while not self.bot.is_closed():
             if self.bot.is_ready() and self.bot.connected:
                 try:
-                    await self.bot.traffic.wait()
                     self.jobs = {k: v for k, v in self.jobs.items() if not v.done()}
                     t = now()
                     due = set()
@@ -559,10 +559,12 @@ class Engine:
             and exc.status == 429
         ):
             return 0
-        traffic = getattr(self.bot, "traffic", None)
-        left = max(0, getattr(traffic, "until", 0) - time.monotonic())
-        delay = math.ceil(max(left, retry_seconds(exc)) or 60) + 1
-        log.warning("이벤트 Discord 429 · 전송 위치 보존 · %d초 뒤 재개", delay)
+        # 실제 전송이 제한된 대상만 Discord가 지정한 시각에 재개한다.
+        # 힌트가 없으면 기존 오류 처리 경로를 사용한다.
+        delay = retry_seconds(exc)
+        if not delay:
+            return 0
+        log.warning("이벤트 Discord 429 · 해당 전송만 %d초 뒤 재개", delay)
         return now() + delay
 
     async def run(self, eid):
