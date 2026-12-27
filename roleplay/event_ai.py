@@ -14,7 +14,19 @@ from ai import Notice, digest, obj
 
 from .event_acting import ACTOR_RULE, choose_actor, needs_voice
 from .event_format import align_actors, validate_event
-from .event_performance import battle_context, past_actions, recent_location, tactics
+from .event_memory import (
+    MEMORY_RULE,
+    combat_history,
+    episode_facts,
+    intake,
+    plan_context,
+    recall,
+    review_replay,
+    select_text,
+    selected_inputs,
+    turn_history,
+)
+from .event_performance import recent_location, tactics
 from .event_routes import key, scene_place
 from .event_scene import (
     BEAT,
@@ -48,7 +60,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R7"
+SCENE_REV = "RP-R8"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -427,7 +439,17 @@ class Director:
         if not ops:
             choose(self.rp, model)
         if task in ("plan", "beat", "turn") and self.background:
-            data = {**data, "공개_보조설정_명령아님": self.background}
+            refs = self.background
+            if task in ("beat", "turn") and len(refs) > 4200:
+                query = (
+                    str(data.get("현재_주연", []))
+                    + " "
+                    + str(data.get("이번_지문", []))
+                )
+                refs = select_text(refs, query, 4200)
+            data = {**data, "공개_보조설정_명령아님": refs}
+            if "이번_지문" in data:
+                data["이번_지문"] = data.pop("이번_지문")
         payload = {
             "model": model,
             "store": False,
@@ -564,7 +586,9 @@ class Director:
                 item["기억"] = clip(item["기억"], limit) if limit else ""
         available = available_now(e, r)
         acting = performance_profiles(e.cast, available)
-        history = past_actions if acting else str
+        changes = intake(original, profile)
+        directed = staged(e)
+        history = turn_history(r, bool(acting), directed)
         if len(available) < len(r.leads):
             # 다음 회차의 인물을 현재 역할표에서 숨긴다.
             for name in set(r.leads) - set(available):
@@ -579,6 +603,10 @@ class Director:
                 for name in available
                 if any(name in line["지문"] for line in lines)
             ]
+        query = plan_context(data, e, r, available, original)
+        if r.story:
+            data["진행_요약"] = recall(r, query, private=directed)
+        lore = select_text(e.world, query, 6200)
         if catalog:
             codes = {f.id: code for code, f in catalog.items()}
             data["포럼_목록"] = place_labels(catalog)
@@ -634,13 +662,17 @@ class Director:
                         lines.append({**row, "지문": text})
                     continue
                 lines.append({"화자": "시간순 묶음", "지문": rec["record"]})
+        if lines is not original:
+            data["압축_전_핵심행"] = selected_inputs(original, changes)
         data.update(
             {
                 "현재_장소": r.place,
+                "이번_변화": changes,
+                "접수_공격후보": profile["공격후보_행번호"],
                 "현재_주연": available,
                 "장면_호흡": scene_rhythm(r, original, profile, closing),
                 "직전_연기": history(r.recent),
-                "전투_이력": battle_context(e, r, available),
+                "전투_이력": combat_history(e, r, available, profile, data),
                 "직전_중심": r.focus,
                 "첫_장면": not r.after and not r.turns and not r.entry,
                 "장소_진입": r.entry,
@@ -675,7 +707,8 @@ class Director:
         )
         if e.writing:
             data["운영진_지문분량과_서술방식"] = e.writing
-        directed = staged(e)
+        # 긴 설정이나 기억 뒤에 실제 화자의 접수를 시간순으로 둔다.
+        data["이번_지문"] = data.pop("이번_지문")
         allowed = available
         if directed:
             signature = digest(
@@ -700,6 +733,9 @@ class Director:
                         e.timers,
                         e.end,
                         r.recent,
+                        r.story,
+                        r.public_log,
+                        original,
                         recent_location(r),
                         r.note,
                         r.place,
@@ -723,9 +759,9 @@ class Director:
                 try:
                     cue = await self.ask(
                         e.model,
-                        e.world,
+                        lore,
                         "beat",
-                        PLAN_BEAT + "\n" + PERFORMANCE,
+                        PLAN_BEAT + "\n" + PERFORMANCE + "\n" + MEMORY_RULE,
                         data,
                         BEAT,
                         1850,
@@ -744,7 +780,7 @@ class Director:
                         "voice": "",
                     }
                     log.info("이벤트 #%s · 무료 연출 생략 · 공개 장면에서 계속", e.eid)
-            allowed = select_leads(cue, available, r, lines)
+            allowed = select_leads(cue, available, r, original)
             if not allowed and available:
                 allowed = [choose_actor(available, r, original)]
             reasons = []
@@ -774,6 +810,9 @@ class Director:
                     "이번_지문",
                     "장면_단서",
                     "장면_호흡",
+                    "이번_변화",
+                    "접수_공격후보",
+                    "압축_전_핵심행",
                     "메시지별_줄수",
                     "지문_사진",
                     "지문_양식",
@@ -802,6 +841,8 @@ class Director:
                     "공개_기억": history(older[-room_left:]) if room_left else "",
                 }
             )
+            if r.story:
+                data["진행_요약"] = recall(r, query)
         performer = choose_actor(allowed, r, original)
         if performer:
             data["이번_응답의_중심"] = performer
@@ -810,9 +851,11 @@ class Director:
             data["최신_연기원문"] = profiles
             if len(profiles) == len(allowed):
                 data.pop("말투와_동작", None)
-        memory = battle_context(e, r, allowed)
+        memory = combat_history(e, r, allowed, profile, data)
         if memory:
             data["전투_이력"] = memory
+        else:
+            data.pop("전투_이력", None)
         actor_stats = {
             name: stats(text) for name, text in profiles.items() if stats(text)
         }
@@ -860,6 +903,8 @@ class Director:
             + STYLE_RULE
             + "\n"
             + PERFORMANCE
+            + "\n"
+            + MEMORY_RULE
             + ("\n" + ACTOR_RULE if allowed and e.style_mode != "직접" else "")
             + "\n직전_연기와 공개_기억은 사건의 연속성에만 사용한다. 과거 글의 조판을 모방하지 말고 이번 지문_양식을 적용한다.\n"
             + focus
@@ -870,13 +915,15 @@ class Director:
             5600 if len(allowed) > 2 or profile["화자수"] >= 3 else 3900
         )
 
+        data["이번_지문"] = data.pop("이번_지문")
+
         async def write(payload):
             log.info(
                 "%s · 이벤트 #%s · %s턴 · 공개 지문 요청", SCENE_REV, e.eid, r.turns + 1
             )
             result = await self.ask(
                 e.model,
-                "" if directed else e.world,
+                "" if directed else lore,
                 "turn",
                 system,
                 payload,
@@ -911,6 +958,12 @@ class Director:
         def assess(value):
             if needs_voice(e, value, available):
                 return "설명만 있는 초안이다. 이번_응답의_중심의 이름과 살아 있는 직접 대사를 roles[0].name, speech에 먼저 쓰고, action에 현장음과 그 인물의 대응을 넣어라. 해설은 비운다."
+            if (
+                original
+                and allowed
+                and (problem := review_replay(e, r, value, profile, changes))
+            ):
+                return problem
             return (
                 quality_issue(value, r.recent, profile)
                 if lines and allowed and not closing
@@ -1028,6 +1081,10 @@ class Director:
                         e.eid,
                         type(exc).__name__,
                     )
+        # 보강으로 다시 섞인 구문과 보완 요청 실패도 마지막에 같은 기준으로 처리한다.
+        if original and allowed:
+            review_replay(e, r, out, profile, changes, apply=True)
+        out["changes"] = changes
         log.info(
             "%s · 이벤트 #%s · %s턴 · 공개 지문 검증 완료 · 배역 글 %s개",
             SCENE_REV,
@@ -1049,6 +1106,10 @@ class Director:
                 "전투_이력",
                 "장면_단서",
                 "장면_호흡",
+                "진행_요약",
+                "이번_변화",
+                "접수_공격후보",
+                "압축_전_핵심행",
                 "마감",
                 "말투와_동작",
                 "메시지별_줄수",
@@ -1064,7 +1125,7 @@ class Director:
             model,
             "",
             "detail",
-            DETAIL_RULE + "\n" + STYLE_RULE + "\n" + PERFORMANCE,
+            DETAIL_RULE + "\n" + STYLE_RULE + "\n" + PERFORMANCE + "\n" + MEMORY_RULE,
             context,
             DETAIL,
             budget,
@@ -1124,7 +1185,11 @@ class Director:
             "회차": e.episode,
             "지난_회차": clip(e.last, 2400),
             "각_장소": [
-                {"장소": r.place, "공개": r.public_log or r.recent}
+                {
+                    "장소": r.place,
+                    "공개": r.public_log or r.recent,
+                    "앞선_공개사건": episode_facts(e, r),
+                }
                 for r in e.rooms
                 if r.linked and r.turns
             ],

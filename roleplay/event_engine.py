@@ -46,6 +46,7 @@ from .event_discord import (
     link,
     report_text,
 )
+from .event_memory import remember_turn
 from .event_performance import battle_page, remember_battle
 from .event_recovery import PAUSED, ensure_location, queue_relocation
 from .event_routes import auto_forum_name, key
@@ -257,6 +258,8 @@ def event_dialogue(e, r, out, final):
         "focus": next((name for name, _ in messages if name), ""),
         "clue": clue,
         "note": clean(note, 650),
+        "changes": out.get("changes", []),
+        "discard_note": out.get("discard_note", False),
         "pace": out["pace"],
         "minutes": interval,
         "slow": slow,
@@ -819,6 +822,7 @@ class Engine:
                     e.battle,
                     r.recent,
                     r.public_log,
+                    r.story,
                     r.last_twist,
                     r.entry,
                     e.model,
@@ -1357,6 +1361,7 @@ class Engine:
             r.cursor = p.get("cursor", 0)
             if r.cursor and reactive(e, r):
                 r.check_at = now() + 3
+        remember_turn(e, r, p)
         remember_battle(e, p["messages"])
         r.note = p["note"]
         if p["messages"]:

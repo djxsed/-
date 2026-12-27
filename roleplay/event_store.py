@@ -61,6 +61,7 @@ class Room:
     preview: dict = field(default_factory=dict)
     alternative: bool = False
     last_twist: int = -10  # 실제 발행 완료한 장면 기준
+    story: dict = field(default_factory=dict)  # 장소별 누적 경과. 구버전은 첫 게시부터 채운다.
 
 
 @dataclass
