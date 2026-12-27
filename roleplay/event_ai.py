@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from ai import Notice, digest, obj
 
+from .event_acting import ACTOR_RULE, choose_actor, needs_voice
 from .event_format import align_actors, validate_event
 from .event_performance import battle_context, past_actions, recent_location, tactics
 from .event_routes import key, scene_place
@@ -46,7 +47,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R5"
+SCENE_REV = "RP-R6"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -323,8 +324,11 @@ after는 덧붙일 원본 메시지의 번호(1부터 시작)다. 그 배역의 
 이후 확정된 행동을 바꾸거나 추가 타격·결말·장소 이동·새 인물 등장·스탯 변경을 만들지 않는다. 참가자의 결과를 대신 정하지 않는다.
 필요 없으면 additions는 빈 목록이다. 번호나 설명을 본문에 쓰지 않는다."""
 TURN = obj(
-    narration=STR,
-    roles=many(obj(name=STR, action=STR, speech=STR)),
+    roles=many(obj(name=STR, speech=STR, action=STR)),
+    narration={
+        **STR,
+        "description": "주연이 있으면 빈 문자열. 주변 변화도 주연 action에 작성.",
+    },
     extras=many(obj(name=STR, body=STR)),
     note=STR,
     pace=enum(PACE),
@@ -738,6 +742,8 @@ class Director:
                     }
                     log.info("이벤트 #%s · 무료 연출 생략 · 공개 장면에서 계속", e.eid)
             allowed = select_leads(cue, available, r, lines)
+            if not allowed and available:
+                allowed = [choose_actor(available, r, original)]
             reasons = []
             beat, voice = scene_brief(
                 cue, allowed, e.cast, closing=closing, reasons=reasons
@@ -792,6 +798,9 @@ class Director:
                     "공개_기억": history(older[-room_left:]) if room_left else "",
                 }
             )
+        performer = choose_actor(allowed, r, original)
+        if performer:
+            data["이번_응답의_중심"] = performer
         profiles = performance_profiles(e.cast, allowed)
         if profiles:
             data["최신_연기원문"] = profiles
@@ -820,7 +829,7 @@ class Director:
             "현재_주연이 비면 roles를 비운다. 화자가 셋 이상이면 마지막 행동까지 한 장면으로 묶는다. "
             "연속정체가 있으면 즉시 목적과 다음 사건을 행동으로 보여 준다. "
             "장면_단서의 답할_행번호는 질문·제안·도움 요청이다. 실제 수신자에 맞게 반응하며 참가자간_행동을 주연에게 향한 것으로 오인하지 않는다. "
-            "모든 장면을 배경으로 열지 않는다. 긴박한 첫 외침이나 대화로 시작하면 narration은 비우고 상황 변화는 해당 배역의 action에 배치한다. "
+            "주연이 있으면 독립 해설과 단역은 비운다. 상황 변화는 해당 배역의 action에 넣고 대사·효과음과 교차한다. 직접 양식과 발화 불가 설정은 우선한다. "
             "picture는 실제로 보이는 파편, 충돌, 폭발, 붕괴 등 순간의 효과를 우선하고 장소 전환에만 배경을 고른다."
         )
         if not catalog:
@@ -837,7 +846,7 @@ class Director:
             schema["required"].append("combat")
             focus += (
                 " combat.actor는 공격받은 현재 주연의 이름. combat.impact에 첫 충돌과 연계 공격 전부의 방어·피격 결과를, "
-                "combat.counter에 즉시 실제로 날린 반격의 경로와 대상을 담는다. 두 항목은 각각 처음과 끝에 별도 메시지로 게시된다. "
+                "combat.counter에 즉시 실제로 날린 반격의 경로와 대상을 담는다. 두 항목은 해당 인물의 지문 처음과 끝에 배치한다. "
                 "roles는 둘 사이의 대사와 연계 행동이며 중복시키지 않는다. 각 행동에 〔반격 · 기술명 · 위력 수치 · 힘 수치〕 형식으로 주연 자신의 확인된 수치만 적는다. 상대 수치를 가져오지 않는다. "
                 "state는 반격이 기본. 무력화된 때만 반격불가, 공격 자체가 아니거나 다른 대상이면 대상아님과 빈 문자열을 쓴다."
             )
@@ -847,6 +856,7 @@ class Director:
             + STYLE_RULE
             + "\n"
             + PERFORMANCE
+            + ("\n" + ACTOR_RULE if allowed and e.style_mode != "직접" else "")
             + "\n직전_연기와 공개_기억은 사건의 연속성에만 사용한다. 과거 글의 조판을 모방하지 말고 이번 지문_양식을 적용한다.\n"
             + focus
             + (ROUTE_RULES if catalog else "")
@@ -893,18 +903,39 @@ class Director:
             or e.model_locked
             or ops.router.config("event").get("backup") not in MODELS
         )
-        issue = (
-            quality_issue(out, r.recent, profile)
-            if lines and allowed and not closing
-            else ""
-        )
+
+        def assess(value):
+            if needs_voice(e, value, available):
+                return "설명만 있는 초안이다. 이번_응답의_중심의 이름과 살아 있는 직접 대사를 roles[0].name, speech에 먼저 쓰고, action에 현장음과 그 인물의 대응을 넣어라. 해설은 비운다."
+            return (
+                quality_issue(value, r.recent, profile)
+                if lines and allowed and not closing
+                else ""
+            )
+
+        issue = assess(out)
         rewritten = bool(issue and free_only)
         if rewritten:
             try:
                 async with asyncio.timeout(18):
-                    candidate = await write({**data, "재작성_필수": issue})
-                if not quality_issue(candidate, r.recent, profile):
-                    out, issue = candidate, ""
+                    revision = {**data, "재작성_필수": issue}
+                    if needs_voice(e, out, available):
+                        # 이전의 해설 문단을 다시 예시로 주지 않는다.
+                        revision["재작성_필수"] += (
+                            " 상대의 이번_지문에서 출발한다. 설정에 따라 말을 끊거나 웃거나 고함치되 설명으로 대신하지 않는다."
+                        )
+                    candidate = await write(revision)
+                remaining_issue = assess(candidate)
+                if not remaining_issue or (
+                    needs_voice(e, out, available)
+                    and any(
+                        part["name"] in allowed
+                        and part["speech"].strip()
+                        and safe_fragment(part["speech"], len(part["speech"]))
+                        for part in candidate["roles"]
+                    )
+                ):
+                    out, issue = candidate, remaining_issue
             except (Notice, TimeoutError, OSError):
                 log.info("이벤트 지문 보완 요청 지연 · 최초 응답 검증 계속")
         if issue:
@@ -928,6 +959,23 @@ class Director:
             if route.get("forum") in {f.id for f in catalog.values()}:
                 move["target_forum"] = route["forum"]
         out = public_turn(e, r, out, allowed, lines, closing, directed)
+        out["performer"] = performer
+        if not out["roles"] and available:
+            log.info(
+                "%s · 이벤트 #%s · %s턴 · 독립 해설을 현장 배역 지문으로 통합",
+                SCENE_REV,
+                e.eid,
+                r.turns + 1,
+            )
+        if out.get("combat_actor"):
+            incoming = " ".join(
+                original[i - 1]["지문"] for i in profile["공격후보_행번호"]
+            )
+            out["impact_sound"] = (
+                "쐐액—!"
+                if re.search("참격|검격|검기|칼|낫|검을|화살", incoming)
+                else "휘익—!"
+            )
         out["answer_due"] = bool(profile["질문수"])
         if not clean(out["note"]) or not (
             clean(out["narration"])

@@ -96,7 +96,7 @@ from .event_writing import (
 from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
-SCENE_REV = "RP-R5"
+SCENE_REV = "RP-R6"
 log = logging.getLogger("academy")
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
@@ -1830,12 +1830,12 @@ class Events(Engine):
         # 재배포 직후 구버전 파일이 섞였을 때 적용 완료로 오인하지 않도록 한다.
         from . import event_engine, event_style
 
-        if not hasattr(event_engine, "stage_line") or any(
+        if not hasattr(event_engine, "actor_script") or any(
             getattr(module, "SCENE_REV", None) != SCENE_REV
             for module in (event_ai, event_scene, event_format)
         ):
             raise Notice(
-                "이벤트 파일 버전이 달라요. RP-R5 패치 파일을 같은 배포에 적용해 주세요."
+                "이벤트 파일 버전이 달라요. RP-R6 패치 파일을 같은 배포에 적용해 주세요."
             )
 
         async with self.edit_claim(번호) as (e, save):

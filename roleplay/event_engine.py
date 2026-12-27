@@ -21,6 +21,7 @@ from service import NO_PINGS, plain
 
 from .artwork import Pictures
 from .bulletin import Bulletins
+from .event_acting import actor_script
 from .event_ai import (
     SCENE_REV,
     Director,
@@ -45,12 +46,12 @@ from .event_discord import (
     link,
     report_text,
 )
-from .event_performance import battle_page, distinct_scene, remember_battle
+from .event_performance import battle_page, remember_battle
 from .event_recovery import PAUSED, ensure_location, queue_relocation
 from .event_routes import auto_forum_name, key
 from .event_scene import performance_profiles, staged
 from .event_store import Archive, Event, now
-from .event_style import format_parts, has_sound, stage_line, take_order
+from .event_style import format_parts, has_sound, take_order
 from .event_timing import (
     PREPARE_SECONDS,
     RESCAN,
@@ -174,22 +175,25 @@ def restart(e):
 def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
-    narration, roles = distinct_scene(out)
-    intro = "\n".join(
-        stage_line(line, mode=e.style_mode, indent=e.indent)
-        for line in clean(take_order(narration)[1]).splitlines()
-    )
     from .recruitment import public_place
 
-    place = e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
-    header = (
-        f"## {plain(public_place(place), 65)} · {e.episode}화" if not r.after else ""
+    if not r.after:
+        place = (
+            e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
+        )
+        messages.append(["", f"## {plain(public_place(place), 65)} · {e.episode}화"])
+    slow = 0 if out["progress"] else r.slow + 1
+    clue = clean(take_order(out["clue"])[1], 260)
+    hint = (
+        clue
+        if not staged(e)
+        and not final
+        and not out["finished"]
+        and (slow >= 2 or (r.turns + 1) % 5 == 0)
+        else ""
     )
-    if intro or header:
-        messages.append(["", "\n".join(filter(None, (header, intro)))])
-    sound = not has_sound(intro) and not any(
-        has_sound(part["action"] + "\n" + part["speech"]) for part in roles
-    )
+    roles = actor_script(e, r, out, hint)
+    sound = not any(has_sound(p["action"] + "\n" + p["speech"]) for p in roles)
     profiles = performance_profiles(
         e.cast, {p["name"] for p in roles if p["name"] in e.cast}
     )
@@ -200,7 +204,16 @@ def event_dialogue(e, r, out, final):
             continue
         move = clean(part["action"])
         speech = clean(part["speech"])
-        for body in format_parts(e, move, speech, previous=previous, sound=sound):
+        for body in format_parts(
+            e,
+            move,
+            speech,
+            previous=previous,
+            sound=sound,
+            impact_sound=out.get("impact_sound", "")
+            if name == out.get("combat_actor")
+            else "",
+        ):
             if has_sound(body):
                 sound = False
             for page in pages(body, 1660):
@@ -213,24 +226,10 @@ def event_dialogue(e, r, out, final):
                 )
                 messages.append([name, rendered])
             previous = body
-    extras = []
-    for item in out["extras"]:
-        name = plain(item["name"], 32)
-        body = clean(take_order(item["body"])[1])
-        if name and name not in e.cast and body:
-            extras.append(f"**[{name}]** {body}")
-    if extras:
-        messages.append(["", "\n".join(extras)])
-    slow = 0 if out["progress"] else r.slow + 1
-    clue = clean(take_order(out["clue"])[1], 260)
-    if (
-        not staged(e)
-        and not final
-        and not out["finished"]
-        and clue
-        and (slow >= 2 or (r.turns + 1) % 5 == 0)
-    ):
-        messages.append(["", f"**단서** · {clue}"])
+    note = out["note"]
+    if not out["roles"] and roles:
+        # 해설에서 버린 문장·다른 인물의 행동이 다음 턴의 확정 사실로 살아나지 않게 한다.
+        note = " ".join(take_order(p["action"])[1] for p in roles).strip() or r.note
     interval = minutes(e.timers, out["pace"], out["minutes"])
     if out.get("short_window"):
         interval = min(interval, random.randint(3, 5))
@@ -244,7 +243,7 @@ def event_dialogue(e, r, out, final):
         "index": 0,
         "focus": next((name for name, _ in messages if name), ""),
         "clue": clue,
-        "note": clean(out["note"], 650),
+        "note": clean(note, 650),
         "pace": out["pace"],
         "minutes": interval,
         "slow": slow,
@@ -1223,7 +1222,6 @@ class Engine:
             )
             # 첫 연장에만 한 줄 남긴다. 연속 무응답이면 시계만 갱신한다.
             if r.idle == 1:
-                hint = f"{r.clue}\n" if r.clue and not staged(e) else ""
                 cadence = (
                     "지문이 오면 진행"
                     if not length
@@ -1237,7 +1235,7 @@ class Engine:
                     notice,
                     ch,
                     "idle-next",
-                    f"{hint}-# 지문 접수 중 · {cadence} · <t:{e.end}:T>까지",
+                    f"-# 지문 접수 중 · {cadence} · <t:{e.end}:T>까지",
                     save,
                     allowed_mentions=NO_PINGS,
                 )
@@ -1345,8 +1343,9 @@ class Engine:
                 r.check_at = now() + 3
         remember_battle(e, p["messages"])
         r.note = p["note"]
-        r.recent = recent_dialogue(p["messages"])
-        r.public_log = (r.public_log + "\n" + r.recent).strip()[-5500:]
+        if p["messages"]:
+            r.recent = recent_dialogue(p["messages"])
+            r.public_log = (r.public_log + "\n" + r.recent).strip()[-5500:]
         r.focus = p.get("focus") or r.focus
         r.entry = ""
         r.slow, r.clue = p["slow"], p["clue"]

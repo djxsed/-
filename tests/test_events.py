@@ -218,7 +218,8 @@ class Unit(IsolatedAsyncioTestCase):
             m = event_dialogue(e, r, out, False)["messages"]
             self.assertEqual([name for name, txt in m if name], ["가람"])
             self.assertIn("단서", m[-1][1])
-            self.assertIn("[행인]", m[-2][1])
+            self.assertEqual(len(m), 1)
+            self.assertIn("[행인]", m[0][1])
             rp.free._request = AsyncMock(return_value=result({"other": False}))
             with self.assertRaises(Notice):
                 await bot.events.ai.turn(e, r, [], False, 20)
