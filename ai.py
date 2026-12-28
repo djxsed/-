@@ -82,9 +82,7 @@ class Verdict:
 
 
 def digest(*parts: str) -> str:
-    return hashlib.sha256(
-        json.dumps(parts, ensure_ascii=False).encode()
-    ).hexdigest()
+    return hashlib.sha256(json.dumps(parts, ensure_ascii=False).encode()).hexdigest()
 
 
 def obj(**properties):
@@ -109,9 +107,7 @@ _ISSUES = {
     ),
 }
 
-_STATS = obj(
-    **{name: _NUMBER for name in STAT_NAMES}
-)
+_STATS = obj(**{name: _NUMBER for name in STAT_NAMES})
 
 _SUMMON_GROUP = obj(
     count={"type": ["integer", "null"]},
@@ -235,9 +231,25 @@ _COMPLIANT = re.compile(
     r"|(?<!불)허용(?:됩니다|돼요|됨|가능합니다)$"
 )
 _KEEP_AS_IS = {
-    "없음", "해당없음", "필요없음", "불필요", "없습니다", "유지", "그대로유지",
-    "현행유지", "현재대로유지", "그대로두세요", "그대로두셔도됩니다", "통과", "na", "none",
-    "불필요합니다", "불필요함", "필요없습니다", "필요하지않습니다", "그대로두어도됩니다",
+    "없음",
+    "해당없음",
+    "필요없음",
+    "불필요",
+    "없습니다",
+    "유지",
+    "그대로유지",
+    "현행유지",
+    "현재대로유지",
+    "그대로두세요",
+    "그대로두셔도됩니다",
+    "통과",
+    "na",
+    "none",
+    "불필요합니다",
+    "불필요함",
+    "필요없습니다",
+    "필요하지않습니다",
+    "그대로두어도됩니다",
 }
 _STORY_MISSING = re.compile(
     r"후술|링크|외부문서|누락|미기재|미작성|미제출|공란|비어|빠져|빠졌|"
@@ -255,7 +267,10 @@ def _story_omission(field: str, reason: str) -> bool:
     if not re.search(r"과거사|배경스토리|백스토리", field + reason):
         return False
     # 실제 적힌 내용에 대한 금지 설정 판정이나 복수 항목의 위반은 유지한다.
-    if re.search(r"국가급|먼치킨|신적존재|세계관(?:을|과|상)?(?:명백히)?(?:위반|충돌|모순)(?!여부)", reason):
+    if re.search(
+        r"국가급|먼치킨|신적존재|세계관(?:을|과|상)?(?:명백히)?(?:위반|충돌|모순)(?!여부)",
+        reason,
+    ):
         return False
     if re.search(r"이름|성별|키와|몸무게|나이|종족|소속|학년|성격|기술", field):
         return False
@@ -263,7 +278,10 @@ def _story_omission(field: str, reason: str) -> bool:
 
 
 def issue_rows(
-    rows, *, backstory: str | None = None, awakenings: tuple[str, ...] = (),
+    rows,
+    *,
+    backstory: str | None = None,
+    awakenings: tuple[str, ...] = (),
     normal_skills: tuple[str, ...] = (),
 ) -> list[tuple[str, str, str]]:
     if not isinstance(rows, list):
@@ -272,19 +290,17 @@ def issue_rows(
     result = []
 
     for row in rows:
-        fields = tuple(
-            row[key]
-            for key in ("field", "reason", "change")
-        )
+        fields = tuple(row[key] for key in ("field", "reason", "change"))
 
-        if any(
-            not isinstance(v, str) or not v.strip()
-            for v in fields
-        ):
+        if any(not isinstance(v, str) or not v.strip() for v in fields):
             raise ValueError("empty issue")
 
         field, reason, change = (_key(v) for v in fields)
-        if change in _KEEP_AS_IS or _NO_ACTION.search(change) or _COMPLIANT.fullmatch(change):
+        if (
+            change in _KEEP_AS_IS
+            or _NO_ACTION.search(change)
+            or _COMPLIANT.fullmatch(change)
+        ):
             continue
         if _COMPLIANT.search(reason) or _NO_ACTION.search(reason):
             continue
@@ -293,20 +309,35 @@ def issue_rows(
         # 모델이 비수치 사유에 잘못 적은 위력·쿨타임 요구를 중복 적용하지 않는다.
         # 기술명이나 효과 자체의 누락은 보존한다.
         if normal_skills and _SKILL_NUMBER.search(field + reason):
-            skill_field = any(name and name in field for name in normal_skills) or re.search(
-                r"기술|스킬|위력|쿨타임|패시브|[액엑]티브", field
+            skill_field = any(
+                name and name in field for name in normal_skills
+            ) or re.search(r"기술|스킬|위력|쿨타임|패시브|[액엑]티브", field)
+            number_change = re.search(
+                r"위력|쿨타임|재사용대기시간|\d+지문", change
+            ) or re.fullmatch(
+                r"(?:수치|숫자)?(?:기재|명시|작성|표기|보완|추가)(?:해(?:주세요)?|필요)?",
+                change,
             )
-            number_change = re.search(r"위력|쿨타임|재사용대기시간|\d+지문", change) or re.fullmatch(
-                r"(?:수치|숫자)?(?:기재|명시|작성|표기|보완|추가)(?:해(?:주세요)?|필요)?", change
-            )
-            if skill_field and number_change and not re.search(
-                r"기술명|스킬명|이름|세계관|(?:효과|설명)(?:이|가|은|는|을|를)?"
-                r"(?:누락|미기재|미작성|없|불명|빠져|적어|작성|기재해|추가해)", reason + change
+            if (
+                skill_field
+                and number_change
+                and not re.search(
+                    r"기술명|스킬명|이름|세계관|(?:효과|설명)(?:이|가|은|는|을|를)?"
+                    r"(?:누락|미기재|미작성|없|불명|빠져|적어|작성|기재해|추가해)",
+                    reason + change,
+                )
             ):
                 continue
         # 추출된 각성기의 수치 판정은 아래에서 원문과 대조한 Python 결과만 사용한다.
-        if awakenings and ("각성" in field + reason or field in awakenings) and not re.search(r"기술명|이름", reason):
-            if re.search(r"스탯(?:의)?(?:증감|증가|증분|변화|변동|합계|총합)|증가량|쿨타임|지속시간|위력", reason):
+        if (
+            awakenings
+            and ("각성" in field + reason or field in awakenings)
+            and not re.search(r"기술명|이름", reason)
+        ):
+            if re.search(
+                r"스탯(?:의)?(?:증감|증가|증분|변화|변동|합계|총합)|증가량|쿨타임|지속시간|위력",
+                reason,
+            ):
                 continue
         result.append(tuple(v.strip() for v in fields))
 
@@ -317,10 +348,7 @@ def number(value):
     if value is None:
         return None
 
-    if (
-        type(value) not in (int, float)
-        or not math.isfinite(value)
-    ):
+    if type(value) not in (int, float) or not math.isfinite(value):
         raise ValueError("invalid number")
 
     return value
@@ -345,7 +373,7 @@ def _stat_blocks(application: str):
         name = _key(match["stat"])
         if name == "속도":
             name = "이동속도"
-        between = text[end:match.start()]
+        between = text[end : match.start()]
         # 괄호 안 증감 설명은 같은 표에 속한다.
         separator = re.sub(r"증가|감소|상승|하락|유지|동일|변동\s*없음", "", between)
         if rows and (name in rows or re.search(r"[가-힣a-zA-Z]", separator)):
@@ -372,7 +400,9 @@ def _awakening_changes(application: str, skills: list, stats: dict) -> dict:
             standalone.update(rows)
             continue
         # 소환수, 과거사나 다른 기술에 들어 있는 숫자 표는 각성기에 합산하지 않는다.
-        last_section = max(header.rfind(k) for k in ("과거사", "관계", "외모", "소환수", "특징"))
+        last_section = max(
+            header.rfind(k) for k in ("과거사", "관계", "외모", "소환수", "특징")
+        )
         found = [(header.rfind(key), i) for key, i in names if key and key in header]
         position, index = max(found, default=(-1, None))
         marker = header.rfind("각성")
@@ -385,8 +415,7 @@ def _awakening_changes(application: str, skills: list, stats: dict) -> dict:
         # 같은 기술에 여러 개의 전후 표가 있는 경우 임의로 한 표를 선택하지 않는다.
         tables[index] = rows if index not in tables else None
     return {
-        i: _net_change(table, stats, standalone)
-        for i, table in tables.items() if table
+        i: _net_change(table, stats, standalone) for i, table in tables.items() if table
     }
 
 
@@ -426,10 +455,7 @@ def numeric_issues(
 
     # 기본 스탯 검사
 
-    stats = {
-        name: number(data["stats"][name])
-        for name in STAT_NAMES
-    }
+    stats = {name: number(data["stats"][name]) for name in STAT_NAMES}
 
     skills = data["skills"]
     if not isinstance(skills, list):
@@ -507,10 +533,7 @@ def numeric_issues(
             # 원문에 전후 수치가 있으면 모델이 합산했거나 양수만 추출한 값을 쓰지 않는다.
             increase = changes[index]
         elif increase is None and skill.get("increases"):
-            increase = sum(
-                number(v)
-                for v in skill["increases"]
-            )
+            increase = sum(number(v) for v in skill["increases"])
 
         # 위력 기재 확인
 
@@ -538,7 +561,6 @@ def numeric_issues(
         # 각성기 검사
 
         if kind == "awakening":
-
             if duration is None:
                 add(
                     name,
@@ -577,7 +599,6 @@ def numeric_issues(
         # 소환수 검사
 
         elif kind == "summon":
-
             check_cooldown(
                 name,
                 cooldown,
@@ -597,10 +618,7 @@ def numeric_issues(
                 )
                 continue
 
-            counts = [
-                number(g["count"])
-                for g in groups
-            ]
+            counts = [number(g["count"]) for g in groups]
 
             if any(c is None for c in counts):
                 add(
@@ -615,11 +633,7 @@ def numeric_issues(
                 count = sum(counts)
 
                 maximum = next(
-                    (
-                        limit
-                        for upper, limit in SUMMON_LIMITS
-                        if count <= upper
-                    ),
+                    (limit for upper, limit in SUMMON_LIMITS if count <= upper),
                     None,
                 )
 
@@ -631,16 +645,13 @@ def numeric_issues(
                     )
 
             for group in groups:
-
                 values = group["stats"]
 
                 if not isinstance(values, list):
                     raise ValueError("invalid summon stats")
 
                 total = (
-                    sum(number(v) for v in values)
-                    if values
-                    else number(group["total"])
+                    sum(number(v) for v in values) if values else number(group["total"])
                 )
 
                 if total is None:
@@ -661,7 +672,9 @@ def numeric_issues(
 
         elif kind == "normal":
             effects = skill["effects"]
-            if not isinstance(effects, list) or any(e not in EFFECT_TYPES for e in effects):
+            if not isinstance(effects, list) or any(
+                e not in EFFECT_TYPES for e in effects
+            ):
                 raise ValueError("invalid effects")
             limit = number(skill["reduction_limit"])
             reduces_attack = "attack_reduction" in effects or limit is not None
@@ -685,7 +698,9 @@ def numeric_issues(
 
             # 절감 효과 자체에는 한계 위력을 쓴다. 복합 기술은 긴 쪽만 한 번 안내한다.
             effective = actual if actual is not None else power
-            minimum = COOLDOWNS.get(effective, 0) if powered or not reduces_attack else 0
+            minimum = (
+                COOLDOWNS.get(effective, 0) if powered or not reduces_attack else 0
+            )
             basis = ""
             if limit is not None:
                 reduction_min = max(
@@ -712,13 +727,9 @@ def validated(
     application: str = "",
     backstory: str | None = None,
 ) -> Verdict | str:
-
     """완료된 응답만 검사하며 최종 판정은 실제 위반 목록을 기준으로 결정한다."""
 
-    if (
-        not isinstance(response, dict)
-        or response.get("status") != "completed"
-    ):
+    if not isinstance(response, dict) or response.get("status") != "completed":
         raise ValueError("incomplete")
 
     parts = [
@@ -728,10 +739,7 @@ def validated(
         for part in msg["content"]
     ]
 
-    if (
-        len(parts) != 1
-        or parts[0]["type"] != "output_text"
-    ):
+    if len(parts) != 1 or parts[0]["type"] != "output_text":
         raise ValueError("unexpected response")
 
     data = json.loads(parts[0]["text"])
@@ -753,18 +761,19 @@ def validated(
 
     if tier is not None:
         awakenings = tuple(
-            _key(skill["name"]) for skill in data["skills"] if skill["kind"] == "awakening"
+            _key(skill["name"])
+            for skill in data["skills"]
+            if skill["kind"] == "awakening"
         )
         normal_skills = tuple(
             _key(skill["name"]) for skill in data["skills"] if skill["kind"] == "normal"
         )
-        rows = (
-            issue_rows(
-                data["semantic_issues"], backstory=backstory,
-                awakenings=awakenings, normal_skills=normal_skills,
-            )
-            + numeric_issues(tier, data, application)
-        )
+        rows = issue_rows(
+            data["semantic_issues"],
+            backstory=backstory,
+            awakenings=awakenings,
+            normal_skills=normal_skills,
+        ) + numeric_issues(tier, data, application)
 
         # 중복 사유 제거 및 최대 6건 제한
 
@@ -783,11 +792,7 @@ def validated(
     passed = data["passed"]
     rows = data["issues"]
 
-    if (
-        type(passed) is not bool
-        or not isinstance(rows, list)
-        or passed == bool(rows)
-    ):
+    if type(passed) is not bool or not isinstance(rows, list) or passed == bool(rows):
         raise ValueError("contradictory verdict")
 
     issues = tuple(dict.fromkeys(issue_rows(rows, backstory=backstory)))[:6]
@@ -795,7 +800,6 @@ def validated(
 
 
 class AI:
-
     def __init__(
         self,
         session: aiohttp.ClientSession,
@@ -824,20 +828,17 @@ class AI:
         thread_id: int,
         tier: str,
         body: str | list[str],
-        *, bill=None,
+        *,
+        bill=None,
     ) -> Verdict:
 
         if tier not in TIERS[:3]:
-            raise Notice(
-                "오리진은 운영진이 직접 검토해요."
-            )
+            raise Notice("오리진은 운영진이 직접 검토해요.")
 
         messages = [body] if isinstance(body, str) else body
         application = "\n\n".join(messages)
         if not application.strip():
-            raise Notice(
-                "캐릭터 신청서 본문을 확인할 수 없어요."
-            )
+            raise Notice("캐릭터 신청서 본문을 확인할 수 없어요.")
 
         # 수치 및 자유 양식의 문맥 손실을 방지하기 위해
         # 신청서 본문을 압축하지 않고 그대로 전달한다.
@@ -851,25 +852,26 @@ class AI:
             "review",
             str(thread_id),
             data,
-            tier=tier, bill=bill,
+            tier=tier,
+            bill=bill,
         )
 
     async def answer(
         self,
         user_id: int,
         question: str,
-        *, bill=None,
+        *,
+        bill=None,
     ) -> str:
 
         if not self.rules.qa:
-            raise Notice(
-                "질문 기준표가 아직 준비 중이에요. 운영진에게 문의해 주세요."
-            )
+            raise Notice("질문 기준표가 아직 준비 중이에요. 운영진에게 문의해 주세요.")
 
         return await self._run(
             "qa",
             str(user_id),
-            {"question": question.strip()}, bill=bill,
+            {"question": question.strip()},
+            bill=bill,
         )
 
     async def _run(
@@ -883,20 +885,22 @@ class AI:
     ) -> Verdict | str:
 
         prefix = self.rules.instructions(kind)
+        if kind == "qa":
+            from operations.topics import FRIENDLY, select
+            from rules import QA
+
+            prefix = (
+                QA
+                + FRIENDLY
+                + "\n[관련 공개 자료]\n"
+                + select(self.rules.qa, data.get("question", ""))
+            )
         if hasattr(self, "enrich"):
             data = await self.enrich(kind, data)
 
-        numeric_tier = (
-            tier
-            if kind == "review" and self.rules.review
-            else None
-        )
+        numeric_tier = tier if kind == "review" and self.rules.review else None
 
-        schema_kind = (
-            "review_numeric"
-            if numeric_tier
-            else kind
-        )
+        schema_kind = "review_numeric" if numeric_tier else kind
 
         if numeric_tier:
             prefix += "\n" + EXTRACT
@@ -921,10 +925,7 @@ class AI:
 
         # 만료된 캐시 제거
 
-        while (
-            self.cache
-            and next(iter(self.cache.values()))[0] <= now
-        ):
+        while self.cache and next(iter(self.cache.values()))[0] <= now:
             self.cache.popitem(last=False)
 
         # 유효한 동일 요청 캐시 확인
@@ -940,9 +941,7 @@ class AI:
         # 동시 API 요청 제한
 
         if self.pending >= 3:
-            raise Notice(
-                "지금 다른 요청을 처리 중이에요. 잠시 후 다시 시도해 주세요."
-            )
+            raise Notice("지금 다른 요청을 처리 중이에요. 잠시 후 다시 시도해 주세요.")
 
         # 고정 지시는 앞에 배치하고
         # 매 요청 변경되는 신청서는 마지막에 배치한다.
@@ -950,11 +949,9 @@ class AI:
         payload = {
             "model": self.model,
             "service_tier": "default",
-            "reasoning": {"effort":"low"},
+            "reasoning": {"effort": "low"},
             "store": False,
-            "prompt_cache_key": (
-                f"academy-{kind}-{fingerprint[:32]}"
-            ),
+            "prompt_cache_key": (f"academy-{kind}-{fingerprint[:32]}"),
             "input": [
                 {
                     "role": "developer",
@@ -973,13 +970,9 @@ class AI:
                     "schema": SCHEMAS[schema_kind],
                 },
             },
-
             # 캐릭터 검사 3500토큰
             # 기본 검사 및 질문 응답 1600토큰
-
-            "max_output_tokens": (
-                3500 if numeric_tier else 1600
-            ),
+            "max_output_tokens": (3500 if numeric_tier else 1600),
         }
 
         self.pending += 1
@@ -988,7 +981,7 @@ class AI:
             if bill is not None:
                 await bill.before(payload)
             raw = await self._request(payload)
-            if raw.get("service_tier") not in (None,"default","standard"):
+            if raw.get("service_tier") not in (None, "default", "standard"):
                 raise ValueError("unexpected service tier")
 
             result = validated(
@@ -1008,15 +1001,13 @@ class AI:
             AttributeError,
             OverflowError,
         ) as exc:
-
             log.warning(
                 "AI 응답 처리 실패 (%s)",
                 type(exc).__name__,
             )
 
             raise Notice(
-                "AI 응답을 확인할 수 없어요. "
-                "판정하지 않았으니 다시 시도해 주세요."
+                "AI 응답을 확인할 수 없어요. 판정하지 않았으니 다시 시도해 주세요."
             ) from None
 
         finally:
@@ -1033,9 +1024,7 @@ class AI:
             self.model,
             kind,
             usage.get("input_tokens"),
-            (
-                usage.get("input_tokens_details") or {}
-            ).get("cached_tokens", 0),
+            (usage.get("input_tokens_details") or {}).get("cached_tokens", 0),
             usage.get("output_tokens"),
         )
 
@@ -1044,19 +1033,14 @@ class AI:
         # 동일한 신청서를 수정하지 않고 재검사할 수 있다.
         # OpenAI API 프롬프트 캐싱은 별도로 유지한다.
 
-        if (
-            kind == "qa"
-            or (
-                isinstance(result, Verdict)
-                and result.passed
-            )
-        ):
+        if kind == "qa" or (isinstance(result, Verdict) and result.passed):
 
             def save():
-                self.cache[key] = (self.clock()+3600, result)
+                self.cache[key] = (self.clock() + 3600, result)
                 self.cache.move_to_end(key)
                 while len(self.cache) > 512:
                     self.cache.popitem(last=False)
+
             if bill is None:
                 save()
             else:
@@ -1066,9 +1050,7 @@ class AI:
 
     async def _request(self, payload: dict) -> dict:
 
-        headers = {
-            "Authorization": f"Bearer {self.key}"
-        }
+        headers = {"Authorization": f"Bearer {self.key}"}
 
         # 원본 요청과 정산 상한을 변경하지 않는다. 진단에는 HTTP 상태와 공개 오류 분류만 노출한다.
         cache, reduced = True, False
@@ -1094,13 +1076,19 @@ class AI:
             error = data.get("error")
             if not isinstance(error, dict):
                 break
-            if not reduced and (cap := lower_limit(error, wire.get("max_output_tokens", 0))):
+            if not reduced and (
+                cap := lower_limit(error, wire.get("max_output_tokens", 0))
+            ):
                 payload = dict(payload, max_output_tokens=cap)
                 payload.pop("_event_max", None)
                 reduced = True
                 log.info("OpenAI 출력 한도 조정 · %s · %d", payload["model"], cap)
                 continue
-            if cache and "prompt_cache_options" in wire and "prompt_cache" in str(error):
+            if (
+                cache
+                and "prompt_cache_options" in wire
+                and "prompt_cache" in str(error)
+            ):
                 payload = dict(payload)
                 payload.pop("prompt_cache_key", None)
                 cache = False
@@ -1129,9 +1117,13 @@ class AI:
         if "prompt_cache_options" in wire:
             usage = data.get("usage") or {}
             details = usage.get("input_tokens_details") or {}
-            log.info("이벤트 GPT · %s · 입력 %s · 캐시 읽기 %s · 쓰기 %s",
-                     wire["model"], usage.get("input_tokens", 0), details.get("cached_tokens", 0),
-                     details.get("cache_write_tokens", 0))
+            log.info(
+                "이벤트 GPT · %s · 입력 %s · 캐시 읽기 %s · 쓰기 %s",
+                wire["model"],
+                usage.get("input_tokens", 0),
+                details.get("cached_tokens", 0),
+                details.get("cache_write_tokens", 0),
+            )
         if data.get("status") == "incomplete":
             raise Notice(
                 "OpenAI 응답 미완료 · 출력 토큰 한도 또는 콘텐츠 필터를 확인하세요."

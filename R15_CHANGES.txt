@@ -1,0 +1,85 @@
+﻿아카데미 R15 배포 목록
+
+전체 ZIP은 이 파일과 함께 아래 변경분 및 실행에 필요한 기존 파일을 포함합니다.
+기존 저장소에 올릴 때는 상대 경로와 폴더 이름을 유지하세요. 설정은 R15_GUIDE_KO.md를 참조하세요.
+
+[변경된 파일]
+README.md
+ai.py
+bot.py
+operations/actions.py
+operations/knowledge.py
+operations/models.py
+operations/proposals.py
+operations/runtime.py
+operations/schema.sql
+operations/tickets.py
+operations/ui.py
+prompts/qa.txt
+render.yaml
+roleplay/artwork.py
+roleplay/event_ai.py
+roleplay/event_engine.py
+roleplay/event_store.py
+roleplay/events.py
+service.py
+tests/test_bot.py
+
+[추가 또는 이동된 파일]
+R15_GUIDE_KO.md
+operations/center.py
+operations/daily.py
+operations/moderation.py
+operations/publishing.py
+operations/support.py
+operations/topics.py
+tests/test_event_r11.py
+tests/test_r15.py
+
+[배포에서 제외한 파일]
+폴더 안의 구현을 사용하므로 루트의 구버전 복제본, 오래된 압축 파일과 중복 테스트는 배포에서 제외했습니다.
+기존 저장소의 복제본은 이번 파일을 덮어쓴 뒤에도 남을 수 있습니다. 같은 이름의 폴더 안 파일은 유지하세요.
+루트 test_event_r11.py는 tests 폴더로 옮겼습니다.
+Discord-Character-Bot.zip
+artwork.py
+chat_summary.py
+commands.py
+download
+download (1)
+event_acting.py
+event_ai.py
+event_continuity.py
+event_discord.py
+event_editor.py
+event_engine.py
+event_format.py
+event_memory.py
+event_post_edit.py
+event_response.py
+event_scene.py
+event_store.py
+event_style.py
+event_timing.py
+event_writing.py
+events.py
+knowledge.py
+models.py
+play.py
+prompts/review.txt0
+providers.py
+recruitment.py
+runtime.py
+test_automation.py
+test_discord_traffic.py
+test_dual.py
+test_event_live.py
+test_event_r11.py
+test_event_r12.py
+test_events.py
+test_model_hotfix.py
+test_npc.py
+test_routing.py
+test_rp_r3.py
+test_vivid.py
+tickets.py
+ui.py

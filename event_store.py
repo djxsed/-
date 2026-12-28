@@ -60,6 +60,10 @@ class Room:
     instant: bool = False
     preview: dict = field(default_factory=dict)
     alternative: bool = False
+    last_twist: int = -10  # 실제 발행 완료한 장면 기준
+    story: dict = field(
+        default_factory=dict
+    )  # 장소별 누적 경과. 구버전은 첫 게시부터 채운다.
 
 
 @dataclass
@@ -144,6 +148,14 @@ class Event:
     style_mode: str = "기본"
     indent: int = 1
     window_update: bool = False
+    battle: dict = field(default_factory=dict)
+    image_history: list[str] = field(
+        default_factory=list
+    )  # 이벤트 모든 장소에서 공유하는 사진 식별값
+
+    image_pool: dict = field(
+        default_factory=dict
+    )  # 검색한 공개 썸네일 번호·만료 시각·페이지
 
     def holds_threads(self):
         return self.state not in ("closed", "rejected") or bool(self.announce)
@@ -291,7 +303,9 @@ class Archive:
                 ).read_text(encoding="utf8")
             )
             await c.execute(
-                "INSERT INTO academy_events.ops(guild) VALUES($1) ON CONFLICT DO NOTHING",
+                """INSERT INTO academy_events.ops AS o(guild,config) VALUES($1,'{"category":1366194804802715728}')
+                   ON CONFLICT(guild) DO UPDATE SET config='{"category":1366194804802715728}'::jsonb || o.config
+                   WHERE NOT o.config ? 'category'""",
                 self.guild,
             )
             await c.execute(
@@ -581,11 +595,15 @@ class Archive:
     async def choices(self, prefix, completed):
         return await self.db.pool.fetch(
             """SELECT eid, state, left(body->>'title', 80) AS title
-               FROM academy_events.work_items WHERE guild=$1 AND starts_with(eid::text,$2)
+               FROM academy_events.work_items WHERE guild=$1 AND (starts_with(eid::text,$2)
+                OR strpos(lower(body->>'title'),lower($2))>0
+                OR EXISTS (SELECT 1 FROM jsonb_object_keys(body->'cast') n
+                           WHERE strpos(lower(n),lower($2))>0))
                AND (NOT $3::boolean OR state IN ('closed','rejected'))
-               ORDER BY (state NOT IN ('closed','rejected')) DESC, eid DESC LIMIT 25""",
+               ORDER BY (eid::text=$2) DESC, (state IN ('live','finishing','waiting')) DESC,
+                        (state NOT IN ('closed','rejected')) DESC, eid DESC LIMIT 25""",
             self.guild,
-            prefix,
+            prefix.strip().removeprefix("#").strip(),
             completed,
         )
 
@@ -595,13 +613,15 @@ class Archive:
                       ARRAY(SELECT jsonb_object_keys(r.body->'cast')) AS names
                FROM academy_events.work_items r
                WHERE r.guild=$1 AND ($2::text IS NULL OR r.state=$2)
-               AND ($3='' OR strpos(lower(r.body->>'title'),lower($3))>0
+               AND ($3='' OR r.eid::text=$3
+                       OR strpos(lower(regexp_replace(r.body->>'title','[[:space:]]','','g')),lower($3))>0
                        OR EXISTS (SELECT 1 FROM jsonb_object_keys(r.body->'cast') n
-                                  WHERE strpos(lower(n),lower($3))>0))
-               ORDER BY eid DESC LIMIT 9 OFFSET $4""",
+                                  WHERE strpos(lower(regexp_replace(n,'[[:space:]]','','g')),lower($3))>0))
+               ORDER BY (r.eid::text=$3) DESC, (state IN ('waiting','finishing','live')) DESC,
+                        eid DESC LIMIT 9 OFFSET $4""",
             self.guild,
             state,
-            query,
+            "".join(query.split()).removeprefix("#"),
             offset,
         )
 

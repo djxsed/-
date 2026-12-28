@@ -96,7 +96,11 @@ class Config:
             return value
 
         def snowflake(name):
-            val = need(name)
+            val = (
+                "1359513063060930650"
+                if name == "QA_CHANNEL_ID" and not env.get(name)
+                else need(name)
+            )
             if not val.isascii() or not val.isdigit() or not 15 <= len(val) <= 20:
                 raise ValueError(f"{name} 값에는 ID 숫자만 붙여 넣으세요.")
             return int(val)
@@ -122,7 +126,9 @@ class Config:
         # Render에 따옴표 또는 Authorization 헤더 값을 붙여 넣어도 Bearer가 중복되지 않게 한다.
         def api_key(name):
             value = env.get(name, "").strip().strip(chr(34) + chr(39)).strip()
-            value = re.sub(r"^(?:authorization\s*:\s*)?bearer(?:\s+|$)", "", value, flags=re.I)
+            value = re.sub(
+                r"^(?:authorization\s*:\s*)?bearer(?:\s+|$)", "", value, flags=re.I
+            )
             return value.strip().strip(chr(34) + chr(39)).strip()
 
         paid = api_key("OPENAI_API_KEY")
@@ -152,11 +158,7 @@ class Quota:
         now = self.clock()
 
         if now - self.swept >= 600:
-            self.history = {
-                k: v
-                for k, v in self.history.items()
-                if now - v[-1] < 600
-            }
+            self.history = {k: v for k, v in self.history.items() if now - v[-1] < 600}
             self.swept = now
 
         key = (user, kind)
@@ -195,11 +197,7 @@ class Quota:
             # 안내, 오류, 중복 차단은 횟수에서 제외한다.
             now = self.clock()
 
-            recent = [
-                t
-                for t in self.history.get(key, [])
-                if now - t < 600
-            ]
+            recent = [t for t in self.history.get(key, []) if now - t < 600]
 
             self.history[key] = recent + [now]
 
@@ -211,9 +209,7 @@ class Quota:
 def plain(text: str, limit: int) -> str:
     value = " ".join(text.split())
 
-    value = discord.utils.escape_markdown(
-        discord.utils.escape_mentions(value)
-    )
+    value = discord.utils.escape_markdown(discord.utils.escape_mentions(value))
 
     value = value.replace("://", "∶//")
 
@@ -221,11 +217,7 @@ def plain(text: str, limit: int) -> str:
     units = value.encode("utf-16-le")
 
     if len(units) > 2 * limit:
-        return (
-            units[: 2 * (limit - 1)]
-            .decode("utf-16-le", errors="ignore")
-            + "…"
-        )
+        return units[: 2 * (limit - 1)].decode("utf-16-le", errors="ignore") + "…"
 
     return value
 
@@ -250,19 +242,13 @@ def review_text(tier: str, result: Verdict, basic: bool) -> str:
     scope = " · 필수 정보만 확인" if basic else ""
 
     if result.passed:
-        return (
-            f"**{tier} 캐릭터 통과{scope}**\n"
-            "첫 게시글에 ✅를 달았어요."
-        )
+        return f"**{tier} 캐릭터 통과{scope}**\n첫 게시글에 ✅를 달았어요."
 
-    lines = [
-        f"**{tier} 캐릭터 불통과{scope}**"
-    ]
+    lines = [f"**{tier} 캐릭터 불통과{scope}**"]
 
     for label, reason, change in result.issues[:6]:
         lines.append(
-            f"• **{plain(label, 25)}**  "
-            f"{plain(reason, 80)} → {plain(change, 102)}"
+            f"• **{plain(label, 25)}**  {plain(reason, 80)} → {plain(change, 102)}"
         )
 
     # 첫 메시지 수정 및 재검사 안내를 강제로 추가하지 않는다.
@@ -272,10 +258,7 @@ def review_text(tier: str, result: Verdict, basic: bool) -> str:
 
 
 def marked(message) -> bool:
-    return any(
-        r.me and str(r.emoji) == CHECK
-        for r in message.reactions
-    )
+    return any(r.me and str(r.emoji) == CHECK for r in message.reactions)
 
 
 END_LINE = re.compile(r"^[ \t]*\[캐신끝\][ \t]*\r?$", re.MULTILINE)
@@ -302,6 +285,7 @@ def author_comment(message, author_id: int) -> bool:
 
 async def read_application(thread, first) -> tuple[list[str], Revision]:
     """후술한 내용과 다른 항목을 구분할 수 있도록 원글과 작성자 댓글의 경계를 보존한다."""
+
     async def messages():
         yield first
         async for reply in thread.history(limit=None, after=first, oldest_first=True):
@@ -314,7 +298,7 @@ async def read_application(thread, first) -> tuple[list[str], Revision]:
     end_id = None
     async for message in messages():
         end = END_LINE.search(message.content)
-        text = message.content[:end.start()] if end else message.content
+        text = message.content[: end.start()] if end else message.content
         if text.strip():
             parts.append(text.rstrip() if end else text)
         ids.add(message.id)
@@ -447,7 +431,9 @@ class Service:
         except Exception as exc:
             log.warning("역할 누락 안내 실패 (%s)", type(exc).__name__)
 
-    async def review(self, interaction, tier: str, *, publish: bool = False, ai=None, bill=None) -> str:
+    async def review(
+        self, interaction, tier: str, *, publish: bool = False, ai=None, bill=None
+    ) -> str:
         thread = self.eligible(interaction)
 
         if tier not in TIERS:
@@ -468,9 +454,7 @@ class Service:
                 first.author.id != interaction.user.id
                 and not interaction.permissions.manage_threads
             ):
-                raise Notice(
-                    "이 신청서의 작성자만 검사할 수 있어요."
-                )
+                raise Notice("이 신청서의 작성자만 검사할 수 있어요.")
 
             parts, snapshot = await read_application(thread, first)
             if tier == "오리진":
@@ -521,7 +505,9 @@ class Service:
                 try:
                     final = await thread.fetch_message(thread.id)
                     _, current = await read_application(thread, final)
-                    verified = current == snapshot and self.passed.get(thread.id) is snapshot
+                    verified = (
+                        current == snapshot and self.passed.get(thread.id) is snapshot
+                    )
                 finally:
                     if not verified:
                         self.passed.pop(thread.id, None)
@@ -547,9 +533,14 @@ class Service:
 
             async def announce():
                 try:
-                    await thread.send(result, allowed_mentions=NO_PINGS, suppress_embeds=True)
+                    await thread.send(
+                        result, allowed_mentions=NO_PINGS, suppress_embeds=True
+                    )
                 except discord.Forbidden:
-                    raise Notice("검사 결과를 공개하지 못했어요. 봇의 ‘스레드에서 메시지 보내기’ 권한을 확인해 주세요.") from None
+                    raise Notice(
+                        "검사 결과를 공개하지 못했어요. 봇의 ‘스레드에서 메시지 보내기’ 권한을 확인해 주세요."
+                    ) from None
+
             try:
                 if bill is not None:
                     await bill.deliver(announce)
@@ -557,18 +548,16 @@ class Service:
                     await announce()
             except BaseException:
                 if verdict.passed and self.passed.get(thread.id) is snapshot:
-                    self.passed.pop(thread.id,None)
+                    self.passed.pop(thread.id, None)
                     if not had_check:
-                        await latest.remove_reaction(CHECK,bot_user)
+                        await latest.remove_reaction(CHECK, bot_user)
                 raise
             if verdict.passed and self.passed.get(thread.id) is snapshot:
                 await self.grant_review_roles(interaction.guild, first)
             return f"{tier} 캐릭터 검사 결과를 이 게시글에 공개했어요."
 
     async def origin(self, interaction, first, snapshot: Revision) -> str:
-        staff = interaction.guild.get_channel(
-            self.cfg.staff
-        )
+        staff = interaction.guild.get_channel(self.cfg.staff)
 
         if not isinstance(staff, discord.TextChannel):
             raise Notice(
@@ -578,10 +567,7 @@ class Service:
 
         now = self.quota.clock()
 
-        while (
-            self.sent
-            and next(iter(self.sent.values())) <= now
-        ):
+        while self.sent and next(iter(self.sent.values())) <= now:
             self.sent.popitem(last=False)
 
         key = digest(
@@ -591,8 +577,7 @@ class Service:
 
         if key in self.sent:
             raise Notice(
-                "이 버전은 이미 관리실에 전달했어요. "
-                "운영진의 검토를 기다려 주세요."
+                "이 버전은 이미 관리실에 전달했어요. 운영진의 검토를 기다려 주세요."
             )
 
         await self.unmark(
@@ -621,10 +606,15 @@ class Service:
                 await self.review_archive.queue_review(first.id, snapshot.signature)
                 self.persisted.add(first.id)
                 if self.manual.get(first.id) != snapshot.signature:
-                    await self.review_archive.remove_review(first.id, snapshot.signature)
+                    await self.review_archive.remove_review(
+                        first.id, snapshot.signature
+                    )
                     self.persisted.discard(first.id)
             except Exception as exc:
-                log.warning("오리진 대기 저장 실패 (%s) · 이번 실행 중에만 승인 가능", type(exc).__name__)
+                log.warning(
+                    "오리진 대기 저장 실패 (%s) · 이번 실행 중에만 승인 가능",
+                    type(exc).__name__,
+                )
         elif len(self.manual) > 2048:
             self.manual.popitem(last=False)
         self.sent[key] = now + 600
@@ -637,19 +627,14 @@ class Service:
             "운영진이 직접 검토할 때까지 기다려 주세요."
         )
 
-    async def ask(self, interaction, question: str, *, ai=None, bill=None, publish=False) -> str:
-        if (
-            interaction.guild_id != self.cfg.guild
-            or interaction.channel_id != self.cfg.qa
-        ):
-            raise Notice(
-                "질의응답방에서 `/질문`을 사용해 주세요."
-            )
+    async def ask(
+        self, interaction, question: str, *, ai=None, bill=None, publish=False
+    ) -> str:
+        if interaction.guild_id != self.cfg.guild:
+            raise Notice("서버 안에서 질문해 주세요.")
 
         if not question.strip() or len(question) > 1000:
-            raise Notice(
-                "질문을 1~1,000자로 입력해 주세요."
-            )
+            raise Notice("질문을 1~1,000자로 입력해 주세요.")
 
         with self.quota.use(
             interaction.user.id,
@@ -662,14 +647,15 @@ class Service:
             )
 
             result = (
-                f"**질문**  {plain(question, 405)}\n\n"
-                f"**답변**  {plain(answer, 1050)}"
+                f"**질문**  {plain(question, 405)}\n\n**답변**  {plain(answer, 1050)}"
             )
-            if not publish:
+            if not publish or interaction.channel_id != self.cfg.qa:
                 return result
 
             async def announce():
-                await interaction.channel.send(result, allowed_mentions=NO_PINGS, suppress_embeds=True)
+                await interaction.channel.send(
+                    result, allowed_mentions=NO_PINGS, suppress_embeds=True
+                )
 
             if bill is not None:
                 await bill.deliver(announce)

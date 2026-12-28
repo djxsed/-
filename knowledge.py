@@ -82,7 +82,9 @@ class Knowledge:
                 ch = o.guild.get_channel(cid)
                 rows = []
                 if self.allowed(ch, config["scope"]):
-                    async for m in ch.history(limit=150):
+                    async for m in ch.history(
+                        limit=40 if config.get("latest") else 150
+                    ):
                         if m.webhook_id or m.author.bot or not m.content:
                             continue
                         author = m.author
@@ -224,8 +226,10 @@ class Knowledge:
         rows = list(self.cache[key][1])
         if local:
             rules = o.bot.service.ai.rules
+            from .topics import select
+
             for label, value in (
-                ("질문 기준", rules.qa),
+                ("질문 기준", select(rules.qa, q)),
                 ("공개 세계관", WORLD),
                 ("캐검 기준", rules.review if admin else ""),
             ):

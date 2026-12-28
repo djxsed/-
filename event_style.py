@@ -12,7 +12,9 @@ ATTACK = re.compile(
     r"(?:향해|노리며|에게|한테).{0,28}(?:참격|검격|연격|연타|베기|난타)\s*$|"
     r"(?:참격|검격|검기|화살|주먹|칼날|불길|일격|화염).{0,35}(?:강타|가르려|베려|향해.{0,10}(?:나아|쇄도|쏟아|날아|뻗)|덮친|내리꽂|강습|가른다)|"
     r"찌르려|찌르기|절단(?:시|한|하)|내리꽂|내려찍|쳐내려|쏘려|베려|"
-    r"(?:킥|펀치|어퍼컷|발차기|몸통박치기)(?:\s*$|[을를]?\s*(?:날|가|시|때|먹|꽂|해|한|하))|"
+    r"(?:공격|참격|타격|연격|검격|난타)[을를]?\s*(?:연달아|연속으로|반복(?:하여|해|한|하|했)|거듭(?:하|한))\s*(?:시도|가[하한]|퍼붓|이어|$)|"
+    r"(?:등|복부|옆구리|정면|다리|안면|머리|턱|목|발목)[을를]?\s*(?:노려\s*)?(?:걷어[찬차]|차올[리린]|후려[찬차]|쓸어\s*[찬차]|내려[친치]|찌른|강타)|"
+    r"(?:킥|펀치|어퍼컷|발차기|옆차기|돌려차기|앞차기|뒤차기|내려차기|무릎차기|몸통박치기)(?:\s*$|[을를]?\s*(?:날|가|시|때|먹|꽂|해|한|하))|"
     r"후려(?:치|친|차|찬)|찌른|찌르며|찔러|내리(?:치|친|꽂)|내려찍|찍어누르|"
     r"휘두(?:르|른)|베어|베었|베다|베며|쏘아|쏜다|발사(?:한|하|했|된|되)|"
     r"가격(?:한|하|했)|강타(?:한|하|했)|타격(?:한|하|했)|들이받|날려|"
@@ -23,7 +25,7 @@ ATTACK = re.compile(
     r"두들겨|던진다|후려갈긴|휘둘렀|주먹을.{0,10}지른|들이민다"
 )
 PREP = re.compile(
-    r"시도하지|시도할까|시도를 멈|하려다 포기|공격한\s*(?:이유|사실|거|게|건|자)|준비|연습|하지\s*않|하지\s*못|공격할\s*까|않기로|(?:하|르|리)려다\s*멈|(?:말|소리)만"
+    r"(?:휘두르|찌르|내리치|베|공격하|반격하|차|쏘|때리)는\s*대신|시도(?:했으나|하려다|하기 전|하려 했|하려고)|(?:날리|날아가|휘두르|때리|공격하|반격하|쏘|베|차|찌르)지\s*(?:않|못)|시도하지|시도할까|시도를 멈|하려다 포기|공격한\s*(?:이유|사실|거|게|건|자)|준비|연습|하지\s*않|하지\s*못|공격할\s*까|않기로|(?:하|르|리)려다\s*멈|(?:말|소리)만"
 )
 COUNTER = re.compile(
     r"반격(?:을\s*가|한|하|했)|되받아|맞받아|되쏘|되돌려|역습|되던[지진]|되친"
@@ -58,7 +60,7 @@ def action_only(text):
 
 # 접수 한 건 안에서도 이미 쏜 공격과 그 뒤 실패한 시도를 따로 판단한다.
 _WINDUP = re.compile(
-    r"(?:휘두르|베|찌르|쏘|치|던지|발사하|공격하|날리|내리찍|반격하|내지르)려\s*(?:하[나였]|했으나|했지만|다[가]?|는 순간|하지만|는데|던)|(?:참격|공격|반격|일격|시전).{0,14}(?:직전|하려[고다]|시도했으나)"
+    r"(?:옆차기|앞차기|돌려차기|발차기|공격|반격|참격)[을를]?\s*(?:시도하(?:지만|려다|려\s*하나)|시도했(?:으나|지만))|(?:휘두르|베|찌르|쏘|치|던지|발사하|공격하|날리|내리찍|반격하|내지르)려\s*(?:하[나였]|했으나|했지만|다[가]?|는 순간|하지만|는데|던)|(?:참격|공격|반격|일격|시전).{0,14}(?:직전|하려[고다]|시도했으나)"
 )
 _STOPPED = re.compile(
     r"무릎.{0,6}(?:꿇|꺾|접)|주저앉|쓰러|멈[춰춘췄]|기절|실패|불발|중단|포기|못하|못했|놓치|거둬|거두|힘이 풀|의식을 잃|휘두르지 못|막혔|시전을 취소|취소[했한하]|저지[돼되됐]|중지|멈추|빗나가기도 전"
@@ -119,11 +121,21 @@ _KNOCKED = re.compile(
 
 
 def is_attack(text):
-    raw = _KNOCKED.sub("", action_only(text))
+    raw = _KNOCKED.sub("", MARKER.sub("", action_only(text)))
     for start, end in reversed(list(_aborted(raw))):
         raw = raw[:start] + "\n" + raw[end:]
     return any(
-        ATTACK.search(s) and not PREP.search(s) and not _PAST_ATTACK.search(s)
+        ATTACK.search(s)
+        and not PREP.search(s)
+        and not _PAST_ATTACK.search(s)
+        and not re.search(
+            r"(?:옆차기|발차기|펀치|일격|주먹|참격)[이가].{0,28}(?:때리자|내리꽂히자|강타하자|적중하자).{0,28}(?:밀려|날아가|꺾|쓰러|무너|휘청)",
+            s,
+        )
+        and not re.search(
+            r"(?:차기|공격|참격|펀치)[을를]?\s*(?:시도하다가|시도하던|시도한 적|시도한 기억|시도했다면)",
+            s,
+        )
         for s in re.split(r"[\n.!?。]", raw)
     )
 
@@ -159,6 +171,18 @@ def signals(lines, leads=()):
     return {
         "화자수": len({row.get("화자") for row in lines}),
         "공격후보_행번호": attacks,
+        "명시된_공격대상": [
+            name
+            for name in leads
+            if any(
+                re.search(
+                    re.escape(name)
+                    + r"(?:에게|한테|[을를]\s*향해|의\s*(?:등|복부|옆구리)|\s*방향)",
+                    action_only(lines[i - 1]["지문"]),
+                )
+                for i in attacks
+            )
+        ],
         "참가자간_행동": others,
         "이미지첨부_행번호": art,
         "질문수": sum(
@@ -238,8 +262,7 @@ STYLE_RULE = """한국어 실시간 극본이다. 인물마다 평소 호칭·�
 한 메시지 안에서 말과 행동을 교차할 수 있다. 행동 첫머리에 〔순서:대행대행〕처럼 표기한다. 대=대사 묶음, 행=행동 묶음이다.
 대행, 행대행, 대행대, 대행대행 등 필요한 순서만 쓴다. 대사와 행동은 각각 해당 칸에 등장 순서대로 줄바꿈해 넣고 같은 종류를 두 번 배치할 때는 두 줄 이상 쓴다.
 줄 수는 목표다. 분량을 채우는 복창이나 어색한 절단을 피하고, 한두 줄 차이가 나도 같은 호흡은 함께 둔다. 직전 장면과 똑같은 시작·마무리가 반복되면 다른 호흡을 택한다. 한 배역의 대사를 2~3개의 짧은 호흡으로 나눌 수 있다. 한 턴을 무언의 해설로 끝내지 않는다. 효과음 앞에서 줄을 바꾼다.
-기본은 시스템이 행동 묘사에만 -# 을 붙인다. 대사와 효과음·기술 선언은 별도 줄에 두고 대사에 -# 을 쓰지 않는다. 속삭임은 *기울임*, 외침과 기술 선언은 ## , 절정의 한 줄은 # 을 맨 앞에 붙인다.
-일상 대화·가벼운 감탄·설명에 제목을 달지 않는다. 감정이 터지거나 전황을 바꾸는 선언이 있을 때만 큰 글씨 한 줄을 고른다. 같은 줄 맨 앞에 서식 하나만 둔다. 대사는 인라인 코드로 감싸지 않는다.
+기본 양식의 행동은 시스템이 작은 글씨로 조판한다. 일상 대화와 설명에는 제목을 달지 않는다.
 상대가 건넨 구체적 말이나 시도에 답하면서 내가 원하거나 숨기고 싶은 것, 취향, 두려움, 양보할 수 없는 이유 중 지금 관련된 하나를 드러낸다. 조용한 식사에선 좋아하는 맛과 이유로 내가 먼저 주문하듯, 전투에서도 그 이유가 표적·기술·희생을 바꾸게 한다. 상대가 바로 받아칠 제안·행동·빈틈을 남긴다. 설정에 없는 과거 사건은 만들지 않는다.
 실제 소리가 나는 큰 충돌·붕괴·변신은 재질에 맞는 독립된 〔효과음: 카가각—!〕과 물리적 여파를 보여 준다. 기술명과 수치는 확인된 것만 〔기술명 · 위력 6〕처럼 쓴다.
 자동은 장면에 따라 인용문·본문·제목을 직접 섞는다. 직접 양식에서는 사용자가 지정한 서식과 순서를 우선하며 순서 표지를 쓰지 않는다. 예시 복사, 링크, 이미지 번호, 코드 블록 금지."""
@@ -403,7 +426,7 @@ def direct_template(writing):
 
 # 모델이 따옴표, 강조, 인라인 코드 안쪽에 다시 제목을 쓰기도 한다.
 _NESTED = re.compile(
-    r'^([*~_"“「\x60]*\s*)(?:\\?(-?\#(?:\\?\#){0,2}|>))(?=\s|[#＃]|-#|[“"*_\x60])\s*'
+    r'^([*~_"“「\x60]*\s*)(?:\\?(-?\#(?:\\?\#){0,2}|>))(?=\s|[#＃]|-#|[“”"「」*_\x60가-힣A-Za-z]|$)\s*'
 )
 _LOUD = re.compile(
     r"비켜|피해|도망|멈춰|안 돼|살려|위험|덤벼|죽어|소리쳐|외친|절규|울부짖|고함|흐아|으아|꺄하|아하하|[!！]{2,}|FORM CHANGE|해방|변신|필살",
@@ -433,6 +456,22 @@ def sound_only(row):
     return bool(clean and all(_SOUND.fullmatch(word) for word in clean.split()))
 
 
+def _balanced_emphasis(text):
+    # Discord의 강조는 각 행에서 닫아야 한다. 다른 행까지 이어진 외곽 표지만 보정한다.
+    for mark in ("***", "**", "*", "~~", "__", "_"):
+        if not (text.startswith(mark) or text.endswith(mark)):
+            continue
+        if text.startswith(mark) and text.endswith(mark) and len(text) > len(mark) * 2:
+            break
+        if text.count(mark) == 1:
+            if text.startswith(mark) and not text.endswith(mark[0]):
+                text += mark
+            elif text.endswith(mark) and not text.startswith(mark[0]):
+                text = mark + text
+            break
+    return text
+
+
 def stage_line(
     text, *, speech=False, mode="기본", indent=1, template="", intense=False
 ):
@@ -440,7 +479,7 @@ def stage_line(
     text = _ORDER.sub("", text).strip()
     text = re.sub(r"[\x60ˋ]{2,}", "", text)
     token, text = split_heading(text)
-    if not text:
+    if not text or re.fullmatch(r'[\s#*~_>“”"「」\x60-]+', text):
         return ""
     heading = token + " " if token else ""
     if mode != "직접" and (QUOTED.fullmatch(text) or re.match(r'^[*_]+["“]', text)):
@@ -475,7 +514,9 @@ def stage_line(
     if speech:
         if heading == "-# ":
             heading = ""
-        text = text.strip(' "“”')
+        text = text.strip(' "“”「」')
+        if mode != "직접":
+            text = _balanced_emphasis(text)
         if not text:
             return ""
         if not heading and len(text) < 75 and (intense or _LOUD.search(text)):
@@ -624,9 +665,48 @@ _FAILED_COUNTER = re.compile(
 )
 
 
+_OUTGOING = re.compile(
+    r"쓸어[가-힣 ]{0,4}[찬차]|쳐올[리린]|밀어[넣낸내]|후려|내지[르른]|질러|뿜어|"
+    r"찔러|내려[치친]|찍어|걷어|파고[든들]|휘둘|찔[러렀]|휩[쓸쓴]|쏟아|쏘아|던[져진]|"
+    r"붙잡|낚아채|쥐어[짜잡]|묶어|기폭|덮[친쳐]|폭발시|갈겨|꿰뚫|갈라놓|휘감아|"
+    r"발동[하한]|시전[하한]|발사|내리[찍꽂]|쳐박|베[어었]|벤다|날[리린]|방출|터뜨[리린]"
+)
+
+
+def real_counter(text):
+    """‘반격’ 표지, 후퇴, 방어 자세와 실제로 실행한 수를 분리한다."""
+    body = MARKER.sub("", action_only(take_order(text)[1]))
+    for row in re.split(r"[.!?。\n]", body):
+        row = re.sub(r"^.*(?:지 않고|지 못하고|대신|지만,)\s*", "", row)
+        if not row or PREP.search(row) or _PAST_ATTACK.search(row):
+            continue
+        if re.search(
+            r"지\s*(?:않|못)|하려다|직전|기다[리린]|준비|다짐|반격할|반격이 불가|반격을? 포기|실패|하려는 듯|려\s*한다",
+            row,
+        ):
+            continue
+        if re.search(
+            r"(?:공격|일격|참격|발차기|주먹|옆차기|검격|화살|일격)[이가에].{0,26}(?:때리자|밀려|맞아|꺾|피격|무너|막아|받아|쳐낸)",
+            row,
+        ):
+            continue
+        if re.search(r"(?:휘두[르른]|휘둘러).{0,18}(?:막|쳐내|받아내|방어|흘려)", row):
+            continue
+        # 표지나 '반격한다' 한마디로는 실제 궤적을 대신할 수 없다.
+        row = re.sub(
+            r"(?:반격|공격|역습)(?:[을를]\s*시도)?(?:했|하|한)[가-힣]*", "", row
+        )
+        row = re.sub(
+            r"(?:자루|칼자루|손잡이|검|칼|무기|손)[을를]?\s*(?:붙잡|쥐어잡)", "", row
+        )
+        if is_attack(row) or _OUTGOING.search(row) or COUNTER.search(row):
+            return True
+    return False
+
+
 def failed_counter(text):
     text = MARKER.sub("", take_order(text)[1]).strip()
-    if not text:
+    if not text or not real_counter(text):
         return True
     last = PAUSE.split(text)[-1]
     return bool(
@@ -646,9 +726,7 @@ def quality_issue(out, previous, profile):
         counter = combat.get("counter", "").strip()
         impact = combat.get("impact", "").strip()
         if not DISABLED.search(acted + impact):
-            if not (
-                not failed_counter(counter) or is_attack(acted) or COUNTER.search(acted)
-            ):
+            if not (not failed_counter(counter) or real_counter(acted)):
                 return "공격의 충돌 결과와 같은 턴의 실제 반격이 빠졌다."
             if not impact and not DEFLECT.search(acted):
                 return "선행 공격에 대한 방어나 피격 묘사가 빠졌다."
@@ -715,10 +793,26 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
         for text in (combat.get(k, "").strip() for k in ("impact", "counter"))
     )
     if combat.get("state") == "대상아님" and not impact and not counter:
-        return
+        if name not in profile.get("명시된_공격대상", []):
+            return
+        combat["state"] = "반격"
     out["combat_actor"] = name
     explicit = bool(combat.get("actor", "").strip()) and combat.get("state") == "반격"
+    last = action_only(attacks[-1]["지문"])
+    close = bool(
+        re.search(
+            r"근접|옆차기|돌려차기|발차기|앞차기|뒤차기|주먹|팔꿈치|잡아채|[123]\s*m\s*이내",
+            last,
+        )
+    )
     disabled = combat.get("state") == "반격불가" or DISABLED.search(action + impact)
+    if close and not (
+        disabled or closing or out.get("finished") or out.get("limited_guard")
+    ):
+        # 반격 필드를 통째로 누락한 경우에도 실제 접촉이 확인된 근접 응수는 유지한다.
+        explicit = explicit or bool(
+            actor and re.search(r"옆차기|발차기|주먹|팔꿈치|돌려차기", last)
+        )
     # 충돌 칸이 비고 반격만 올 때도 공격의 순서를 지킨다.
     if (
         explicit
@@ -769,19 +863,28 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
                 )
         return
     if counter and not failed_counter(counter):
-        if counter not in action:
+        clean_counter = re.sub(r"[\W_]", "", MARKER.sub("", counter))
+        same = any(
+            real_counter(line)
+            and SequenceMatcher(
+                None, clean_counter, re.sub(r"[\W_]", "", MARKER.sub("", line))
+            ).ratio()
+            > 0.76
+            for line in action.splitlines()
+        )
+        if counter not in action and not same:
             roles.append(
                 {"name": name, "action": counter, "speech": "", "kind": "반격"}
             )
         return
-    if COUNTER.search(action) or is_attack(action):
+    if real_counter(action):
         return
     if closing or out.get("finished"):
         return
     if (
         counter
         and failed_counter(counter)
-        and re.search("잡히지 않|못|경련|휘청|무너|쓰러|꺾|놓친|놓쳐", counter + impact)
+        and re.search("잡히지 않|못|경련|휘청|무너|쓰러|꺾|놓친|놓쳐", counter)
     ):
         out["short_window"] = True
         last_part = next((p for p in reversed(roles) if p["name"] == name), None)
@@ -803,27 +906,43 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
         out["short_window"] = True
         return
     # 연출과 본문 모두 반격을 생략한 경우에만 짧은 후속 동작을 보완한다.
-    last = QUOTED.sub("", attacks[-1]["지문"])
+    if re.search(
+        r"공격하지 않|반격하지 않|싸우지 않|공격을 멈|공격하지 못|칼을 거[둔두]|공격을 포기|검을 거[둔두]",
+        action,
+    ):
+        return
     if re.search(
         "휴전|항복|전투를 멈|동료가 되|공격을 거두",
         action + "\n".join(x["지문"] for x in lines),
     ):
         return
-    if re.search(
-        r"광선|화살|검기|쏘|발사|총알|사격|원거리|휘청|밀려|내몰|부러|꺾이|날아[오가들든온간]|시야.{0,8}(?:가리|가린|차단)|원격|사각",
-        last + impact,
+    displaced = re.search(
+        r"날아[가간갔]|벽을 뚫|멀리|쓰러|부러|기절|거리[가를] 벌", impact + action
+    )
+    if displaced or (
+        not close
+        and re.search(
+            r"광선|화살|검기|쏘|발사|총알|사격|원거리|휘청|밀려|내몰|부러|꺾이|날아[오가들든온간]|시야.{0,8}(?:가리|가린|차단)|원격|사각",
+            last + impact,
+        )
     ):
         out["short_window"] = True
         if not re.search("틈|빈 곳|약점|기회|노출", impact + action):
             detail = "방금 충격이 파고든 쪽만큼은 방어가 뒤늦게 따라붙는다. 같은 선을 노릴 틈이 한 번 더 열린다."
             roles.append({"name": name, "action": detail, "speech": "", "kind": "방어"})
         return
-    if not re.search(
+    if not close and not re.search(
         "검|낫|칼|참격|검격|팔|주먹|킥|발차기|펀치|무릎|손톱|어퍼컷|몸통", last
     ):
         out["short_window"] = True
         return
-    if re.search("낫|검|칼|참격", last):
+    if re.search("옆차기|돌려차기|발차기|앞차기|뒤차기", last):
+        follow = (
+            "발이 거둬지기 전, 밀린 쪽으로 몸을 틀어 상대의 옆구리를 향해 어깨를 들이민다."
+            if "어깨를 들이민다" not in previous
+            else "발끝이 빠져나가는 쪽을 따라 반 바퀴 돌며, 상대의 디딤발을 낮게 쓸어 찬다."
+        )
+    elif re.search("낫|검|칼|참격", last):
         follow = (
             "날이 지나간 안쪽으로 몸을 접어 들어가 무기를 쥔 손목을 아래에서 쳐올린다."
         )

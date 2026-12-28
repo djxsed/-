@@ -2,7 +2,7 @@
 
 import re
 
-SCENE_REV = "RP-R12"
+SCENE_REV = "RP-R13"
 
 
 def actor_name(text, allowed):
@@ -103,11 +103,22 @@ def repair_turn(data, schema, request=None):
         minutes = int(match[1])
     out["minutes"] = minutes if type(minutes) is int and minutes >= 0 else 6
     # 무료 응답에서 흔한 필드명만 복원한다. 임의의 키나 운영자 메모는 본문으로 옮기지 않는다.
-    raw_roles = data.get("roles")
-    if not raw_roles and (data.get("name") or data.get("speaker")):
+    raw_roles = data.get("roles") or data.get("배역") or data.get("주연")
+    if not raw_roles and any(data.get(k) for k in ("name", "speaker", "이름", "화자")):
         raw_roles = [data]
     if isinstance(raw_roles, dict) and not any(
-        k in raw_roles for k in ("name", "speaker", "action", "speech", "dialogue")
+        k in raw_roles
+        for k in (
+            "name",
+            "speaker",
+            "action",
+            "speech",
+            "dialogue",
+            "이름",
+            "화자",
+            "행동",
+            "대사",
+        )
     ):
         raw_roles = [
             dict(value, name=key)
@@ -118,6 +129,22 @@ def repair_turn(data, schema, request=None):
     def public(row, *keys):
         return next((val for key in keys if (val := _text(row.get(key)))), "")
 
+    def with_skill(row, name, action):
+        # 별도 필드에 담긴 이름은 해당 주연의 공개 목록과 실제 동작이 모두 일치해야 복구한다.
+        skill = public(row, "skill", "skill_name", "기술명", "스킬명")
+        if not skill or skill in action or not action:
+            return action
+        known = request.get("배역별_연기", {}).get(name, {}).get("공개_기술명", [])
+        if skill not in known:
+            return action
+        from .event_style import real_counter
+
+        if real_counter(action) and not re.search(
+            r"봉인|회상|불발|실패|취소|사용 불가|준비|못하|상대의", action
+        ):
+            return action + "〔공격 · " + skill + "〕"
+        return action
+
     out["roles"] = []
     for row in _rows(raw_roles):
         if not isinstance(row, dict):
@@ -126,11 +153,12 @@ def repair_turn(data, schema, request=None):
         sound = public(row, "sfx", "효과음")
         if sound and len(sound) <= 42 and "\n" not in sound and sound not in action:
             action = ("〔효과음: " + sound.strip("〔〕\x60 ") + "〕\n" + action).strip()
+        name = public(row, "name", "speaker", "character", "이름", "화자")
         out["roles"].append(
             {
-                "name": public(row, "name", "speaker", "character", "이름"),
+                "name": name,
                 "speech": public(row, "speech", "dialogue", "say", "대사"),
-                "action": action,
+                "action": with_skill(row, name, action),
             }
         )
     out["extras"] = [
@@ -139,13 +167,17 @@ def repair_turn(data, schema, request=None):
         if isinstance(row, dict)
     ]
     if "combat" in props:
-        combat = data.get("combat")
+        combat = data.get("combat") or data.get("전투")
         if not isinstance(combat, dict):
             combat = {}
         out["combat"] = {
-            k: _text(combat.get(k)) for k in ("actor", "impact", "counter")
+            "actor": public(combat, "actor", "name", "배역", "이름", "주연"),
+            "impact": public(combat, "impact", "충돌", "피격", "방어", "피격결과"),
+            "counter": public(combat, "counter", "반격", "counterattack"),
         }
-        state = _text(combat.get("state"))
+        c = out["combat"]
+        c["counter"] = with_skill(combat, c["actor"], c["counter"])
+        state = public(combat, "state", "상태")
         out["combat"]["state"] = (
             state
             if state

@@ -22,4 +22,6 @@ services:
       - key: STAFF_CHANNEL_ID
         sync: false
       - key: QA_CHANNEL_ID
+        value: "1359513063060930650"
+      - key: DATABASE_URL
         sync: false

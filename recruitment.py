@@ -11,7 +11,9 @@ import discord
 from ai import Notice
 from service import NO_PINGS, plain
 
+from . import event_store
 from .event_ai import clean, clip
+from .event_timing import PREPARE_SECONDS
 
 CHECK = "✅"
 OPEN = ("scheduled", "live", "posting")
@@ -151,18 +153,61 @@ async def get_post(api, e):
     return post
 
 
+def matches(post, content, buttons):
+    if post.content != content:
+        return False
+    current = [b for row in post.components for b in row.children]
+    fields = ("custom_id", "url", "style", "label", "disabled")
+    return len(current) == len(buttons.children) and all(
+        all(getattr(old, key, None) == getattr(new, key, None) for key in fields)
+        for old, new in zip(current, buttons.children)
+    )
+
+
 async def update_board(post, e, guild, *, force=False):
-    """재시작 후에도 투표는 대조하되 내용과 버튼이 같은 공고는 다시 쓰지 않는다."""
+    """내용과 버튼이 같은 공고는 다시 쓰지 않는다."""
     content, buttons = board(e), view(e, guild)
-    if not force and post.content == content:
-        current = [b for row in post.components for b in row.children]
-        fields = ("custom_id", "url", "style", "label", "disabled")
-        if len(current) == len(buttons.children) and all(
-            all(getattr(old, key, None) == getattr(new, key, None) for key in fields)
-            for old, new in zip(current, buttons.children)
+    if force or not matches(post, content, buttons):
+        await post.edit(content=content, view=buttons, allowed_mentions=NO_PINGS)
+
+
+async def restore_board(engine, snapshot):
+    """재접속 중 투표를 읽는 동안 이벤트 시작과 턴 진행을 막지 않는다."""
+    # 시작·이동 안내 시점에 어차피 refresh에서 투표와 공고를 함께 갱신한다.
+    if snapshot.announce or (
+        snapshot.state == "scheduled"
+        and snapshot.start <= event_store.now() + PREPARE_SECONDS
+    ):
+        return
+    api = engine.api
+    post = await get_post(api, snapshot)
+    ids = await voters(post)
+    if sorted(ids) == snapshot.checked and matches(
+        post, board(snapshot), view(snapshot, api.cfg.guild)
+    ):
+        return
+    async with engine.db.claim(snapshot.eid) as (event, save):
+        # 조회 중 직접 신청·취소했거나 다른 회차로 바뀐 경우 최신 기록을 덮지 않는다.
+        if (
+            event.state not in OPEN
+            or not event.migrated
+            or event.announce
+            or any(
+                getattr(event, field) != getattr(snapshot, field)
+                for field in (
+                    "version",
+                    "news",
+                    "recruitment",
+                    "checked",
+                    "participants",
+                )
+            )
         ):
             return
-    await post.edit(content=content, view=buttons, allowed_mentions=NO_PINGS)
+        if sorted(ids) != event.checked:
+            reconcile(event, ids)
+            await save()
+        await update_board(post, event, api.cfg.guild)
 
 
 async def refresh(api, e, save, *, repair=False):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from .event_acting import can_speak
+from .event_acting import can_speak, expressive
 from .event_memory import terms
 from .event_style import DISABLED, action_only, take_order
 
@@ -401,6 +401,19 @@ class Response:
             or self.aftermath
             and not self.related("\n".join(p["speech"] + p["action"] for p in kept))
         )
+        # 다른 주연의 잘못된 개입 때문에 이미 쓴 피격과 반격까지 대기 동작으로 바뀌지 않게 한다.
+        if replace_all and self.attack:
+            response = [
+                p
+                for p in kept
+                if p["name"] == out.get("combat_actor", main)
+                and p.get("kind") in ("피격", "방어", "반격")
+                and not any(n != p["name"] and n in p["action"] for n in self.available)
+            ]
+            if response:
+                kept[:] = response
+                replace_all = False
+                bad_cast = True
         if replace_all:
             # 강제로 일으켜 세우지 않는다. 의식을 잃은 연기자의 현재 상태가 먼저다.
             down = next(
@@ -423,7 +436,12 @@ class Response:
 
     def reaction(self, name):
         """재작성에도 대응이 없을 때만 사용한다. 새 부상·관계·승패를 확정하지 않는다."""
-        polite = bool(re.search("존댓말|존대|경어", self.e.cast[name].get("info", "")))
+        info = self.e.cast[name].get("info", "")
+        polite = bool(
+            re.search("존댓말|존대|경어", info)
+            and not re.search("존대하지 않|반말", info)
+        )
+        wild = expressive(info)
         if self.attack:
             act = "다가오는 일격을 비껴내려 몸을 틀자 중심이 흔들린다. 자세를 추스르는 찰나 옆구리가 빈다."
             words = "큭…!" if not polite else "…이런!"
@@ -444,14 +462,30 @@ class Response:
                 else "…방금 그거, 끝까지 왔으면 나도 위험했어."
             )
         elif "피격 여파" in self.tags or "무릎 꿇음·쓰러짐" in self.tags:
-            act = "충격의 여파를 살피며 더 밀어붙이려던 기세를 거둔다. 상대가 몸을 추스를 만큼 거리를 남겨 둔다."
-            words = "…지금은 여기까지 하죠." if polite else "…이만하면 됐어."
+            act = "상대의 자세가 무너진 쪽으로 한 발 내딛는다. 급히 내딛은 발끝에 체중이 쏠린다."
+            words = "…아직 제 말 들리세요?" if polite else "…야, 내 말 들려?"
         elif "힘·변신 해제" in self.tags:
-            act = "기운이 사그라지는 걸 보고 경계를 늦춘다. 옆으로 물러나 길을 내준다."
+            act = "기운이 사그라지는 순간을 놓치지 않고 자세를 낮춘다. 방금까지 기운이 맺혀 있던 자리를 살핀다."
             words = "…이제야 보이는군요." if polite else "…그게 네 한계였나."
         else:
             act = "일행에게 향하던 시선을 거둔다. 먼저 입을 열려다 한 박자 늦게 털어놓는다."
             words = "제 판단이 너무 빨랐네요." if polite else "내가 너무 앞서갔군."
+        if wild and self.aftermath:
+            if "공격 시도 중단" in self.tags:
+                act = "맞부딪칠 줄 알았던 일격이 끊겼다. 앞으로 기울던 몸을 황급히 멈추다 웃음이 터진다."
+                if "힘·변신 해제" in self.tags:
+                    act += " 웃다 말고 기운이 꺼진 쪽으로 홱 고개를 돌린다."
+                words = (
+                    "하, 하하…! 잠깐만요, 딱 거기서 끊으시면 어떡해요!!"
+                    if polite
+                    else "푸핫…! 야, 잠깐! 거기서 끊는 게 어딨어!!"
+                )
+            elif "피격 여파" in self.tags:
+                words = (
+                    "하하핫! 설마 벌써 끝이에요?!"
+                    if polite
+                    else "아하핫! 설마 이걸로 끝이야?!"
+                )
         return {
             "name": name,
             "action": act,

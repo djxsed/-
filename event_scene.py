@@ -10,7 +10,7 @@ from .event_format import actor_name
 from .event_routes import key, scene_place
 from .event_style import outcomes
 
-SCENE_REV = "RP-R12"
+SCENE_REV = "RP-R13"
 
 _TEXT = {"type": "string"}
 LOCATION = obj(place=_TEXT)
@@ -74,7 +74,7 @@ _META = re.compile(
 
 _VOICE = re.compile(
     r"극존칭|존댓말|반말|하오체|사투리|말더듬|말을 더듬|말끝을 늘[이린]|독설|욕설|말수가 적|수다|"
-    r"광기|광적|호쾌|낙천|다혈질|소심|겁쟁이|장난기|장난꾸러기|거만|오만|자존심|신경질|건방|"
+    r"격정|감정적|호전|쾌락|광기|광적|호쾌|낙천|다혈질|소심|겁쟁이|장난기|장난꾸러기|거만|오만|자존심|신경질|건방|"
     r"유쾌|당돌|순진|다정|친절|상냥|온화|능글|외향적|냉소|냉정|무뚝뚝|과묵|무심|무표정|열혈|느긋|나른"
 )
 
@@ -768,5 +768,5 @@ def public_turn(e, r, out, allowed, lines, closing, directed):
                 *(a["name"] + " " + a["action"] + " " + a["speech"] for a in roles),
             ]
         )
-        out["note"] = (r.note[-250:] + "\n" + visible[:350]).strip()
+        out["note"] = visible[:350].strip() or r.note[-250:]
     return out

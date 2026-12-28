@@ -1,7 +1,6 @@
 """로컬 HTTP 모의 서버, 폐기용 PostgreSQL과 Discord 가짜 채널로만 실행한다."""
 
 import asyncio
-import time
 from datetime import UTC, datetime
 from types import SimpleNamespace as NS
 from unittest import IsolatedAsyncioTestCase
@@ -12,7 +11,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 import test_event_live as live
-from bot import make_web
+from bot import make_web, run_discord
 from discord_traffic import DiscordTraffic, retry_seconds
 from roleplay import recruitment
 from test_events import EventCase, comment, items, sf
@@ -26,27 +25,13 @@ def limited(seconds=120):
 
 
 class LoginTests(IsolatedAsyncioTestCase):
-    async def test_real_discord_client_recovers_without_opening_gateway(self):
+    async def test_login_429_propagates_once(self):
         guard = DiscordTraffic(None, 1)
-        seen, delays = [], []
+        seen = []
 
         async def me(request):
             seen.append(request.path)
-            if len(seen) == 1:
-                return web.Response(status=429, text="temporarily blocked")
-            if len(seen) == 2:
-                return web.json_response(
-                    {"message": "blocked", "retry_after": 130.4}, status=429
-                )
-            return web.Response(
-                body=b'{"id":"9","username":"Bot","avatar":null,"discriminator":"0"}',
-                content_type="application/json",
-            )
-
-        async def skip_wait():
-            if guard.until:
-                delays.append(guard.until - time.monotonic())
-                guard.until = 0
+            return web.Response(status=429, text="temporarily blocked")
 
         app = web.Application()
         app.router.add_get("/users/@me", me)
@@ -56,92 +41,143 @@ class LoginTests(IsolatedAsyncioTestCase):
                 intents=discord.Intents.none(), http_trace=guard.trace
             ) as bot,
         ):
-            bot.application_info = AsyncMock(
-                return_value=NS(id=9, flags=0, interactions_endpoint_url=None)
-            )
             bot.connect = AsyncMock()
-            guard.wait = skip_wait
-            with patch.object(
-                discord.http.Route, "BASE", str(server.make_url("")).rstrip("/")
+            with (
+                patch.object(
+                    discord.http.Route, "BASE", str(server.make_url("")).rstrip("/")
+                ),
+                self.assertRaises(discord.HTTPException) as err,
             ):
-                await guard.start(bot, "fake-token")
-            self.assertEqual(seen, ["/users/@me"] * 3)
-            self.assertEqual(guard.calls, 3)
-            self.assertEqual(guard.counts["limits"], 2)
-            self.assertTrue(60 <= delays[0] <= 65)
-            self.assertTrue(131 <= delays[1] <= 136)
-            bot.application_info.assert_awaited_once()
-            bot.connect.assert_awaited_once_with(reconnect=True)
+                await asyncio.wait_for(run_discord(bot, "test-token"), 2)
+            self.assertEqual(err.exception.status, 429)
+            self.assertEqual(seen, ["/users/@me"])
+            self.assertEqual(guard.calls, 1)
+            self.assertEqual(guard.counts["limits"], 1)
+            bot.connect.assert_not_awaited()
 
-    async def test_backoff_and_health(self):
-        g = DiscordTraffic(None, 1)
-        for seconds in (60, 120, 240, 480, 900, 900):
-            g.until = 0
-            await g.pause(0)
-            self.assertTrue(seconds <= g.until - time.monotonic() <= seconds + 5)
-        b = NS(
-            traffic=g, connected=False, is_closed=lambda: False, is_ready=lambda: True
-        )
+    async def test_health_is_actual_gateway_state(self):
+        b = NS(connected=False, is_ready=lambda: True, is_closed=lambda: False)
         async with TestClient(TestServer(make_web(b))) as http:
-            self.assertEqual((await http.get("/healthz")).status, 200)
-            self.assertEqual(await (await http.get("/healthz")).text(), "discord-retry")
-            self.assertEqual((await http.get("/readyz")).status, 503)
+            for path in ("/", "/healthz", "/readyz"):
+                self.assertEqual((await http.get(path)).status, 503)
+            self.assertEqual((await http.get("/livez")).status, 200)
             b.connected = True
-            self.assertEqual((await http.get("/readyz")).status, 200)
-            self.assertEqual(g.calls, 0)
+            self.assertEqual((await http.get("/healthz")).status, 200)
 
-    async def test_server_delay_and_fatal_errors(self):
-        self.assertEqual(retry_seconds(limited(3666.1)), 3667)
-        self.assertEqual(retry_seconds(discord.RateLimited(123.1)), 124)
-        self.assertEqual(retry_seconds(limited(9), {"retry_after": 17}), 17)
+    async def test_no_added_spacing_or_global_wait(self):
         g = DiscordTraffic(None, 1)
-        for exc in (
-            discord.LoginFailure("invalid"),
-            discord.Forbidden(NS(status=403, reason="no"), "no"),
-        ):
-            fn = AsyncMock(side_effect=exc)
-            with self.assertRaises(type(exc)):
-                await g.retry(fn)
-            fn.assert_awaited_once()
-
-    async def test_spacing_and_exempt_webhook(self):
-        g = DiscordTraffic(None, 1)
-        start = time.monotonic()
-        await asyncio.gather(
-            *(
-                g.before(
-                    None,
-                    NS(),
-                    NS(
-                        headers={"Authorization": "Bot mock"},
-                        method="GET",
-                        url=NS(path="/users/@me"),
-                    ),
-                )
-                for _ in range(4)
-            )
+        params = NS(
+            headers={"Authorization": "Bot mock"},
+            method="GET",
+            url=NS(path="/users/@me"),
         )
-        self.assertGreaterEqual(time.monotonic() - start, 0.28)
-        await g.before(None, NS(), NS(headers={}))
-        self.assertEqual(g.calls, 4)
+        ctx = NS()
+        with patch("asyncio.sleep", new_callable=AsyncMock) as sleep:
+            for _ in range(40):
+                await g.before(None, ctx, params)
+            await g.after(None, ctx, NS(response=NS(status=429)))
+            await g.before(None, ctx, params)
+            await g.before(None, NS(), NS(headers={}))
+            sleep.assert_not_awaited()
+        self.assertEqual(g.calls, 41)
+        self.assertEqual(retry_seconds(limited(160.2)), 161)
+        self.assertEqual(retry_seconds(NS()), 0)
 
 
 class Integration(EventCase):
-    async def test_db_cooldown_and_command_changes(self):
-        first = self.bot.traffic
-        await first.restore()
+    async def test_legacy_pause_ignored_and_changed_commands_only(self):
         self.bot.tree.sync = AsyncMock()
-        await first.sync(self.bot)
-        await first.pause(234)
+        await self.bot.traffic.sync(self.bot)
+        pool = self.rp.db.pool
+        await pool.execute(
+            "ALTER TABLE academy_private.discord_runtime ADD COLUMN IF NOT EXISTS pause_until timestamptz"
+        )
+        await pool.execute(
+            "UPDATE academy_private.discord_runtime SET pause_until=now()+interval '3 hours' WHERE guild=$1",
+            self.g.id,
+        )
         second = DiscordTraffic(self.rp.db, self.g.id)
-        await second.restore()
-        self.assertGreater(second.until - time.monotonic(), 230)
-        second.until = 0
-        await second.sync(self.bot)
+        await asyncio.wait_for(second.sync(self.bot), 2)
         self.bot.tree.sync.assert_awaited_once()
         self.bot.tree.remove_command("질문", guild=self.bot.server)
-        await second.sync(self.bot)
+        await asyncio.wait_for(second.sync(self.bot), 2)
         self.assertEqual(self.bot.tree.sync.await_count, 2)
+
+    async def test_scheduled_event_starts_while_sync_blocked(self):
+        e = await self.draft()
+        await self.en.click(self.i, e.eid, e.version, "accept")
+        e = await self.run_one(e.eid)
+        self.t = e.start - 1
+        self.news.fetch_message.reset_mock()
+        await recruitment.restore_board(self.en, e)
+        self.news.fetch_message.assert_not_awaited()
+        self.t = e.start
+        self.en.scan_at = self.t + 5
+        self.en.next_check = self.t + 45
+        self.bot.is_ready = Mock(return_value=True)
+        self.bot.ops.ready = Mock()
+        entered, done = asyncio.Event(), asyncio.Event()
+
+        async def blocked(**kw):
+            entered.set()
+            await asyncio.Event().wait()
+
+        self.bot.tree.sync = AsyncMock(side_effect=blocked)
+        run = self.en.run
+
+        async def observe(eid):
+            await run(eid)
+            done.set()
+
+        self.en.run = observe
+        self.addAsyncCleanup(self.bot.traffic.close)
+        self.addAsyncCleanup(self.en.close)
+        await self.bot.on_ready()
+        await self.bot.on_ready()
+        await asyncio.wait_for(entered.wait(), 2)
+        await asyncio.wait_for(done.wait(), 5)
+        self.assertFalse(self.bot.traffic.sync_task.done())
+        self.bot.tree.sync.assert_awaited_once()
+        current = await self.db.get(e.eid)
+        self.assertEqual(current.state, "live")
+        self.assertTrue(current.rooms[0].turns)
+        self.assertIn(177, current.participants)
+
+    async def test_restart_board_read_releases_event_for_turn(self):
+        e = await live.LiveFlow.one_room(self)
+        original = self.news.fetch_message.side_effect
+
+        async def read(mid):
+            async with self.db.claim(e.eid) as (running, save):
+                self.assertEqual(running.state, "live")
+            return original(mid)
+
+        self.news.fetch_message.side_effect = read
+        self.subs.append(NS(id=509, bot=False))
+        await recruitment.restore_board(self.en, e)
+        self.assertIn(509, (await self.db.get(e.eid)).participants)
+
+    async def test_sigterm_releases_owned_claim(self):
+        e = await self.draft()
+        loop = asyncio.get_running_loop()
+        stop = None
+
+        def capture(_signal, callback):
+            nonlocal stop
+            stop = callback
+
+        async def start(_token):
+            async with self.db.claim(e.eid):
+                loop.call_soon(stop)
+                await asyncio.Event().wait()
+
+        with (
+            patch.object(loop, "add_signal_handler", side_effect=capture),
+            patch.object(loop, "remove_signal_handler"),
+        ):
+            await asyncio.wait_for(run_discord(NS(start=start), "test"), 2)
+        async with self.db.claim(e.eid) as (saved, _):
+            self.assertEqual(saved.eid, e.eid)
 
     async def test_member_lookup_and_burst(self):
         ops = self.bot.ops

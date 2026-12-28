@@ -21,7 +21,7 @@ from service import NO_PINGS, plain
 
 from .artwork import Pictures
 from .bulletin import Bulletins
-from .event_acting import actor_script
+from .event_acting import accent_pages, actor_script
 from .event_ai import (
     SCENE_REV,
     Director,
@@ -228,6 +228,7 @@ def event_dialogue(e, r, out, final):
                 )
                 messages.append([name, rendered])
             previous = body
+    accent_pages(e, r, out, messages, profiles)
     note = out["note"]
     if not out["roles"] and roles:
         # 해설에서 버린 문장·다른 인물의 행동이 다음 턴의 확정 사실로 살아나지 않게 한다.
@@ -244,6 +245,7 @@ def event_dialogue(e, r, out, final):
         ],
         "index": 0,
         "focus": next((name for name, _ in messages if name), ""),
+        "combat_visual": bool(out.get("combat_actor") and roles),
         "clue": clue,
         "note": clean(note, 650),
         "changes": out.get("changes", []),
@@ -436,7 +438,7 @@ class Engine:
                     due = set()
                     if self.scan_at <= t:
                         due.update(await self.db.due())
-                        self.scan_at = t + 5
+                        self.scan_at = t + (8 if self.wakes else 30)
                     for eid, (alarm, tids) in self.wakes.items():
                         if alarm <= t or any(
                             self.signals.get(tid, t + 1) <= t for tid in tids

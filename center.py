@@ -1,0 +1,661 @@
+"""서버 관리 자동화. 재시작해도 카드의 ID와 DB 버전으로 권한과 중복 실행을 검증한다."""
+
+from __future__ import annotations
+import asyncio
+import json
+import logging
+import re
+import time
+from typing import Literal
+import discord
+from discord import app_commands as ac
+from ai import Notice
+from roleplay.event_ai import clip
+from service import NO_PINGS
+from .daily import Daily
+from .moderation import Moderation, RULES, LABEL
+from .publishing import Plans, endpoint, post, TASKS, PROMPTS
+from .support import Support
+
+log = logging.getLogger("academy")
+Mode = Literal["수동", "허가", "자동"]
+Art = Literal["자동", "Pillow", "혼합", "허가", "없음"]
+TABLES = {"case": "mod_cases", "plan": "auto_plans"}
+
+
+async def answer(i, text):
+    await i.edit_original_response(content=clip(text, 1940), allowed_mentions=NO_PINGS)
+
+
+async def error(i, exc):
+    if not isinstance(exc, Notice):
+        log.warning("자동화 처리 확인 · %s", type(exc).__name__)
+    text = (
+        str(exc)
+        if isinstance(exc, Notice)
+        else "저장 상태와 권한을 확인해 주세요. " + type(exc).__name__
+    )
+    if i.response.is_done():
+        await answer(i, text)
+    else:
+        await i.response.send_message(text, ephemeral=True, allowed_mentions=NO_PINGS)
+
+
+class Revise(discord.ui.Modal):
+    def __init__(self, r):
+        super().__init__(title=f"운영안 #{r['id']} 수정")
+        self.record = r
+        self.add_item(
+            discord.ui.TextInput(
+                label="적용할 값 또는 문구",
+                default=str(json.loads(r["body"])["value"]),
+                style=discord.TextStyle.paragraph,
+                max_length=900,
+            )
+        )
+
+    async def on_submit(self, i):
+        try:
+            o = i.client.ops
+            await o.begin(i)
+            await o.center.plans.update(self.record, i.user.id, self.children[0].value)
+            await answer(i, "고친 내용을 카드에 반영했어요. 확인 후 수락해 주세요.")
+        except Exception as exc:
+            await error(i, exc)
+
+
+class Button(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"ac15:(?P<kind>panel|ticket|case|plan):(?P<id>\d+):(?P<rev>\d+):(?P<action>[a-z]+)",
+):
+    def __init__(self, item, kind, number, rev, action):
+        super().__init__(item)
+        self.kind, self.number, self.rev, self.action = kind, number, rev, action
+
+    @classmethod
+    async def from_custom_id(cls, i, item, match):
+        return cls(
+            item, match["kind"], int(match["id"]), int(match["rev"]), match["action"]
+        )
+
+    async def callback(self, i):
+        try:
+            o = i.client.ops
+            h = o.center
+            if i.guild_id != o.gid or not o.pool:
+                raise Notice("서버와 운영 DB 연결을 확인해 주세요.")
+            a = self.action
+            if a != "edit":
+                await i.response.defer(ephemeral=True, thinking=True)
+            if self.kind == "panel":
+                text = await h.support.open(i, a)
+            elif self.kind == "ticket":
+                if self.number != i.channel_id:
+                    raise Notice("원래 문의방에서 눌러 주세요.")
+                text = await h.support.change(i.channel, i.user, a == "open")
+            else:
+                o.guard(i)
+                r = await h.fetch(self.kind, self.number)
+                if not r or r["rev"] != self.rev or i.message.id != r["message"]:
+                    raise Notice("최신 검토 카드를 사용해 주세요.")
+                if self.kind == "case":
+                    await h.mod.resolve(r, a == "apply", i.user.id)
+                elif a == "edit":
+                    if r["state"] != "pending":
+                        raise Notice("이미 검토가 끝난 카드예요.")
+                    return await i.response.send_modal(Revise(r))
+                else:
+                    await h.plans.decide(r, a == "approve", i.user.id)
+                text = "카드에 결과를 표시했어요."
+            await answer(i, text)
+        except Exception as exc:
+            await error(i, exc)
+
+
+class Center(Daily):
+    def __init__(self, o):
+        super().__init__(o)
+        self.tasks = set()
+        self.deleted = set()
+        self.mod = Moderation(self)
+        self.support = Support(self)
+        self.plans = Plans(self)
+        self.worker = None
+        g = ac.Group(
+            name="자동화",
+            description="티켓, 일일 운영, 공지와 경고 설정",
+            default_permissions=discord.Permissions(administrator=True),
+        )
+        for name, desc, fn in (
+            (
+                "설정",
+                "공지·캠페인·경고·운영 모드 설정 또는 현재 설정 확인",
+                self.settings,
+            ),
+            ("규칙", "규칙별 주의·즉시 경고·해제와 추가 판정 기준", self.rule),
+            ("패널", "일반 문의와 사건 문의 버튼 게시 또는 수정", self.panel),
+            ("문의", "이 봇이 만든 문의방을 요약 후 닫거나 다시 열어요", self.ticket),
+            ("공지", "봇 공지·캠페인 작성 또는 기존 글 수정", self.notice),
+            (
+                "지시",
+                "자연어로 서버 변경안을 작성해요. 수락한 작업만 실행해요",
+                self.instruct,
+            ),
+            ("경고", "멤버 경고 점수와 최근 사례 조회 또는 수동 주의", self.warnings),
+            (
+                "검토",
+                "경고·운영안 번호로 카드를 복구하거나 대기 목록 확인",
+                self.review,
+            ),
+            (
+                "일일정리",
+                "어제 기록을 지금 정리해요. 이미 실행했으면 결과만 표시해요",
+                self.today,
+            ),
+        ):
+            g.command(name=name, description=desc)(fn)
+        o.bot.tree.add_command(g, guild=o.bot.server)
+        o.bot.tree.command(
+            name="이의",
+            description="주의 번호와 사정을 본인만 보이게 전달해요",
+            guild=o.bot.server,
+        )(self.appeal)
+        o.bot.add_dynamic_items(Button)
+
+    def spawn(self, coro):
+        async def execute():
+            try:
+                await coro
+            except Exception as exc:
+                log.warning("운영 작업 실패 · %s", type(exc).__name__)
+                await self.o.warn(f"운영 작업 확인 필요 · {type(exc).__name__}")
+
+        task = asyncio.create_task(execute())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
+
+    def context(self, m):
+        return [
+            text
+            for mid, text, t in self.messages.get(m.channel.id, [])
+            if mid < m.id and text and time.monotonic() - t < 150
+        ]
+
+    def tick(self):
+        if self.worker and not self.worker.done():
+            return
+
+        async def cycle():
+            if self.next <= time.monotonic():
+                self.next = time.monotonic() + 600
+                self.deleted = {
+                    n
+                    for n in self.deleted
+                    if n
+                    > discord.utils.time_snowflake(discord.utils.utcnow())
+                    - (300000 << 22)
+                }
+                await self.recover()
+                for key, items in list(self.messages.items()):
+                    if not items or items[0][2] <= time.monotonic() - 300:
+                        self.messages.pop(key, None)
+                for mapping in (self.mod.buffers, self.mod.repeats):
+                    for k, q in list(mapping.items()):
+                        if not q or q[-1][0] < time.monotonic() - 600:
+                            mapping.pop(k, None)
+                self.mod.hold = {
+                    k: v for k, v in self.mod.hold.items() if v > time.monotonic()
+                }
+            await self.run()
+
+        self.worker = self.spawn(cycle())
+
+    def view(self, kind, number, rev, options):
+        if not options:
+            return None
+        view = discord.ui.View(timeout=None)
+        for a, label in options:
+            style = (
+                discord.ButtonStyle.danger
+                if a in ("apply", "close", "reject")
+                else discord.ButtonStyle.primary
+            )
+            item = discord.ui.Button(
+                label=label, style=style, custom_id=f"ac15:{kind}:{number}:{rev}:{a}"
+            )
+            view.add_item(Button(item, kind, number, rev, a))
+        return view
+
+    async def fetch(self, kind, number):
+        return await self.o.pool.fetchrow(
+            f"SELECT * FROM academy_events.{TABLES[kind]} WHERE guild=$1 AND id=$2",
+            self.o.gid,
+            number,
+        )
+
+    async def card(self, kind, r, text, options):
+        o = self.o
+        ch = o.staff_channel()
+        args = dict(
+            content=clip(text, 1950),
+            allowed_mentions=NO_PINGS,
+            view=self.view(kind, r["id"], r["rev"], options),
+        )
+        if r["message"]:
+            try:
+                await ch.get_partial_message(r["message"]).edit(**args)
+                return
+            except discord.NotFound:
+                pass
+        msg = await ch.send(**args)
+        await o.pool.execute(
+            f"UPDATE academy_events.{TABLES[kind]} SET message=$3 WHERE guild=$1 AND id=$2 AND rev=$4",
+            o.gid,
+            r["id"],
+            msg.id,
+            r["rev"],
+        )
+
+    async def dm(self, m):
+        if not m.content.strip():
+            return
+        match = re.fullmatch(r"(?:이의\s*)?#?(\d{1,19})\s+(.+)", m.content, re.S)
+        if match:
+            n, body = int(match[1]), match[2]
+        else:
+            cases = await self.o.pool.fetch(
+                "SELECT id FROM academy_events.mod_cases WHERE guild=$1 AND uid=$2 AND state IN ('contact','caution','blocked','review','appeal') ORDER BY id DESC LIMIT 3",
+                self.o.gid,
+                m.author.id,
+            )
+            if not cases:
+                return
+            if len(cases) > 1:
+                return await m.channel.send(
+                    "검토 중인 건이 여러 개예요. ‘#번호 내용’ 순으로 알려 주세요."
+                )
+            n, body = cases[0]["id"], m.content
+        if n >= 2**63:
+            return
+        try:
+            text = await self.mod.appeal(m.author.id, n, body)
+        except Notice as exc:
+            text = str(exc)
+        await m.channel.send(text, allowed_mentions=NO_PINGS)
+
+    @ac.describe(
+        번호="주의 DM에서 받은 숫자", 내용="이의를 검토할 때 참고할 사정이나 맥락"
+    )
+    async def appeal(
+        self,
+        i: discord.Interaction,
+        번호: ac.Range[int, 1, None],
+        내용: ac.Range[str, 1, 900],
+    ):
+        await i.response.defer(ephemeral=True, thinking=True)
+        if i.guild_id != self.o.gid or not self.o.pool:
+            raise Notice("운영 DB를 사용할 수 없어요. 사건 문의로 알려 주세요.")
+        await answer(i, await self.mod.appeal(i.user.id, 번호, 내용))
+
+    @ac.describe(
+        공지채널="기본 공지 게시 위치",
+        공지="수동 작성, 관리실 검토, 자동 게시 중 선택",
+        캠페인채널="참여형 역극을 진행할 채널",
+        캠페인="매일 활동에 맞춘 역극 주제 게시 방식",
+        업데이트="일일 운영 개선안 처리 방식",
+        이미지="공지·캠페인 기본 이미지 방식",
+        경고="허가는 수락 후, 자동은 규칙에 따라 제재를 적용해요",
+        소명시간="주의 후 이의를 기다릴 시간, 기본 24시간",
+        일일요약="전날 활동 정리와 운영 제안 켜기",
+        채팅표본="일일 분석에 공개 채팅 일부 포함",
+        질문자동답변="지정 질문방의 일반 메시지에 답해요",
+        문의자동종료="본인이 해결 또는 종료 의사를 명확히 밝히면 일반 문의를 정리해요",
+        일반문의="패널의 일반 문의 열기 허용",
+        사건문의="패널의 사건 문의 열기 허용",
+        보관일="0은 삭제 안 함. 1 이상은 닫힌 일반 문의 채널을 해당 일수 후 자동 삭제",
+        복구담당봇="역할 회수 기록을 신뢰할 외부 역할 봇 한 명. 지정 시 기존 값 교체",
+        사진번호="승인한 사진 ID. - 입력 시 기본 사진 해제",
+        시각="한국 시각 0~23시",
+        자동복구="허용 역할에 한해 최근 회수 또는 심사 통과 기록 검증 후 복구",
+    )
+    async def settings(
+        self,
+        i: discord.Interaction,
+        공지채널: discord.TextChannel | None = None,
+        공지: Mode | None = None,
+        캠페인채널: discord.TextChannel | None = None,
+        캠페인: Mode | None = None,
+        업데이트: Mode | None = None,
+        이미지: Art | None = None,
+        사진번호: str | None = None,
+        경고: Literal["끔", "허가", "자동"] | None = None,
+        소명시간: ac.Range[int, 1, 168] | None = None,
+        일일요약: bool | None = None,
+        시각: ac.Range[int, 0, 23] | None = None,
+        채팅표본: bool | None = None,
+        질문자동답변: bool | None = None,
+        자동복구: bool | None = None,
+        복구담당봇: discord.Member | None = None,
+        문의자동종료: bool | None = None,
+        보관일: ac.Range[int, 0, 365] | None = None,
+        일반문의: bool | None = None,
+        사건문의: bool | None = None,
+    ):
+        o = self.o
+        await o.begin(i)
+        if 자동복구 is False and 복구담당봇 is not None:
+            raise Notice("복구를 켠 상태에서 담당 봇을 지정해 주세요.")
+        for ch in (공지채널, 캠페인채널):
+            if ch:
+                endpoint(o, ch.id)
+        if 복구담당봇 and not 복구담당봇.bot:
+            raise Notice("역할을 관리하는 외부 봇을 선택해 주세요.")
+        if 사진번호 and 사진번호 != "-":
+            cfg, _ = await o.bot.events.db.config()
+            if 사진번호.lstrip("#") not in (cfg or {}).get("photos", {}):
+                raise Notice("등록한 승인 사진 번호를 지정해 주세요.")
+        p = dict(
+            announce=getattr(공지채널, "id", None),
+            announce_mode=공지,
+            campaign=getattr(캠페인채널, "id", None),
+            campaign_mode=캠페인,
+            updates_mode=업데이트,
+            media=이미지,
+            photo="" if 사진번호 == "-" else 사진번호,
+            warning=경고,
+            appeal_hours=소명시간,
+            daily=일일요약,
+            hour=시각,
+            sample=채팅표본,
+            qa_chat=질문자동답변,
+            restore_roles=자동복구,
+            restore_agents=[복구담당봇.id]
+            if 복구담당봇
+            else []
+            if 자동복구 is False
+            else None,
+            auto_close=문의자동종료,
+            retention=보관일,
+            general=일반문의,
+            incident=사건문의,
+        )
+        for k in ("announce", "campaign"):
+            if p[k + "_mode"] in ("자동", "허가") and not (p[k] or o.cfg.get(k)):
+                raise Notice("공지를 올리거나 캠페인을 진행할 채널도 지정해 주세요.")
+        await o.configure(i.user.id, {k: v for k, v in p.items() if v is not None})
+        c = o.cfg
+        if c.get("panel_id") and (일반문의 is not None or 사건문의 is not None):
+            ch = o.guild.get_channel(c["panel_channel"])
+            if ch:
+                try:
+                    await self.support.panel(
+                        ch, c["panel_title"], c["panel_body"], c["panel_id"]
+                    )
+                except discord.NotFound:
+                    raise Notice(
+                        "설정은 저장했어요. /자동화 패널에서 새로게시를 켜고 패널을 만들어 주세요."
+                    )
+
+        def channel(k):
+            return f"<#{c[k]}>" if c.get(k) else "미지정"
+
+        def flag(k, d=True):
+            return "켬" if c.get(k, d) else "끔"
+
+        await answer(
+            i,
+            f"""**자동화 설정** · 매일 {c.get("hour", 9)}시 (한국)
+일일 요약 {flag("daily")} · 채팅 표본 {flag("sample")} · 업데이트 {c.get("updates_mode", "수동")}
+공지 {channel("announce")} {c.get("announce_mode", "수동")} · 캠페인 {channel("campaign")} {c.get("campaign_mode", "수동")}
+이미지 {c.get("media", "없음")} {c.get("photo", "")} · 질문 자동 답변 {flag("qa_chat")}
+경고 {self.mod.mode()} · 소명 {c.get("appeal_hours", 24)}시간 · 역할 복구 {flag("restore_roles", False)}
+티켓 {channel("category")} · 일반 {flag("general")} · 사건 {flag("incident")} · 해결 시 닫기 {flag("auto_close")}
+닫힌 일반 문의 삭제 · {str(c.get("retention")) + "일 뒤" if c.get("retention") else "사용 안 함"}
+규칙별 설정은 /자동화 규칙, 문의 시작 버튼은 /자동화 패널에서 확인해 주세요.""",
+        )
+
+    @ac.choices(항목=[ac.Choice(name=k, value=k) for k in RULES])
+    @ac.describe(
+        항목="변경할 규칙",
+        방식="즉시는 소명 대기를 생략해요. 허가 모드라면 승인 필요",
+        추가감지어="기타로 감지할 단어를 쉼표로 구분해 입력, - 입력 시 초기화",
+        판정기준="공통 판단 기준 추가, - 입력 시 초기화",
+    )
+    async def rule(
+        self,
+        i: discord.Interaction,
+        항목: str | None = None,
+        방식: Literal["끔", "주의", "즉시"] | None = None,
+        추가감지어: ac.Range[str, 1, 300] | None = None,
+        판정기준: ac.Range[str, 1, 750] | None = None,
+    ):
+        o = self.o
+        await o.begin(i)
+        patch = {}
+        if 방식:
+            if 항목 not in RULES:
+                raise Notice("방식을 변경할 항목을 골라 주세요.")
+            patch["rules"] = {**o.cfg.get("rules", {}), 항목: 방식}
+        if 추가감지어:
+            patch["triggers"] = "" if 추가감지어 == "-" else 추가감지어
+        if 판정기준:
+            patch["moderation_note"] = "" if 판정기준 == "-" else 판정기준
+        await o.configure(i.user.id, patch)
+        await answer(
+            i,
+            "**경고 방식** · "
+            + self.mod.mode()
+            + "\n"
+            + " · ".join(f"{k} {self.mod.policy(k)}" for k in RULES)
+            + "\n추가 감지어(쉼표 구분) · "
+            + o.cfg.get("triggers", "")
+            + "\n추가 기준 · "
+            + o.cfg.get("moderation_note", "")
+            + "\n즉시는 주의를 생략해요. 허가 모드라면 관리자 승인 후 적용해요.",
+        )
+
+    @ac.describe(
+        채널="문의 버튼을 게시할 채널",
+        제목="문의 패널 제목",
+        안내="버튼 위에 표시할 내용",
+        새로게시="기존 패널을 대체하고 새 메시지 게시",
+    )
+    async def panel(
+        self,
+        i: discord.Interaction,
+        채널: discord.TextChannel,
+        제목: ac.Range[str, 1, 100] | None = None,
+        안내: ac.Range[str, 1, 1000] | None = None,
+        새로게시: bool = False,
+    ):
+        o = self.o
+        await o.begin(i)
+        existing = (
+            o.cfg.get("panel_id")
+            if o.cfg.get("panel_channel") == 채널.id and not 새로게시
+            else None
+        )
+        msg = await self.support.panel(
+            채널,
+            제목 or o.cfg.get("panel_title", "일반 문의 / 사건 문의"),
+            안내
+            or o.cfg.get(
+                "panel_body",
+                "아래에서 문의 종류를 골라 주세요. 본인과 관리자만 볼 수 있는 대화방이 열려요.",
+            ),
+            existing,
+        )
+        await answer(i, "문의 패널을 준비했어요. " + msg.jump_url)
+
+    @ac.describe(
+        채널="이 봇이 만든 문의 채널",
+        처리="기록을 요약해 닫거나 같은 채널을 다시 열어요",
+    )
+    async def ticket(
+        self,
+        i: discord.Interaction,
+        채널: discord.TextChannel,
+        처리: Literal["열기", "닫기"],
+    ):
+        await self.o.begin(i)
+        await answer(i, await self.support.change(채널, i.user, 처리 == "열기"))
+
+    @ac.describe(
+        본문="1~1900자, 수정할 때는 교체할 전체 본문",
+        채널="기본 채널을 바꿀 때 선택",
+        수정메시지id="이 기능으로 올린 글의 숫자 ID",
+        이미지="수정할 때 생략하면 기존 이미지 유지, 없음은 제거",
+        사진번호="이벤트 승인 사진 ID",
+        첨부="직접 첨부한 사진을 가장 먼저 사용해요",
+        종류="수정 시 원래 게시 종류 선택",
+    )
+    async def notice(
+        self,
+        i: discord.Interaction,
+        본문: ac.Range[str, 1, 1900],
+        채널: discord.TextChannel | None = None,
+        수정메시지id: str | None = None,
+        이미지: Art | None = None,
+        사진번호: str | None = None,
+        첨부: discord.Attachment | None = None,
+        종류: Literal["공지", "캠페인", "메시지"] = "공지",
+    ):
+        o = self.o
+        await o.begin(i)
+        if 수정메시지id and (
+            not 수정메시지id.isdecimal() or int(수정메시지id) not in range(1, 2**63)
+        ):
+            raise Notice("기존 메시지 ID를 숫자로 입력해 주세요.")
+        ch = 채널 or endpoint(
+            o, o.cfg.get("campaign" if 종류 == "캠페인" else "announce", 0)
+        )
+        msg = await post(
+            o, 종류, ch, 본문, i.user.id, 이미지, 사진번호, 첨부, int(수정메시지id or 0)
+        )
+        await answer(i, "반영했어요. " + msg.jump_url)
+
+    @ac.choices(
+        작업=[ac.Choice(name=x, value=x) for x in TASKS],
+        기능=[ac.Choice(name=k, value=v) for k, v in PROMPTS.items()],
+    )
+    @ac.describe(
+        지시="한 번에 한 작업과 목적을 적어 주세요",
+        채널="대상 텍스트 채널",
+        멤버="지급·회수·경고·추방 대상",
+        역할="권한 또는 지급·회수 대상",
+        작업="선택 시 지정한 유형으로 고정",
+        직접입력="켜면 AI 없이 작업과 지시문을 그대로 검토 카드에 넣어요",
+        기능="프롬프트를 바꿀 때 선택",
+        문서명="FAQ·규정의 문서 제목",
+    )
+    async def instruct(
+        self,
+        i: discord.Interaction,
+        지시: ac.Range[str, 1, 900],
+        채널: discord.TextChannel | None = None,
+        멤버: discord.Member | None = None,
+        역할: discord.Role | None = None,
+        작업: str | None = None,
+        기능: str | None = None,
+        직접입력: bool = False,
+        문서명: ac.Range[str, 1, 65] | None = None,
+    ):
+        o = self.o
+        await o.begin(i)
+        if 직접입력:
+            if not 작업:
+                raise Notice("직접 입력할 작업도 선택해 주세요.")
+            b = dict(
+                action=작업,
+                value=지시,
+                reason="관리자 직접 입력",
+                target=getattr(채널, "id", None),
+                uid=getattr(멤버, "id", None),
+                role=getattr(역할, "id", None),
+            )
+        else:
+            b = await self.plans.parse(지시, 채널, 멤버, 역할, 작업)
+        b["feature"] = 기능
+        if 문서명:
+            b["label"] = 문서명
+        number = await self.plans.create(b, f"admin:{i.id}")
+        await o.audit(i.user.id, "운영안 요청", {"번호": number, "유형": b["action"]})
+        await answer(
+            i,
+            f"관리실에 운영안 #{number}을 올렸어요. 변경 전후를 확인하고 수락해 주세요.",
+        )
+
+    @ac.describe(
+        멤버="경고 내역을 조회할 사람",
+        주의사유="입력하면 해당 멤버에게 주의 DM을 보내요. 조회만 하려면 비워 두세요",
+    )
+    async def warnings(
+        self,
+        i: discord.Interaction,
+        멤버: discord.Member,
+        주의사유: ac.Range[str, 1, 450] | None = None,
+    ):
+        o = self.o
+        await o.begin(i)
+        if 주의사유:
+            await self.mod.create(
+                멤버, "수동", 주의사유, "", f"manual:{i.id}", False, True
+            )
+        async with o.db.tx() as c:
+            score = await self.mod.account(c, 멤버.id)
+        rows = await o.pool.fetch(
+            "SELECT * FROM academy_events.mod_cases WHERE guild=$1 AND uid=$2 ORDER BY created DESC LIMIT 8",
+            o.gid,
+            멤버.id,
+        )
+        await answer(
+            i,
+            f"누적 경고 **{score}회**\n"
+            + "\n".join(
+                f"#{r['id']} · {LABEL[r['state']]} · {r['reason'][:100]}" for r in rows
+            ),
+        )
+
+    @ac.describe(
+        종류="확인할 카드 유형",
+        번호="번호 생략 시 대기 목록, 지정하면 관리실 카드 갱신",
+    )
+    async def review(
+        self,
+        i: discord.Interaction,
+        종류: Literal["경고", "운영안"],
+        번호: ac.Range[int, 1, None] | None = None,
+    ):
+        o = self.o
+        await o.begin(i)
+        kind = "case" if 종류 == "경고" else "plan"
+        if 번호:
+            r = await self.fetch(kind, 번호)
+            if not r:
+                raise Notice("등록된 번호를 확인해 주세요.")
+            await (self.mod if kind == "case" else self.plans).display(r)
+            return await answer(i, "관리실 카드를 갱신했어요.")
+        rows = await o.pool.fetch(
+            f"""SELECT * FROM academy_events.{TABLES[kind]} WHERE guild=$1 AND state IN
+          ('pending','caution','review','appeal','failed','blocked','running') ORDER BY id DESC LIMIT 20""",
+            o.gid,
+        )
+        await answer(
+            i,
+            "\n".join(
+                f"#{r['id']} · "
+                + (
+                    LABEL[r["state"]] + " · " + r["rule"]
+                    if kind == "case"
+                    else r["state"] + " · " + json.loads(r["body"])["action"]
+                )
+                for r in rows
+            )
+            or "지금은 대기 중인 건이 없어요.",
+        )
+
+    async def today(self, i: discord.Interaction):
+        await self.o.begin(i)
+        await self.flush()
+        await answer(i, await self.run(True))

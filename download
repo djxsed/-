@@ -10,7 +10,3 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .DS_Store
-
-*.dump
-*.backup
-*.sql.gz

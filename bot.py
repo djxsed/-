@@ -28,17 +28,23 @@ log = logging.getLogger("academy")
 def error_text(exc: Exception) -> str:
     if isinstance(exc, Notice):
         return str(exc)
-    log.warning("요청 처리 실패 (%s, 코드 %s)", type(exc).__name__, getattr(exc, "code", "-"))
+    log.warning(
+        "요청 처리 실패 (%s, 코드 %s)", type(exc).__name__, getattr(exc, "code", "-")
+    )
     if isinstance(exc, discord.Forbidden):
         return "디스코드 채널 권한이 부족해요. 운영진이 채널 보기, 메시지 기록 보기, 반응 추가, 관리실 전송 권한을 확인해 주세요."
     if isinstance(exc, discord.NotFound):
-        return "게시글 또는 첫 메시지를 찾을 수 없어요. 글이 삭제되었는지 확인해 주세요."
+        return (
+            "게시글 또는 첫 메시지를 찾을 수 없어요. 글이 삭제되었는지 확인해 주세요."
+        )
     return "요청을 완료하지 못했어요. 다시 시도하거나 운영진에게 알려 주세요."
 
 
 async def respond(interaction, message, *, personal=False):
     if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=personal, allowed_mentions=NO_PINGS)
+        await interaction.followup.send(
+            message, ephemeral=personal, allowed_mentions=NO_PINGS
+        )
     else:
         await interaction.response.send_message(
             message, ephemeral=personal, allowed_mentions=NO_PINGS
@@ -79,7 +85,10 @@ class LevelView(discord.ui.View):
 
     async def choose(self, interaction, tier):
         if self.used:
-            await respond(interaction, "이미 선택한 요청이에요. 새 검사는 `/검사`로 시작해 주세요.")
+            await respond(
+                interaction,
+                "이미 선택한 요청이에요. 새 검사는 `/검사`로 시작해 주세요.",
+            )
             return
         self.used = True
         self.stop()
@@ -90,7 +99,9 @@ class LevelView(discord.ui.View):
                 return await interaction.response.edit_message(
                     content=str(exc), view=None
                 )
-        await interaction.response.edit_message(content="관리실로 전달하고 있어요…", view=None)
+        await interaction.response.edit_message(
+            content="관리실로 전달하고 있어요…", view=None
+        )
         try:
             result = await self.service.review(interaction, tier, publish=True)
         except (Notice, discord.HTTPException, OSError) as exc:
@@ -103,7 +114,8 @@ class LevelView(discord.ui.View):
         if not self.used:
             try:
                 await self.command.edit_original_response(
-                    content="선택 시간이 끝났어요. 다시 `/검사`를 입력해 주세요.", view=None
+                    content="선택 시간이 끝났어요. 다시 `/검사`를 입력해 주세요.",
+                    view=None,
                 )
             except discord.HTTPException:
                 pass
@@ -116,10 +128,12 @@ class AcademyBot(discord.Client):
     def __init__(self, service: Service, rp: Roleplay):
         intents = discord.Intents.none()
         intents.guilds = intents.guild_messages = intents.message_content = True
-        intents.guild_reactions = True
+        intents.guild_reactions = intents.dm_messages = intents.voice_states = True
         self.traffic = DiscordTraffic(rp.db, service.cfg.guild)
         super().__init__(
-            intents=intents, allowed_mentions=NO_PINGS, max_messages=None,
+            intents=intents,
+            allowed_mentions=NO_PINGS,
+            max_messages=None,
             http_trace=self.traffic.trace,
         )
         self.service = service
@@ -133,7 +147,7 @@ class AcademyBot(discord.Client):
         )(self.inspect_post)
         self.tree.command(
             name="질문",
-            description="세계관에 대해 질문합니다. 답변은 질의응답방에 공개됩니다",
+            description="서버와 봇에 대해 질문해요. 질의응답방에서만 공개돼요",
             guild=self.server,
         )(self.ask)
         self.rp = rp
@@ -189,7 +203,10 @@ class AcademyBot(discord.Client):
         self.events.ready()
         self.ops.ready()
         self.traffic.ready(self)
-        log.info("디스코드 연결 완료 · 단체 역극 및 웹훅 지원 · /무료진단 사용 가능")
+        log.info(
+            "디스코드 연결 완료 · Academy R15 · 자동화 DB %s · /무료진단 사용 가능",
+            "연결" if self.ops.pool else "미연결",
+        )
         cfg = self.service.cfg
         for name, cid, expected in (
             ("FORUM_CHANNEL_ID", cfg.forum, discord.ForumChannel),
@@ -202,7 +219,9 @@ class AcademyBot(discord.Client):
 
         for forum_id in self.rp.opts.forums:
             if not isinstance(self.get_channel(forum_id), discord.ForumChannel):
-                log.warning("NPC 포럼 ID %s 또는 채널 보기 권한을 확인하세요.", forum_id)
+                log.warning(
+                    "NPC 포럼 ID %s 또는 채널 보기 권한을 확인하세요.", forum_id
+                )
 
     async def on_disconnect(self):
         if self.connected and not self.is_closed():
@@ -218,7 +237,9 @@ class AcademyBot(discord.Client):
         if interaction.type is discord.InteractionType.application_command:
             data = interaction.data or {}
             names = [data.get("name", "?")]
-            while sub := next((o for o in data.get("options", []) if o.get("type") in (1, 2)), None):
+            while sub := next(
+                (o for o in data.get("options", []) if o.get("type") in (1, 2)), None
+            ):
                 names.append(sub.get("name", "?"))
                 data = sub
             log.info("Discord 명령 수신 · /%s", " ".join(names))
@@ -233,11 +254,22 @@ class AcademyBot(discord.Client):
         if guild_id != self.service.cfg.guild:
             return None
         thread = self.get_channel(channel_id)
-        if isinstance(thread, discord.Thread) and thread.parent_id == self.service.cfg.forum:
+        if (
+            isinstance(thread, discord.Thread)
+            and thread.parent_id == self.service.cfg.forum
+        ):
             return thread
         return None
 
+    async def on_voice_state_update(self, member, before, after):
+        if member.guild.id == self.server.id and not member.bot:
+            self.ops.center.voice(member, before, after)
+
     async def on_message(self, message):
+        if not message.guild:
+            if not message.author.bot and self.ops.pool:
+                await self.ops.center.dm(message)
+            return
         if message.guild and message.guild.id == self.server.id:
             # 자기 메시지, 자신이 게시한 앱·웹훅 응답을 다시 역극에 넣지 않는다.
             me = self.user.id if self.user else None
@@ -261,8 +293,16 @@ class AcademyBot(discord.Client):
         if not approved or approved.end_id is not None or not message.guild:
             return
         thread = self.forum_thread(message.guild.id, message.channel.id)
-        if thread and message.id != thread.id and author_comment(message, thread.owner_id):
+        if (
+            thread
+            and message.id != thread.id
+            and author_comment(message, thread.owner_id)
+        ):
             await self.check_post_change(thread)
+
+    async def on_guild_channel_delete(self, channel):
+        if self.ops.tickets.valid(channel):
+            await self.ops.center.support.removed(channel.id)
 
     async def on_guild_channel_create(self, channel):
         await self.ops.tickets.new(channel)
@@ -308,7 +348,7 @@ class AcademyBot(discord.Client):
                 and await self.service.clear_manual(thread.id)
             ):
                 await self.service.grant_review_roles(thread.guild, first)
-                await self.ops.application(thread.id, "passed")
+                await self.ops.application(thread.id, "passed", first.author.id)
         except discord.HTTPException as exc:
             log.warning("오리진 승인 확인 실패 (%s)", exc.code)
 
@@ -336,6 +376,7 @@ class AcademyBot(discord.Client):
             return
         await self.ops.changed(payload.channel_id)
         self.ops.tickets.deleted(deleted)
+        self.ops.center.deleted.update(deleted)
         self.rp.engine.deleted(payload.channel_id, deleted)
         approved = self.service.passed.get(payload.channel_id)
         if not approved or approved.message_ids.isdisjoint(deleted):
@@ -367,22 +408,22 @@ class AcademyBot(discord.Client):
             "오리진은 관리실에 링크만 보내요. 2분 안에 등급을 선택해 주세요."
         )
         if not self.service.ai.rules.review:
-            note += "\n**캐검 기준 미등록** · 기본 양식만 확인하고 통과하면 ✅를 달아요."
+            note += (
+                "\n**캐검 기준 미등록** · 기본 양식만 확인하고 통과하면 ✅를 달아요."
+            )
         await interaction.response.send_message(
             note, view=LevelView(self.service, interaction, self.rp), ephemeral=False
         )
 
     @app_commands.rename(question="내용")
-    @app_commands.describe(
-        question="공개할 질문을 입력해 주세요. 서버 지정 AI로 바로 답해요"
-    )
+    @app_commands.describe(question="질문을 입력해 주세요. 서버 지정 AI로 바로 답해요")
     async def ask(
         self,
         interaction: discord.Interaction,
         question: app_commands.Range[str, 1, 1000],
     ):
-        if interaction.channel_id != self.service.cfg.qa or interaction.guild_id != self.server.id:
-            return await respond(interaction, "질의응답방에서 `/질문`을 사용해 주세요.")
+        if interaction.guild_id != self.server.id:
+            return await respond(interaction, "서버 안에서 질문해 주세요.")
         if not question.strip():
             return await respond(interaction, "질문 내용을 입력해 주세요.")
         try:
@@ -403,11 +444,18 @@ class AcademyBot(discord.Client):
         if isinstance(cause, discord.InteractionResponded) or (
             isinstance(cause, discord.HTTPException) and cause.code in (10062, 40060)
         ):
-            log.warning("Discord 응답 만료 또는 중복 · 코드 %s", getattr(cause, "code", 40060))
+            log.warning(
+                "Discord 응답 만료 또는 중복 · 코드 %s", getattr(cause, "code", 40060)
+            )
             return
         message = error_text(cause)
-        if interaction.response.type == discord.InteractionResponseType.deferred_channel_message:
-            await interaction.edit_original_response(content=message, allowed_mentions=NO_PINGS)
+        if (
+            interaction.response.type
+            == discord.InteractionResponseType.deferred_channel_message
+        ):
+            await interaction.edit_original_response(
+                content=message, allowed_mentions=NO_PINGS
+            )
         else:
             name = getattr(getattr(interaction, "command", None), "name", None)
             public = {"검사", "질문", "역극", "종료", "기억", "요금", "무료진단"}
@@ -421,8 +469,10 @@ def make_web(bot):
     async def ready(request):
         ok = bot.connected and bot.is_ready() and not bot.is_closed()
         # 제한 대기 중 재시작하면 로그인 요청이 반복된다. 준비 여부는 /readyz에서 확인한다.
-        waiting = not ok and not bot.is_closed() and getattr(
-            getattr(bot, "traffic", None), "retrying", False
+        waiting = (
+            not ok
+            and not bot.is_closed()
+            and getattr(getattr(bot, "traffic", None), "retrying", False)
         )
         healthy = ok or (waiting and request.path != "/readyz")
         return web.Response(
@@ -481,13 +531,15 @@ async def main():
         opts = Options.startup(cfg)
         rp = await Roleplay.open(service, opts)
         if cfg.api_key and not rp.db:
-            log.warning("지갑 잠김 · 유료 GPT를 쓰려면 Supabase DATABASE_URL을 확인하세요.")
+            log.warning(
+                "지갑 잠김 · 유료 GPT를 쓰려면 Supabase DATABASE_URL을 확인하세요."
+            )
         async with AcademyBot(service, rp) as bot:
             runner = web.AppRunner(make_web(bot), access_log=None)
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R14 · 로그인 시작 · 429 자동 복구")
+                log.info("Discord R15 · 로그인 시작 · 429 자동 복구")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()
@@ -495,7 +547,6 @@ async def main():
                 await bot.ops.close()
                 await runner.cleanup()
                 await rp.close()
-
 
 
 if __name__ == "__main__":

@@ -235,6 +235,14 @@ class Router:
             log.warning("사용량 집계 지연 %s", type(exc).__name__)
 
     async def request(self, f, payload, *, original=None, exact=None, personal=False):
+        extra = getattr(self.ops, "cfg", {}).get("notes", {}).get(f, "")
+        if extra and not personal:
+            prompt = dict(payload["input"][0])
+            prompt["content"] += (
+                "\n[서버 추가 지침 · 기존 규칙과 자료의 공개 범위를 유지]\n"
+                + extra[:900]
+            )
+            payload = dict(payload, input=[prompt, *payload["input"][1:]])
         first = exact or self.default(f, original)
         backup = None if exact else self.config(f).get("backup")
         candidates = list(dict.fromkeys([x for x in (first, backup) if x]))
@@ -317,6 +325,10 @@ class Router:
         return await call()
 
     async def ask(self, f, instruction, data, schema=None, *, tokens=1800, exact=None):
+        from .topics import FRIENDLY
+
+        if f in ("meeting", "qa", "ticket") and FRIENDLY not in instruction:
+            instruction = FRIENDLY + instruction
         schema = schema or obj(answer=STR)
         payload = {
             "store": False,

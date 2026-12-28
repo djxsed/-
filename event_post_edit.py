@@ -14,7 +14,7 @@ from service import NO_PINGS, plain
 from .event_continuity import snapshot
 from .event_discord import HOOK_NAME
 from .event_engine import recent_dialogue
-from .event_memory import _PIN, _facts, _select, _summary, _voices
+from .event_memory import _PIN, _facts, _select, _summary, _voices, refresh_digest
 from .event_performance import _key, remember_battle
 from .event_style import action_only
 
@@ -334,6 +334,7 @@ def correct_memory(e, r, target, new):
                 e, replace(r, story={"physical": cleaned}), replay
             )
             remember_battle(e, replay)
+    refresh_digest(story, rebuild=True)
     # 수신한 참가자의 글·시간·진행 위치는 그대로 둔다.
     if (
         pending.get("messages")

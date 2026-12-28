@@ -9,7 +9,7 @@ from ai import digest
 from .event_acting import can_speak
 from .event_continuity import snapshot
 from .event_performance import _key, _overlap, battle_context, past_actions
-from .event_scene import safe_fragment, staged
+from .event_scene import safe_fragment
 from .event_style import MARKER, QUOTED, action_only, outcomes, sound_only, take_order
 
 MEMORY_RULE = """화자_구분은 현재 접수의 원문 행 번호 기준이다. 이번_지문은 참가자들이 쓴 글이다. 각 행의 나·내·나는 그 행의 화자이고, roles 안의 나는 그 roles.name이다. 지문 속 인용·효과음·다른 참가자에게 건넨 말은 내 대사가 아니다. 직전 장면, 과거 주연의 대사나 설정 예문을 방금 들은 말로 오인해 대답하지 않는다.
@@ -65,7 +65,7 @@ _CRITICAL = re.compile(
     r"등장|합류|개입|서막|시작|도입|목표|미션|핵심|퇴장|전용|일 때만|해야만|인 경우|금물|봉쇄|재발동|불가능|해제|일회용|반드시|절대|금지|불가|제한|예외|조건|규칙|전제|미공개|비공개|결말|승리|패배|재사용|쿨타임|약점|비용|대가|봉인|트리거|해야\s*한|하면\s*안|할 수 없|중요|고정|^\s*\d+화"
 )
 _ENTRY = re.compile(
-    r"등장|합류|난입|참전|트리거|출현|개입|[0-9]+화|초반|중반|후반|호출|소환"
+    r"등장|합류|난입|참전|트리거|출현|개입|[0-9]+화|초반|중반|후반|호출[되시]|소환[되된]"
 )
 _PRIVATE = re.compile(
     r"https?://|<[@#]|[0-9]{15,}|비공개|운영진|미공개|메타|시스템\s*프롬프트|배역[a-f0-9]{10}|참여자[a-f0-9]{10}"
@@ -360,52 +360,168 @@ def remember_turn(e, r, p):
         anchors = [anchors[i] for i in sorted(retain)]
     story["anchors"] = anchors
     story["last"] = key
+    refresh_digest(story)
 
 
-def _past_record(value):
-    # R8~R10은 주연의 의문문까지 그대로 남겼다. 발화자를 보존하되 과거의 반문을 다시 쓰지 않는다.
-    def summarize(match):
-        body = match[1].strip()
-        if "?" in body or "？" in body:
-            subjects = re.findall(
-                "약속|거래|동료|유물|정체|증거|열쇠|목적|행선지|휴전|동맹|계약|구조|이유",
-                body,
-            )
-            return "주연 본인의 이전 질문" + (
-                " (" + ", ".join(dict.fromkeys(subjects)) + ")" if subjects else ""
-            )
-        return "주연 본인의 과거 발언 · " + body
-
-    return re.sub(r"(?:발언 요지 |주연 본인 발언 · )([^/\n]+)", summarize, value)
+# 서사에 꼭 필요한 공개 사실만 화자·주제별로 갱신한다. 발행 전에는 저장하지 않는다.
+_CYCLE = 3
+_STORY_KEYS = (
+    ("소지", r"열쇠|유물|증거|명부|목걸이|반지|소유|인계|양도"),
+    ("약속", r"약속|거래|계약|맹세|목표|부탁|거절|합의|동의|협상|조건"),
+    ("관계", r"동맹|휴전|협력|배신|결별|화해|합류|구조|부축|내려놓"),
+    ("변화", r"사망|봉인|해제|변신|해방|기절|깨어|의식|퇴장|구출|포획|탈출"),
+    ("위치", r"도착|진입|이동|나선다|빠져나|떠난|출구|길목|통로|거리[를가]"),
+    ("단서", r"단서|정체|비밀|발견|폭로|보여 준|밝힌"),
+)
+_TRANSIENT_FACT = re.compile(
+    r"꺾인|다친|뼈소리|경련|검자루|비틀거|상처|주먹|검날|휘두|참격|검격|받아내|반격|방어|파편|자세|눈길|시선|호흡|입술|어깨"
+)
 
 
-def recall(r, query, *, private=False):
-    """직전의 결과와 연관된 옛 사건을 분리해 전달한다. 미공개 메모는 공개 경로로 복사하지 않는다."""
+def _fold(records, rows):
+    # 갱신할 때에는 같은 물건의 과거 소유나 한 인물의 예전 위치를 덮어쓴다.
+    state = {x[0]: x for x in records}
+    for row in rows:
+        when = row.get("시점", "")
+
+        def put(key, who, text):
+            state.pop(key, None)
+            state[key] = [key, who, when, text]
+
+        for text in row.get("접수", []):
+            who, _, change = text.partition(" · ")
+            if not change or "미확정" in change or _PRIVATE.search(text):
+                continue
+            changes = [
+                x
+                for x in change.split(", ")
+                if not x.startswith(
+                    (
+                        "새 공격",
+                        "질문",
+                        "관련 발언",
+                        "소리 단서",
+                        "한 명만",
+                        "시야 제한",
+                    )
+                )
+            ]
+            if changes:
+                put("접수/" + who.split(" → ")[0], who, ", ".join(changes)[:115])
+        for item in row.get("결과", []):
+            who, _, content = item.partition(" · ")
+            for bit in content.split(" / "):
+                if not bit or _PRIVATE.search(bit) or bit.startswith("미확정"):
+                    continue
+                speech = bit.startswith(("주연 본인 발언", "발언 요지"))
+                if speech:
+                    if "?" in bit or "？" in bit:
+                        continue
+                    bit = re.sub(r"^(?:주연 본인 발언 · |발언 요지 )", "", bit)
+                matches = [
+                    (topic, m[0])
+                    for topic, pat in _STORY_KEYS
+                    if (m := re.search(pat, bit))
+                ]
+                if not matches:
+                    if speech or _TRANSIENT_FACT.search(bit):
+                        continue
+                    matches = [("동향", "")]
+                for topic, word in matches:
+                    if topic == "소지" and not speech:
+                        key = "소지/" + word
+                    else:
+                        key = topic + "/" + who
+                    put(key, who, ("발언 요지 · " if speech else "") + bit)
+    return list(state.values())[-32:]
+
+
+def refresh_digest(story, *, rebuild=False):
+    """정규 발행 세 번마다 압축한다. 운영진 정정은 누적 요약에도 즉시 반영한다."""
+    timeline = story.get("timeline", [])
+    if not timeline:
+        return
+    old = story.get("digest", {})
+    through = old.get("through")
+    start = next(
+        (i + 1 for i, x in enumerate(timeline) if x.get("시점") == through and through),
+        0,
+    )
+    if (
+        not rebuild
+        and sum(x.get("시점") != "이전 기록" for x in timeline[start:]) < _CYCLE
+    ):
+        return
+    if rebuild:
+        # 수정 가능한 최근 턴은 모두 재계산한다. 더 오래된 물건·약속은 유지한다.
+        known = {x.get("시점") for x in timeline}
+        before = [x for x in old.get("facts", []) if x[2] not in known]
+        start = 0
+    else:
+        before = old.get("facts", [])
+    story["digest"] = {
+        "through": timeline[-1].get("시점"),
+        "facts": _fold(before, timeline[start:]),
+    }
+
+
+def recall(r, query, *, private=False, names=None):
+    """이전 전체 글은 재주입하지 않는다. 마지막 체크포인트에 아직 압축하지 않은 0~2턴만 합친다."""
     timeline = r.story.get("timeline", [])
     if not timeline:
         return {}
-    keywords = terms(query)
-    selected = []
-    for row in timeline:
-        content = {k: v for k, v in row.items() if k != "연출용" or private}
-        content["결과"] = [_past_record(x) for x in row.get("결과", [])]
-        selected.append((len(keywords & terms(str(content))), content))
-    recent = [row for _, row in selected[-2:]]
-    older = sorted(
-        enumerate(selected[:-2]), key=lambda x: (x[1][0], x[0]), reverse=True
+    digest = r.story.get("digest", {})
+    when = digest.get("through")
+    start = next(
+        (i + 1 for i, row in enumerate(timeline) if when and row.get("시점") == when), 0
     )
-    indices = sorted(i for i, (score, _) in older[:2] if score > 0)
-    seen = str(recent + [selected[i][1] for i in indices])
-    anchors = [
-        x for x in r.story.get("anchors", []) if x.split(" · ", 2)[-1] not in seen
-    ]
-    return {
-        "이전_주요사건": [
-            _past_record(x) for x in _select(anchors, keywords, 650, last=2)
-        ],
-        "관련_기록": [selected[i][1] for i in indices],
-        "최근_경과": recent,
+    facts = _fold(digest.get("facts", []), timeline[start:])
+    recent = {x.get("시점") for x in timeline[-2:]}
+    keys = terms(query)
+    allowed = set(names) if names is not None else set(r.leads)
+    hidden = set(r.leads) - allowed
+    events, players = [], []
+    for key, who, date, fact in facts:
+        if any(n in who or n in fact for n in hidden):
+            continue
+        topic = key.partition("/")[0]
+        if topic == "접수":
+            if date in recent:
+                players.append(who + " · " + fact)
+            continue
+        if names is not None and who not in allowed:
+            continue
+        if date not in recent and (
+            topic in ("동향", "위치") or not keys.intersection(terms(fact))
+        ):
+            continue
+        events.append(who + " · " + fact)
+    # 구버전 저장본, 장기 보관한 약속과 물건. 현재 주제가 정확히 맞을 때만 한 건 복원한다.
+    if not digest:
+        for anchor in reversed(r.story.get("anchors", [])):
+            if not re.search(
+                "열쇠|유물|계약|약속|거래|증거|동맹|휴전", anchor
+            ) or _PRIVATE.search(anchor):
+                continue
+            if (
+                any(n in anchor for n in hidden)
+                or "발언" in anchor
+                or "미확정" in anchor
+            ):
+                continue
+            if keys.intersection(terms(anchor)) and anchor.split(" · ")[-1] not in str(
+                events
+            ):
+                events.insert(0, anchor)
+                break
+    summary = {
+        "기준": timeline[-1].get("시점", ""),
+        "상황": _select(list(dict.fromkeys(events)), keys, 560, last=2),
+        "참가자_변화_후보": _select(players, keys, 240, last=2),
     }
+    if private and timeline[-1].get("연출용"):
+        summary["연출용"] = timeline[-1]["연출용"][:280]
+    return summary
 
 
 def select_text(text, query, budget, *, protected=None):
@@ -450,59 +566,55 @@ def select_text(text, query, budget, *, protected=None):
     return "\n".join(row for i, row in enumerate(rows) if i in keep)
 
 
+def active_roles(r, available, lines):
+    current = "\n".join(row["지문"] for row in lines)
+    named = [n for n in available if n in current]
+    if r.focus in available and r.focus not in named:
+        named.append(r.focus)
+    if not named:
+        named = [
+            n
+            for n in available
+            if re.search(r"(?m)^" + re.escape(n) + r"[ 　]", r.recent)
+        ]
+    return named or list(available[:1])
+
+
 def plan_context(data, e, r, available, lines):
     """원본 명단은 유지한다. 긴 대기 배역은 출현 조건을, 현장 배역은 최신 프로필을 우선한다."""
     current = "\n".join(x["지문"] for x in lines)
     query = f"{e.episode}화\n{r.place}\n{r.entry}\n{r.focus}\n{current}"
-    local = set(available)
-    involved = {
-        name
-        for name in available
-        if name in current or name == r.focus or name in r.recent
-    }
-    if not involved and available:
-        involved.add(available[0])
-    query += "\n" + "\n".join(sorted(involved))
-    # 대명사만 쓰인 턴도 직전의 인계·목표·장소를 기준으로 원고를 찾는다.
-    if r.story.get("timeline"):
-        latest = r.story["timeline"][-1]
-        query += "\n" + str(latest.get("결과", [])) + str(latest.get("접수", []))
-    keywords = terms(query)
+    involved = active_roles(r, available, lines)
+    query += "\n" + "\n".join(involved)
+    # 대기 인물은 단독 프로필 대신 등장 계기만 남긴다. 실제 선택 뒤 원문을 읽는다.
     for name in list(data["주연"]):
-        if name not in local:
+        if name not in available:
             del data["주연"][name]
-    total = sum(len(text) for text in data["주연"].values())
-    if total > 6500 or len(available) >= 5:
-        for name, info in data["주연"].items():
-            if name in involved:
-                continue
-            pieces = info.splitlines()
-            relevant = {0}
-            for i, line in enumerate(pieces):
-                if (
-                    _ENTRY.search(line)
-                    or _CRITICAL.search(line)
-                    or len(terms(line) & keywords) >= 2
-                ):
-                    relevant.update(range(max(0, i - 1), min(len(pieces), i + 2)))
-            # 명단과 개입 조건으로 선택한 뒤 본문 작성 직전에 전체 설정에서 다시 읽는다.
-            data["주연"][name] = (
-                "\n".join(line for i, line in enumerate(pieces) if i in relevant)
-                or "현장 개입 근거가 생기면 원설정 참조"
-            )
+        elif name not in involved:
+            triggers = [
+                part.strip()
+                for part in re.split(
+                    r"[\n;；]|(?<=[。.!?])\s+|[,，]\s*", data["주연"][name]
+                )
+                if _ENTRY.search(part)
+                and not re.match(
+                    r"^(?:기술|스킬|필살기|능력|성격|말투|외관|외모)", part.strip(" -*")
+                )
+            ]
+            if triggers:
+                data["주연"][name] = "\n".join(triggers)
+            else:
+                del data["주연"][name]
+    for place in data["각_장소"]:
+        if place["장소"] != r.place or r.story.get("timeline"):
+            place["기억"] = ""
     data["큰_이야기"] = select_text(
         e.plot, query, 6500, protected=re.compile(rf"(?<!\d){e.episode}화")
     )
     data["기타"] = select_text(e.extra, query, 3200)
     data["지난_회차"] = select_text(e.last, query, 2400)
-    if (
-        staged(e)
-        and r.story.get("timeline")
-        and r.story["timeline"][-1].get("연출용") == r.note
-    ):
-        for item in data["각_장소"]:
-            if item["장소"] == r.place:
-                item["기억"] = ""
+    if r.turns and r.story.get("timeline"):
+        data["지난_회차"] = ""
     return query
 
 
@@ -547,14 +659,44 @@ def selected_inputs(lines, changes):
     return sorted(picked, key=lambda x: x["행"])
 
 
-def turn_history(r, acting, directed):
+def turn_history(r, acting, directed, lines=()):
+    # 짧은 긍정·거절만 왔을 땐 무엇에 답했는지 알 수 있게 직전 발화 한 줄을 남긴다.
+    reply = any(
+        re.fullmatch(
+            r"(?:그래|네|응|예|아니|좋아|물론|싫어|알겠|거절|그렇|얼마든지|하겠|부탁|맞아|안 돼).{0,25}",
+            x["지문"].strip(' \n*#“”"　-'),
+        )
+        for x in lines
+    )
+
     def read(text):
         if (
             r.story.get("timeline")
             and (acting or directed or len(text) > 200)
             and not r.entry
         ):
-            return ""
+            # 최종 게시 상태만 사용한다. 수치·의성어·끝난 반문은 다음 행동의 견본에서 제외한다.
+            actions = []
+            last_voice = ""
+            speaker = ""
+            for row in text.splitlines():
+                if _PRIVATE.search(row) or sound_only(row):
+                    continue
+                speaker = next(
+                    (n for n in r.leads if row.startswith((n + " ", n + "　"))), speaker
+                )
+                if reply and speaker and (spoken := QUOTED.findall(row)):
+                    bit = _MARKS.sub("", spoken[-1][1:-1]).strip()
+                    if bit and len(bit) < 100 and not sound_only(bit):
+                        last_voice = (
+                            speaker + "의 직전 발언(참가자가 답한 대상 후보) · " + bit
+                        )
+                line = _MARKS.sub("", past_actions(row)).strip(" -　")
+                if line and line not in r.leads:
+                    actions.append(line)
+            if last_voice:
+                actions.append(last_voice)
+            return "\n".join(_select(actions, set(), 620, last=3))
         # 같은 회차의 짧은 대화는 표기된 화자 순서를 그대로 유지한다.
         # 새 회차, 이전 질문, 출처 불명 대사는 과거 답변을 유도하지 않게 걷어낸다.
         if (
@@ -603,7 +745,8 @@ def combat_history(e, r, names, profile, data):
     result = {}
     for name, records in memory.items():
         if not isinstance(records, dict):
-            result[name] = records
+            if not r.story.get("timeline"):
+                result[name] = records
             continue
         state = [x for x in records.get("상태변화", []) if x not in known]
         # 공격이 끝난 턴에도 기술 사용·소모는 보존하고, 방어 표지를 다음 동작으로 오인하지 않게 한다.
@@ -635,6 +778,34 @@ def combat_history(e, r, names, profile, data):
                 )
             ]
         moves = [x for x in moves if x and x not in known and x not in state]
+        if r.story.get("timeline"):
+            # 모션과 효과음은 재주입하지 않는다. 자세와 팔·무기 상태는 확정_제약이 담당한다.
+            state = [
+                x
+                for x in state
+                if re.search(
+                    "마비|골절|절단|실명|탈진|회복|치료|완치|치유|수리|사용 불가", x
+                )
+                and not re.search("뼈소리|비틀거|검자루|휘둘|참격", x)
+            ][-1:]
+            from .event_performance import skill_powers
+
+            skills = skill_powers(e.cast.get(name, {}).get("info", ""))
+            moves = (
+                list(
+                    dict.fromkeys(
+                        skill
+                        for item in records.get("최근기술", [])
+                        for skill in skills
+                        if skill in item
+                    )
+                )[-3:]
+                + [
+                    _MARKS.sub("", x).strip()[:90]
+                    for x in moves
+                    if re.search("쿨타임|일회용|재사용|소모|사용 불가", x)
+                ][-2:]
+            )
         if state or moves or fresh:
             result[name] = {"상태변화": state, "최근기술": moves}
     return result
