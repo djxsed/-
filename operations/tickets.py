@@ -39,16 +39,6 @@ def trusted(out, docs, q):
     n = out["source"]
     if not out["confident"] or not (1 <= n <= len(docs)) or REVIEW.search(q):
         return False
-    from .discovery import SENSITIVE
-
-    src = docs[n - 1]
-    if src.get("live") and (
-        not src["reliable"]
-        or SENSITIVE.search(q)
-        or SENSITIVE.search(out["answer"])
-        or src["term"] not in out["quote"].casefold()
-    ):
-        return False
     quote = out["quote"].strip()
     return bool(
         len(quote) >= 6
@@ -609,19 +599,13 @@ class Tickets:
                 topic,
             )
             repeat = similar >= 2 and topic != "직접 확인"
-            direct = bool(
-                out and trusted(out, docs, q) and all(o.kb.usable(r) for r in docs)
-            )
+            direct = bool(out and trusted(out, docs, q))
             if direct and docs[out["source"] - 1]["source"] > 0:
                 doc = docs[out["source"] - 1]
-                direct = o.kb.usable(doc)
+                direct = o.kb.allowed(o.guild.get_channel(doc["source"]), "public")
             if not direct or repeat:
                 # 공개 자동 답변의 근거와 관리자 참고 자료를 분리한다.
-                cases = (
-                    []
-                    if incident
-                    else await o.kb.search(q, "analysis", n=3, history=False)
-                )
+                cases = [] if incident else await o.kb.search(q, "analysis", n=3)
                 refs = " ".join(
                     f"[{d['label']}]({link(o.gid, d)})"
                     if d["source"] > 0

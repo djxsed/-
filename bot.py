@@ -163,30 +163,15 @@ class AcademyBot(discord.Client):
         async def attempt():
             try:
                 await login(token)
-            except (
-                discord.HTTPException,
-                discord.RateLimited,
-                aiohttp.ClientError,
-                TimeoutError,
-            ):
+            except (discord.HTTPException, discord.RateLimited):
                 await self.http.close()
                 # discord.py 2.7.1의 static_login은 MISSING일 때 새 커넥터를 만든다.
                 self.http.connector = discord.utils.MISSING
                 raise
 
-        # 장시간 429는 라이브러리 내부 대기 대신 DB에 출처와 남은 시간을 남긴다.
-        previous = self.http.max_ratelimit_timeout
-        self.http.max_ratelimit_timeout = 30
-        try:
-            await self.traffic.login(attempt)
-        finally:
-            self.http.max_ratelimit_timeout = previous
-
-    async def application_info(self):
-        return await self.traffic.application(super().application_info)
+        await self.traffic.login(attempt)
 
     async def on_thread_delete(self, thread):
-        self.ops.kb.discovery.reset()
         if (
             thread.parent_id == self.service.cfg.forum
             and thread.guild.id == self.server.id
@@ -219,7 +204,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R17 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R15 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -239,17 +224,11 @@ class AcademyBot(discord.Client):
                 )
 
     async def on_disconnect(self):
-        if not self.is_closed():
-            self.traffic.gateway_pending = True
-        self.events.idle_reads.clear()
-        self.ops.kb.discovery.reset()
-        self.ops.kb.checked.clear()
         if self.connected and not self.is_closed():
             log.warning("Discord 게이트웨이 연결 끊김 · 자동 복구 중")
         self.connected = False
 
     async def on_resumed(self):
-        self.traffic.gateway_pending = False
         self.connected = True
         log.info("Discord 게이트웨이 세션 복구 완료")
 
@@ -322,7 +301,6 @@ class AcademyBot(discord.Client):
             await self.check_post_change(thread)
 
     async def on_guild_channel_delete(self, channel):
-        self.ops.kb.discovery.reset()
         if self.ops.tickets.valid(channel):
             await self.ops.center.support.removed(channel.id)
 
@@ -330,14 +308,13 @@ class AcademyBot(discord.Client):
         await self.ops.tickets.new(channel)
 
     async def on_guild_channel_update(self, before, after):
-        self.ops.kb.discovery.reset()
         if self.ops.tickets.valid(after):
             await self.ops.tickets.new(after)
             if (
                 getattr(before, "category_id", None) != after.category_id
                 or not before.permissions_for(after.guild.me).view_channel
             ):
-                await self.ops.tickets.recover(only=after.id)
+                await self.ops.tickets.recover(scan=True)
 
     async def on_raw_reaction_remove(self, payload):
         await reaction(self.events, payload)
@@ -377,8 +354,6 @@ class AcademyBot(discord.Client):
 
     async def on_raw_message_edit(self, payload):
         if payload.guild_id == self.server.id and "content" in payload.data:
-            self.events.idle_reads.pop(payload.channel_id, None)
-            self.ops.kb.discovery.discard({payload.message_id})
             await self.ops.changed(payload.channel_id)
         if "content" not in payload.data:
             return
@@ -400,8 +375,6 @@ class AcademyBot(discord.Client):
         if payload.guild_id != self.service.cfg.guild:
             return
         await self.ops.changed(payload.channel_id)
-        self.events.idle_reads.pop(payload.channel_id, None)
-        self.ops.kb.discovery.discard(deleted)
         self.ops.tickets.deleted(deleted)
         self.ops.center.deleted.update(deleted)
         self.rp.engine.deleted(payload.channel_id, deleted)
@@ -495,31 +468,17 @@ def make_web(bot):
 
     async def ready(request):
         ok = bot.connected and bot.is_ready() and not bot.is_closed()
-        # 상태 URL은 메모리만 확인한다. Render의 재시작과 게이트웨이 재연결을 분리한다.
-        traffic = getattr(bot, "traffic", None)
-        waiting = not ok and not bot.is_closed() and getattr(traffic, "retrying", False)
-        connecting = (
+        # 제한 대기 중 재시작하면 로그인 요청이 반복된다. 준비 여부는 /readyz에서 확인한다.
+        waiting = (
             not ok
             and not bot.is_closed()
-            and (
-                getattr(traffic, "logging_in", False)
-                or getattr(traffic, "gateway_pending", False)
-            )
+            and getattr(getattr(bot, "traffic", None), "retrying", False)
         )
-        healthy = ok or ((waiting or connecting) and request.path != "/readyz")
-        headers = {"Cache-Control": "no-store"}
-        if waiting and hasattr(traffic, "remaining") and traffic.remaining():
-            headers["X-Discord-Retry-In"] = str(traffic.remaining())
+        healthy = ok or (waiting and request.path != "/readyz")
         return web.Response(
             status=200 if healthy else 503,
-            text="ready"
-            if ok
-            else "discord-retry"
-            if waiting
-            else "connecting"
-            if connecting
-            else "offline",
-            headers=headers,
+            text="ready" if ok else "discord-retry" if waiting else "offline",
+            headers={"Cache-Control": "no-store"},
         )
 
     app = web.Application()
@@ -580,7 +539,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R17 · 로그인 시작 · 대기 근거 추적")
+                log.info("Discord R15 · 로그인 시작 · 429 자동 복구")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()

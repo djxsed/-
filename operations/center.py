@@ -132,16 +132,6 @@ class Center(Daily):
                 "공지·캠페인·경고·운영 모드 설정 또는 현재 설정 확인",
                 self.settings,
             ),
-            (
-                "검색",
-                "서버 용어 검색 범위와 호출 수를 설정하거나 근거를 미리 봐요",
-                self.lookup,
-            ),
-            (
-                "대기",
-                "미처리 문의·이의·운영안을 모아 보고 일일 알림 기준을 정해요",
-                self.backlog,
-            ),
             ("규칙", "규칙별 주의·즉시 경고·해제와 추가 판정 기준", self.rule),
             ("패널", "일반 문의와 사건 문의 버튼 게시 또는 수정", self.panel),
             ("문의", "이 봇이 만든 문의방을 요약 후 닫거나 다시 열어요", self.ticket),
@@ -423,102 +413,6 @@ class Center(Daily):
 티켓 {channel("category")} · 일반 {flag("general")} · 사건 {flag("incident")} · 해결 시 닫기 {flag("auto_close")}
 닫힌 일반 문의 삭제 · {str(c.get("retention")) + "일 뒤" if c.get("retention") else "사용 안 함"}
 규칙별 설정은 /자동화 규칙, 문의 시작 버튼은 /자동화 패널에서 확인해 주세요.""",
-        )
-
-    @ac.describe(
-        키워드="진단할 용어 한 개. 문장 대신 고유명사를 넣어 주세요",
-        범위="공개는 일반 공개 채널, 지정은 우선 채널과 공개 자료 채널, 끔은 추가 검색 중지",
-        채널="검색할 텍스트 채널 또는 포럼",
-        처리="우선 또는 제외 지정, 기본은 개별 지정 해제",
-        깊이="한 요청의 Discord 조회 상한. 기본 3회",
-        캐시비우기="이전 검색 결과와 질문방 답변 캐시를 비워요",
-    )
-    async def lookup(
-        self,
-        i: discord.Interaction,
-        키워드: ac.Range[str, 2, 32] | None = None,
-        범위: Literal["공개", "지정", "끔"] | None = None,
-        채널: discord.TextChannel | discord.ForumChannel | None = None,
-        처리: Literal["우선", "제외", "기본"] | None = None,
-        깊이: ac.Range[int, 1, 5] | None = None,
-        캐시비우기: bool = False,
-    ):
-        o = self.o
-        await o.begin(i)
-        d = o.kb.discovery
-        if bool(채널) != bool(처리):
-            raise Notice("채널과 처리 방식을 함께 선택해 주세요.")
-        patch = {}
-        if 범위:
-            patch["discovery_mode"] = 범위
-        if 깊이:
-            patch["discovery_depth"] = 깊이
-        channels = dict(o.cfg.get("discovery_channels", {}))
-        if 채널:
-            if 채널.guild.id != o.gid:
-                raise Notice("이 서버의 채널만 설정할 수 있어요.")
-            if 처리 == "우선" and not d.allowed(채널, base=True):
-                raise Notice(
-                    "공개된 일반 채널과 포럼만 지정할 수 있어요. /운영 자료에서 제외한 채널은 다시 등록해야 해요."
-                )
-            if 처리 == "기본":
-                channels.pop(str(채널.id), None)
-            else:
-                channels[str(채널.id)] = 처리
-            patch["discovery_channels"] = channels
-        if patch:
-            await o.configure(i.user.id, patch)
-        if 캐시비우기 or patch:
-            if not patch:
-                o.kb.invalidate()
-            self.support.answers.clear()
-        lines = [
-            f"**서버 용어 검색** · {o.cfg.get('discovery_mode', '공개')} · 최대 {o.cfg.get('discovery_depth', 3)}회",
-            f"재시작 후 조회 {d.counts['조회']}회 · 재사용 {d.counts['재사용']}회 · 발견 {d.counts['발견']}건",
-        ]
-        if 키워드:
-            if (
-                not re.fullmatch(r"[가-힣A-Za-z0-9 _-]{2,32}", 키워드)
-                or len(키워드.strip()) < 2
-                or re.search(r"\d{5,}", 키워드)
-            ):
-                raise Notice("개인정보와 ID를 빼고 짧은 용어를 입력해 주세요.")
-            rows = await d.find(키워드.strip(), "", "public", explicit=True)
-            if not rows:
-                lines.append("검색 결과가 없거나 지금 확인할 수 없어요.")
-            for row in rows:
-                if d.valid(row):
-                    snippet = discord.utils.escape_markdown(row["body"][:235])
-                    lines.append(
-                        f"{snippet}\n<https://discord.com/channels/{o.gid}/{row['source']}/{row['mid']}>"
-                    )
-        lines.append("상태 · " + d.status)
-        if channels:
-            lines.append(
-                "개별 설정 · " + " · ".join(f"<#{k}> {v}" for k, v in channels.items())
-            )
-        lines.append(
-            "공개 대화는 용어 설명에만 참고해요. 규정·FAQ 등록은 /운영 자료에서 처리해 주세요."
-        )
-        await answer(i, "\n".join(lines))
-
-    @ac.describe(
-        알림시간="지정 시간 이상 대기한 건을 일일 요약에 표시해요. 기본 24시간, 0으로 알림 끄기"
-    )
-    async def backlog(
-        self, i: discord.Interaction, 알림시간: ac.Range[int, 0, 720] | None = None
-    ):
-        await self.o.begin(i)
-        if 알림시간 is not None:
-            await self.o.configure(i.user.id, {"queue_hours": 알림시간})
-        hours = self.o.cfg.get("queue_hours", 24)
-        report = await self.pending_report(0)
-        await answer(
-            i,
-            "**미처리 목록** · 일일 알림 "
-            + (f"{hours}시간 이상" if hours else "끔")
-            + "\n"
-            + (report or "현재 처리할 건이 없어요."),
         )
 
     @ac.choices(항목=[ac.Choice(name=k, value=k) for k in RULES])

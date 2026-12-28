@@ -520,22 +520,17 @@ class Support:
                             )
                         if m.id in self.h.deleted:
                             return
-                if o.kb.rev != version or not all(o.kb.usable(d) for d in docs):
-                    out = None
-                if out and trusted(out, docs, q):
+                if o.kb.rev == version and trusted(out, docs, q):
                     ref = docs[out["source"] - 1]
-                    if all(o.kb.usable(d) for d in docs):
+                    if ref["source"] <= 0 or o.kb.allowed(
+                        o.guild.get_channel(ref["source"]), "public"
+                    ):
                         if expires <= time.monotonic():
                             self.answers[key] = (time.monotonic() + 180, out)
                             if len(self.answers) > 96:
                                 self.answers.pop(next(iter(self.answers)))
                         return await m.reply(
-                            sanitized(out["answer"], 1050)
-                            + (
-                                f"\n-# 참고한 공개 대화 · <https://discord.com/channels/{o.gid}/{ref['source']}/{ref['mid']}>"
-                                if ref.get("live")
-                                else ""
-                            ),
+                            sanitized(out["answer"], 1050),
                             mention_author=False,
                             allowed_mentions=NO_PINGS,
                             suppress_embeds=True,

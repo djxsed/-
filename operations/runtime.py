@@ -249,7 +249,6 @@ class Operations(Commands):
     async def message(self, m):
         if not self.pool:
             return False
-        self.kb.discovery.observe(m)
         if await self.center.observe(m):
             self.hits[m.channel.id] += 1
             return True
