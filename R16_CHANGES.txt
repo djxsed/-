@@ -1,0 +1,28 @@
+﻿아카데미 R16 변경 목록
+
+Academy_R16_Changes.zip은 R15 전체 배포본에 덮어쓰는 패치입니다.
+설치 전 R16_GUIDE_KO.md를 확인하세요.
+
+[신규]
+R16_GUIDE_KO.md
+operations/discovery.py
+tests/test_r16.py
+R16_CHANGES.txt
+
+[R15 대비 변경]
+README.md
+bot.py
+operations/center.py
+operations/chat_summary.py
+operations/commands.py
+operations/daily.py
+operations/knowledge.py
+operations/models.py
+operations/moderation.py
+operations/runtime.py
+operations/support.py
+operations/tickets.py
+prompts/qa.txt
+roleplay/event_ai.py
+
+삭제해야 할 파일과 신규 필수 환경 변수는 없습니다.

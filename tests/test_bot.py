@@ -378,6 +378,7 @@ class Flow(IsolatedAsyncioTestCase):
         self.i.channel.parent_id = 555
         with self.assertRaises(Notice):
             await self.s.review(self.i, "중위")
+        self.i.guild_id=9
         with self.assertRaises(Notice):
             await self.s.ask(self.i, "어디야?")
         self.ai._request.assert_not_awaited()
