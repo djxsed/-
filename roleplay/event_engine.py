@@ -314,6 +314,7 @@ class Engine:
         self.generating = {}
         self.wakes = {}
         self.signals = {}
+        self.idle_reads = {}
         self.cast_hooks = {}
         self.scan_at = 0
         self.next_check = 0
@@ -344,6 +345,7 @@ class Engine:
             return
         t = now()
         # Tupperbox의 원문 제거와 짧은 연속 댓글을 한 묶음으로 기다린다.
+        self.idle_reads.pop(tid, None)
         self.signals.setdefault(tid, t + 3)
 
     def track(self, e):
@@ -375,6 +377,7 @@ class Engine:
         previous = self.held.pop(e.eid, set())
         for tid in previous - ids:
             self.cast_hooks.pop(tid, None)
+            self.idle_reads.pop(tid, None)
             self.signals.pop(tid, None)
         self.cast_hooks.update(
             {r.thread: r.hook for r in e.rooms if r.thread in ids and r.hook}
@@ -392,6 +395,7 @@ class Engine:
             await db.install()
             self.held.clear()
             self.wakes.clear()
+            self.idle_reads.clear()
             self.signals.clear()
             self.cast_hooks.clear()
             self.recruit_ids.clear()
@@ -864,7 +868,33 @@ class Engine:
             reader = replace(r, **r.source)
             ch = await self.api.thread(e, reader)
         cutoff = min(end, t) if early else end
-        lines = await collect(ch, e, reader, cutoff, self.bot.user.id)
+        # 직전 빈 중간 점검만 재사용한다. 확정 마감·이동·수정은 반드시 다시 읽는다.
+        tail = getattr(ch, "last_message_id", None)
+        checkpoint = (r.after, r.cursor, r.deadline, tail)
+        previous = self.idle_reads.get(r.thread)
+        if (
+            early
+            and type(tail) is int
+            and previous
+            and previous[0] == checkpoint
+            and 0 <= t - previous[1] < 180
+        ):
+            lines = []
+        else:
+            lines = await collect(ch, e, reader, cutoff, self.bot.user.id)
+            if (
+                early
+                and not lines
+                and type(tail) is int
+                and getattr(ch, "last_message_id", None) == tail
+                and tail
+                <= discord.utils.time_snowflake(
+                    datetime.fromtimestamp(cutoff, UTC), high=True
+                )
+            ):
+                self.idle_reads[r.thread] = (checkpoint, t)
+            else:
+                self.idle_reads.pop(r.thread, None)
         # 다음 접수 공지가 늦어져도 마감 후 작성한 지문은 유실하지 않는다.
         cursor = (
             discord.utils.time_snowflake(datetime.fromtimestamp(cutoff, UTC), high=True)

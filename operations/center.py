@@ -142,6 +142,11 @@ class Center(Daily):
                 "미처리 문의·이의·운영안을 모아 보고 일일 알림 기준을 정해요",
                 self.backlog,
             ),
+            (
+                "트래픽",
+                "현재 프로세스의 Discord 요청 종류와 429 횟수를 확인해요",
+                self.traffic,
+            ),
             ("규칙", "규칙별 주의·즉시 경고·해제와 추가 판정 기준", self.rule),
             ("패널", "일반 문의와 사건 문의 버튼 게시 또는 수정", self.panel),
             ("문의", "이 봇이 만든 문의방을 요약 후 닫거나 다시 열어요", self.ticket),
@@ -519,6 +524,15 @@ class Center(Daily):
             + (f"{hours}시간 이상" if hours else "끔")
             + "\n"
             + (report or "현재 처리할 건이 없어요."),
+        )
+
+    async def traffic(self, i: discord.Interaction):
+        await self.o.begin(i)
+        d = self.o.kb.discovery
+        await answer(
+            i,
+            self.o.bot.traffic.summary()
+            + f"\n서버 용어 검색 · 최근 대화로 해결 {d.counts['최근 기록']}회 · 캐시 재사용 {d.counts['재사용']}회",
         )
 
     @ac.choices(항목=[ac.Choice(name=k, value=k) for k in RULES])

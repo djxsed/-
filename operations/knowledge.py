@@ -45,6 +45,7 @@ class Knowledge:
         self.ops = ops
         self.lock = asyncio.Lock()
         self.rev = 0
+        self.checked = {}
         self.cache = {}
         from .discovery import Discovery
 
@@ -73,7 +74,7 @@ class Knowledge:
             and (scope == "admin" or public(ch))
         )
 
-    async def refresh(self, only=None):
+    async def refresh(self, only=None, *, scheduled=False):
         o = self.ops
         async with self.lock:
             count = 0
@@ -85,7 +86,25 @@ class Knowledge:
                     continue
                 ch = o.guild.get_channel(cid)
                 rows = []
+                tail = getattr(ch, "last_message_id", None)
+                marker = (
+                    tail,
+                    config.get("scope"),
+                    config.get("label"),
+                    config.get("latest"),
+                )
+                previous = self.checked.get(cid)
                 if self.allowed(ch, config["scope"]):
+                    if (
+                        scheduled
+                        and type(tail) is int
+                        and previous
+                        and previous[0] == marker
+                        and time.monotonic() - previous[1] < 3600
+                        and cid not in o.pending_sources
+                    ):
+                        count += previous[2]
+                        continue
                     async for m in ch.history(
                         limit=40 if config.get("latest") else 150
                     ):
@@ -150,6 +169,10 @@ class Knowledge:
                            DO UPDATE SET current=true,scope=excluded.scope,label=excluded.label""",
                             rows,
                         )
+                if self.allowed(ch, config["scope"]) and cid not in o.pending_sources:
+                    self.checked[cid] = (marker, time.monotonic(), len(rows))
+                else:
+                    self.checked.pop(cid, None)
                 count += len(rows)
                 self.invalidate()
             return count

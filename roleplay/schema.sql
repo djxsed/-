@@ -64,6 +64,16 @@ CREATE TABLE IF NOT EXISTS rp_ledger (
 );
 CREATE INDEX IF NOT EXISTS rp_history ON rp_ledger (guild,uid,created DESC);
 
+-- R17. 종전 로그인 시각은 남기고, 이후에는 서버 지시와 자체 대기를 구별한다.
+CREATE TABLE IF NOT EXISTS discord_login_retry (
+    guild bigint PRIMARY KEY, retry_at timestamptz NOT NULL, failures integer NOT NULL);
+ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS basis text;
+ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS observed_at timestamptz;
+ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS seconds double precision;
+ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS claimant text;
+ALTER TABLE discord_login_retry ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON discord_login_retry FROM PUBLIC;
+
 -- Data API를 통해 원장에 접근할 수 없도록 한다. 봇은 소유자 DB 연결로만 읽고 쓴다.
 ALTER TABLE rp_installation ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rp_wallet ENABLE ROW LEVEL SECURITY;
@@ -77,6 +87,6 @@ BEGIN
     FOR role_name IN SELECT rolname FROM pg_roles WHERE rolname IN ('anon','authenticated','service_role')
     LOOP
         EXECUTE format('REVOKE ALL ON SCHEMA academy_private FROM %I', role_name);
-        EXECUTE format('REVOKE ALL ON rp_installation, rp_wallet, rp_orders, rp_ledger, rp_turns FROM %I', role_name);
+        EXECUTE format('REVOKE ALL ON rp_installation, rp_wallet, rp_orders, rp_ledger, rp_turns, discord_login_retry FROM %I', role_name);
     END LOOP;
 END $grants$;

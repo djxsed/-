@@ -208,14 +208,19 @@ class Discovery:
         self.counts = Counter()
         self.changed = OrderedDict()
         self.status = "대기"
+        # 봇 자체의 메시지 캐시는 꺼져 있다. 공개 검사를 통과한 짧은 용례만 별도 보관한다.
+        self.recent = OrderedDict()
+        self.unavailable = 0.0
 
     def reset(self):
         self.rev += 1
+        self.recent.clear()
         self.cache.clear()
 
     def discard(self, ids):
         now = time.monotonic()
         for mid in ids:
+            self.recent.pop(mid, None)
             self.changed[mid] = now + 300
             self.changed.move_to_end(mid)
         while len(self.changed) > 2048:
@@ -226,14 +231,33 @@ class Discovery:
 
     def observe(self, m):
         if (
-            not self.cache
+            self.o.cfg.get("discovery_mode") == "끔"
             or m.author.bot
             or m.webhook_id
-            or not m.content
+            or not getattr(m, "content", "")
+            or not getattr(m.author, "id", None)
+            or not (DEF.search(m.content) or CONFLICT.search(m.content) or self.cache)
             or not self.allowed(m.channel)
         ):
             return
-        body = norm(m.content[:2000])
+        original = m.content[:2000]
+        if not PRIVATE.search(original) and not FORBID.search(original):
+            text = sanitized(original, 380)
+            if (
+                text
+                and (DEF.search(text) or CONFLICT.search(text))
+                and m.type in (discord.MessageType.default, discord.MessageType.reply)
+            ):
+                self.recent[m.id] = (
+                    time.monotonic() + 300,
+                    m.channel.id,
+                    m.author.id,
+                    text,
+                )
+                self.recent.move_to_end(m.id)
+                while len(self.recent) > 256:
+                    self.recent.popitem(last=False)
+        body = norm(original)
         for key in list(self.cache):
             if key[0] in body:
                 self.cache.pop(key, None)
@@ -396,6 +420,10 @@ class Discovery:
         return self.line(m.channel.id, m.id, m.author.id, m.content, term)
 
     def available(self):
+        traffic = getattr(self.o.bot, "traffic", None)
+        if traffic and traffic.paused():
+            self.status = "Discord 요청 제한 대기"
+            return False
         now = time.monotonic()
         while self.calls and self.calls[0] < now - 60:
             self.calls.popleft()
@@ -546,16 +574,22 @@ class Discovery:
                 seen.add(row.mid)
                 lines.append(row)
 
-        for v in list(getattr(self.o.bot, "cached_messages", ()) or ())[-300:][::-1]:
-            if getattr(v.guild, "id", None) == self.o.gid and term in norm(v.content):
-                push(self.from_msg(v, term))
+        for mid, (expiry, cid, uid, body) in reversed(list(self.recent.items())):
+            if expiry <= time.monotonic():
+                self.recent.pop(mid, None)
+            elif term in norm(body):
+                push(self.line(cid, mid, uid, body, term))
         if result := self.compile(term, lines, kind):
+            self.counts["최근 기록"] += 1
             return result
         cidlist = [c.id for c in channels]
-        fallback = False
+        fallback = self.unavailable > time.monotonic()
+        limited_fallback = fallback
         cursor = None
         pos = 0
-        while pos < len(cidlist) and budget[0] > 0 and self.available():
+        while (
+            not fallback and pos < len(cidlist) and budget[0] > 0 and self.available()
+        ):
             ids = cidlist[pos : pos + 72]
             budget[0] -= 1
             try:
@@ -567,6 +601,8 @@ class Discovery:
                     self.pause = time.monotonic() + max(1, retry_seconds(exc))
                     break
                 fallback = exc.status in (400, 403, 404, 405)
+                if fallback:
+                    self.unavailable = time.monotonic() + 300
                 self.status = f"검색 HTTP {exc.status}"
                 break
             if not isinstance(payload, dict):
@@ -605,6 +641,15 @@ class Discovery:
             pos += len(ids)
             cursor = None
         if not lines and fallback:
+            # 권한 오류가 반복되는 동안에는 관련 채널만 보조 조회한다.
+            if limited_fallback:
+                channels = [
+                    ch
+                    for ch in channels
+                    if term in norm(str(ch.name))
+                    or self.o.cfg.get("discovery_channels", {}).get(str(ch.id))
+                    == "우선"
+                ]
             for ch in channels[:2]:
                 if budget[0] <= 0 or not self.available():
                     break
@@ -687,7 +732,16 @@ class Discovery:
                     version = self.rev
                     for term in words:
                         key = (term, kind in ("qa", "ticket", "review"))
+                        # 충분한 공개 근거는 질문방·티켓·이벤트 간에도 공유한다.
+                        alternative = self.cache.get((term, not key[1]))
                         cached = self.cache.get(key)
+                        if (
+                            alternative
+                            and alternative[1]
+                            and alternative[1][0]["reliable"]
+                            and alternative[0] > time.monotonic()
+                        ):
+                            cached = alternative
                         if (
                             cached
                             and cached[0] > time.monotonic()

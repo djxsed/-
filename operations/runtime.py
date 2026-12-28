@@ -272,6 +272,7 @@ class Operations(Commands):
 
     async def changed(self, cid):
         if self.pool and str(cid) in self.cfg.get("sources", {}):
+            self.kb.checked.pop(cid, None)
             if cid in self.pending_sources:
                 return
             await self.pool.execute(
@@ -513,9 +514,13 @@ class Operations(Commands):
                     await self.bump()
                     await self.auto_review()
                     mins = self.cfg.get("refresh")
-                    if mins and time.monotonic() >= self.next_sync:
+                    if (
+                        mins
+                        and time.monotonic() >= self.next_sync
+                        and not self.bot.traffic.paused()
+                    ):
                         self.next_sync = time.monotonic() + mins * 60
-                        await self.kb.refresh()
+                        await self.kb.refresh(scheduled=True)
                     stale = await self.pool.fetch(
                         """UPDATE academy_events.jobs SET state='uncertain',rev=rev+1
                         WHERE guild=$1 AND state='running' AND updated<now()-interval '10 minutes' RETURNING *""",
