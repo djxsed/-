@@ -2,7 +2,7 @@
 
 import re
 
-SCENE_REV = "RP-R4"
+SCENE_REV = "RP-R11"
 
 
 def actor_name(text, allowed):
@@ -102,12 +102,42 @@ def repair_turn(data, schema, request=None):
     if match := re.fullmatch(r"([0-9]{1,12})\s*분?", _text(minutes)):
         minutes = int(match[1])
     out["minutes"] = minutes if type(minutes) is int and minutes >= 0 else 6
-    for key in ("roles", "extras"):
-        out[key] = [
-            {k: _text(row.get(k)) for k in props[key]["items"]["properties"]}
-            for row in _rows(data.get(key))
-            if isinstance(row, dict)
+    # 무료 응답에서 흔한 필드명만 복원한다. 임의의 키나 운영자 메모는 본문으로 옮기지 않는다.
+    raw_roles = data.get("roles")
+    if not raw_roles and (data.get("name") or data.get("speaker")):
+        raw_roles = [data]
+    if isinstance(raw_roles, dict) and not any(
+        k in raw_roles for k in ("name", "speaker", "action", "speech", "dialogue")
+    ):
+        raw_roles = [
+            dict(value, name=key)
+            for key, value in raw_roles.items()
+            if isinstance(value, dict) and key in (request.get("현재_주연") or [])
         ]
+
+    def public(row, *keys):
+        return next((val for key in keys if (val := _text(row.get(key)))), "")
+
+    out["roles"] = []
+    for row in _rows(raw_roles):
+        if not isinstance(row, dict):
+            continue
+        action = public(row, "action", "actions", "act", "행동")
+        sound = public(row, "sfx", "효과음")
+        if sound and len(sound) <= 42 and "\n" not in sound and sound not in action:
+            action = ("〔효과음: " + sound.strip("〔〕\x60 ") + "〕\n" + action).strip()
+        out["roles"].append(
+            {
+                "name": public(row, "name", "speaker", "character", "이름"),
+                "speech": public(row, "speech", "dialogue", "say", "대사"),
+                "action": action,
+            }
+        )
+    out["extras"] = [
+        {"name": _text(row.get("name")), "body": _text(row.get("body"))}
+        for row in _rows(data.get("extras"))
+        if isinstance(row, dict)
+    ]
     if "combat" in props:
         combat = data.get("combat")
         if not isinstance(combat, dict):

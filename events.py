@@ -96,7 +96,7 @@ from .event_writing import (
 from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
-SCENE_REV = "RP-R4"
+SCENE_REV = "RP-R11"
 log = logging.getLogger("academy")
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
@@ -580,8 +580,29 @@ class Editor(discord.ui.Modal):
         await fail(i, error)
 
 
+def refresh_drafts(e):
+    """기존 접수 경계와 전송 기록은 건드리지 않고, 발송 전인 원고만 폐기한다."""
+    drafts = pending = 0
+    for room in e.rooms:
+        drafts += bool(room.preview.get("result"))
+        room.preview = {}
+        room.cue = {}
+        job = room.pending
+        if job.get("messages"):
+            if job.get("index") == 0 and not any(
+                job.get(key) for key in ("sending", "receipts", "opened", "deadline")
+            ):
+                room.pending = {}
+                drafts += 1
+                if room.after and e.turn_mode != "시간":
+                    room.check_at = 0
+            else:
+                pending += 1
+    return drafts, pending
+
+
 def apply_cast(e, new):
-    if any(r.pending for r in e.rooms):
+    if e.cast.keys() != new.keys() and any(r.pending for r in e.rooms):
         raise Notice("전송 중인 배역이 있어요. 재시도 후 명단을 수정해 주세요.")
     if e.rooms:
         assigned = set()
@@ -1809,18 +1830,15 @@ class Events(Engine):
         # 재배포 직후 구버전 파일이 섞였을 때 적용 완료로 오인하지 않도록 한다.
         from . import event_engine, event_style
 
-        if not hasattr(event_engine, "stage_line") or any(
+        if not hasattr(event_engine, "actor_script") or any(
             getattr(module, "SCENE_REV", None) != SCENE_REV
             for module in (event_ai, event_scene, event_format)
         ):
             raise Notice(
-                "이벤트 파일 버전이 달라요. RP-R4 패치 파일을 같은 배포에 적용해 주세요."
+                "이벤트 파일 버전이 달라요. RP-R11 패치 파일을 같은 배포에 적용해 주세요."
             )
 
-        task = self.jobs.get(번호)
-        if task and task is not asyncio.current_task() and not task.done():
-            await asyncio.wait({task}, timeout=180)
-        async with self.db.claim(번호) as (e, save):
+        async with self.edit_claim(번호) as (e, save):
             if e.state == "rejected":
                 raise Notice("취소된 이벤트예요. 진행할 이벤트 번호를 확인해 주세요.")
             if e.composing:
@@ -1834,13 +1852,7 @@ class Events(Engine):
                 if e.indent is not None
                 else 1
             )
-            drafts = pending = 0
-            for room in e.rooms:
-                drafts += bool(room.preview.get("result"))
-                pending += bool(room.pending.get("messages"))
-                room.preview = {}
-                room.cue = {}
-                # pending에는 전송 중인 본문과 중복 방지 정보가 있어 그대로 이어 보낸다.
+            drafts, pending = refresh_drafts(e)
             # change()는 오류 대기와 재시도 횟수를 초기화하므로 버전만 올린다.
             e.version += 1
             await save()
@@ -2029,11 +2041,7 @@ class Events(Engine):
     ):
         if not opts:
             raise Notice("변경할 항목을 하나 이상 지정해 주세요.")
-        # 관리실 양식은 이미 defer됐다. 방금 작성 중인 턴이 끝나면 새 설정을 원자적으로 적용한다.
-        running = self.jobs.get(eid)
-        if running and not running.done() and running is not asyncio.current_task():
-            await asyncio.wait({running}, timeout=180)
-        async with self.db.claim(eid) as (e, save):
+        async with self.edit_claim(eid) as (e, save):
             if baseline is not None:
                 latest = edit_snapshot(e)
                 conflicts = [
@@ -2166,9 +2174,7 @@ class Events(Engine):
                 if name in opts:
                     setattr(e, field, opts[name])
             if e.state == "live":
-                for room in e.rooms:
-                    room.preview = {}
-                    room.cue = {}
+                refresh_drafts(e)
                 if set(opts) & {"접수시간", "턴방식", "묶음수"}:
                     retime(e, e.suspended_at or now())
                     e.window_update = True
@@ -2317,13 +2323,12 @@ class Events(Engine):
         if not (사진주소 or 설정 or 배치):
             raise Notice("사진, 설명, 배치 중 하나를 입력해 주세요.")
         await i.response.defer(thinking=True, ephemeral=False)
-        async with self.db.claim(번호) as (e, save):
+        async with self.edit_claim(번호) as (e, save):
             if e.state in ("closed", "rejected", "finishing") or name not in e.cast:
                 raise Notice("진행 전·진행 중인 이벤트의 주연 이름을 확인해 주세요.")
+            refresh_drafts(e)
             if 설정:
-                e.cast[name]["info"] = (
-                    설정.replace("|", " ").replace("\n", " ").replace(";", " ")
-                )
+                e.cast[name]["info"] = field_text(설정)
             if 배치:
                 dest = next(
                     (
@@ -2359,9 +2364,8 @@ class Events(Engine):
             e.warned_hook = False
             for r in e.rooms:
                 r.warned_hook = False
-                r.preview = {}
-                r.cue = {}
             await save()
+            self.track(e)
         await self.ok(
             i,
             f"**이벤트 #{번호}** · {plain(name, 40)}의 프로필과 배치를 저장했어요."
@@ -2404,9 +2408,7 @@ class Events(Engine):
         else:
             e.model = fixed_model(self.rp, choice)
             e.model_locked = True
-        for room in e.rooms:
-            room.cue = {}
-            room.preview = {}
+        refresh_drafts(e)
 
     @ac.describe(
         번호="기존 이벤트 번호",
@@ -2416,7 +2418,7 @@ class Events(Engine):
     async def change_model(self, i: discord.Interaction, 번호: Number, 모델: str):
         await i.response.defer(thinking=True, ephemeral=True)
         await self.guard(i, admin=True)
-        async with self.db.claim(번호) as (e, save):
+        async with self.edit_claim(번호) as (e, save):
             writable(e)
             await self.pin(e, 모델)
             # 중단 상태와 기존 전송 인덱스를 보존한다. 새 모델로 임의 재호출하지 않는다.
@@ -2424,6 +2426,7 @@ class Events(Engine):
             if not stopped(e):
                 e.panel = not e.composing
             await save()
+            self.track(e)
             hint = (
                 "중단 상태 유지 · /이벤트 재개로 이어 가세요."
                 if stopped(e)
@@ -2785,7 +2788,7 @@ class Events(Engine):
         )
 
     @ac.describe(
-        검색어="제목이나 주연 이름 일부 · 비우면 전체",
+        검색어="번호(#12)·제목·주연 일부 · 비우면 전체",
         상태="선택한 상태만 표시",
         페이지="8개씩 표시 · 기본 1",
     )
@@ -2810,8 +2813,24 @@ class Events(Engine):
             lines.append(f"다음 목록은 페이지에 {페이지 + 1}을 입력하세요.")
         if not rows:
             lines.append("맞는 이벤트가 없어요. 검색어·상태·쪽수를 확인해 주세요.")
+        view = discord.ui.View(timeout=None)
+        for row in rows[:8]:
+            if row["state"] != "waiting":
+                continue
+            eid = row["eid"]
+            # 일정 모달은 클릭 시 최신 원고와 권한을 다시 조회한다.
+            button = discord.ui.Button(
+                label=f"#{eid} · {int(row['episode']) + 1}화 일정 수정",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"academy-event:{eid}:0:dates",
+            )
+            view.add_item(Control(button, eid, 0, "dates"))
         lines.append("-# /이벤트 현황에 번호를 넣으면 관리 버튼이 열려요.")
-        await self.ok(i, "\n".join(lines))
+        await i.edit_original_response(
+            content=clip("\n".join(lines), 1900),
+            allowed_mentions=NO_PINGS,
+            **({"view": view} if view.children else {}),
+        )
 
     @ac.describe(
         번호="완결·취소한 역극 번호 · 먼저 번호만 입력해 대상을 확인하세요",
