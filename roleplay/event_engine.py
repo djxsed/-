@@ -1278,6 +1278,8 @@ class Engine:
                         found = True
                         break
                 if found:
+                    if name:
+                        self.api.remember_post(r, m)
                     # 웹훅은 성공했으나 응답 직전에 재시작된 경우에도 실제 첨부만 사용 처리한다.
                     if (image_id := p.pop("sending_image", None)) and (
                         m.attachments or m.embeds

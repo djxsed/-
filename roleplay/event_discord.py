@@ -924,6 +924,12 @@ class Forum(Routing):
         e.window_update = False
         await save()
 
+    @staticmethod
+    def remember_post(r, sent):
+        mid = getattr(sent, "id", None)
+        if isinstance(mid, int) and "index" in r.pending:
+            r.pending.setdefault("posted", {})[str(r.pending["index"])] = mid
+
     async def actor(self, e, r, ch, name, body, art=None, *, save=None):
         f = self.forum(r.forum or e.forum)
         if ch.parent_id != f.id:
@@ -969,6 +975,7 @@ class Forum(Routing):
                     **opts,
                     **(art or {}),
                 )
+                self.remember_post(r, sent)
                 return not art or sent is None or bool(sent.attachments or sent.embeds)
             except discord.HTTPException as exc:
                 if not art or exc.status not in (400, 403):
@@ -976,7 +983,7 @@ class Forum(Routing):
                 log.warning(
                     "이벤트 #%s · 사진 전송 HTTP %s · 본문만 게시", e.eid, exc.status
                 )
-                await hook.send(
+                sent = await hook.send(
                     body,
                     thread=ch,
                     username=name,
@@ -984,6 +991,7 @@ class Forum(Routing):
                     wait=True,
                     **opts,
                 )
+                self.remember_post(r, sent)
                 return False
         except (discord.HTTPException, Notice, ValueError) as exc:
             if saving:
@@ -1004,4 +1012,5 @@ class Forum(Routing):
                 )
                 r.warned_hook = True
             sent = await send_scene(ch, f"### {plain(name, 100)}\n" + body, art or {})
+            self.remember_post(r, sent)
             return not art or bool(sent.attachments or sent.embeds)

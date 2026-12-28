@@ -17,7 +17,7 @@ from ai import Notice, digest
 from operations.access import in_management
 from service import NO_PINGS, plain, review_roles
 
-from . import event_ai, event_format, event_scene
+from . import event_acting, event_ai, event_continuity, event_format, event_scene
 from .artwork import picture_option
 from .event_ai import (
     DEFAULT_TIMERS,
@@ -59,6 +59,7 @@ from .event_engine import (
     restart,
     shuffle_time,
 )
+from .event_post_edit import EditButton, fetch_target, parse_link
 from .event_recovery import (
     queue_relocation,
     release_deleted_source,
@@ -96,7 +97,7 @@ from .event_writing import (
 from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
-SCENE_REV = "RP-R10"
+SCENE_REV = "RP-R12"
 log = logging.getLogger("academy")
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
@@ -619,7 +620,13 @@ class Events(Engine):
         super().__init__(bot)
         outdated = [
             m.__name__
-            for m in (event_ai, event_scene, event_format)
+            for m in (
+                event_ai,
+                event_scene,
+                event_format,
+                event_acting,
+                event_continuity,
+            )
             if getattr(m, "SCENE_REV", None) != SCENE_REV
         ]
         if outdated:
@@ -700,6 +707,11 @@ class Events(Engine):
                 "업데이트",
                 "기존 이벤트에 현재 버전 적용 · 접수·기억·진행 상태를 유지하고 이전 선작성 갱신",
                 self.update_event,
+            ),
+            (
+                "지문수정",
+                "관리자 · 메시지 링크로 주연 지문과 다음 턴의 기억을 함께 수정해요",
+                self.edit_post,
             ),
             ("프로필", "주연의 프로필 사진·설정·배치 장소를 바꿔요", self.profile),
             ("요약", "종료된 회차의 전체·장소별 기록을 표시해요", self.history),
@@ -790,7 +802,7 @@ class Events(Engine):
         try:
             async with asyncio.timeout(2):
                 deleting = i.command.name == "삭제"
-                await self.guard(i, admin=deleting)
+                await self.guard(i, admin=deleting or i.command.name == "지문수정")
                 rows = await self.db.choices(str(current or ""), deleting)
                 return [
                     ac.Choice(
@@ -828,6 +840,30 @@ class Events(Engine):
         self.api.photos = cfg.get("photos", {})
         self.auto_photos = cfg.get("auto_photos", False)
         return cfg, rev
+
+    @ac.describe(
+        메시지링크="주연 지문 우클릭 → 메시지 링크 복사",
+        번호="생략하면 연결된 이벤트를 자동 선택해요",
+    )
+    async def edit_post(
+        self, i: discord.Interaction, 메시지링크: str, 번호: Number | None = None
+    ):
+        await i.response.defer(thinking=True, ephemeral=True)
+        await self.guard(i, admin=True)
+        thread, mid = parse_link(메시지링크, i.guild_id)
+        owner = await self.db.owner(thread)
+        if 번호 is not None and owner and owner != 번호:
+            raise Notice("해당 장소를 사용 중인 이벤트와 번호가 달라요.")
+        eid = 번호 or owner
+        if not eid:
+            raise Notice("장소 연결이 끝난 경우 이벤트 번호도 입력해 주세요.")
+        e = await self.db.get(eid)
+        target, *_ = await fetch_target(self, e, thread, mid)
+        await i.edit_original_response(
+            content=f"#{eid} · **{plain(target.name, 60)}** · 본문과 다음 턴의 기억을 함께 고쳐요. 첨부 사진은 그대로 유지해요.",
+            view=EditButton(target, i.user.id, fail),
+            allowed_mentions=NO_PINGS,
+        )
 
     async def ok(self, i, text, panel=None):
         await i.edit_original_response(
@@ -1832,10 +1868,16 @@ class Events(Engine):
 
         if not hasattr(event_engine, "actor_script") or any(
             getattr(module, "SCENE_REV", None) != SCENE_REV
-            for module in (event_ai, event_scene, event_format)
+            for module in (
+                event_ai,
+                event_scene,
+                event_format,
+                event_acting,
+                event_continuity,
+            )
         ):
             raise Notice(
-                "이벤트 파일 버전이 달라요. RP-R10 패치 파일을 같은 배포에 적용해 주세요."
+                "이벤트 파일 버전이 달라요. RP-R12 패치 파일을 같은 배포에 적용해 주세요."
             )
 
         async with self.edit_claim(번호) as (e, save):
@@ -2779,6 +2821,7 @@ class Events(Engine):
             "[포럼] 대상 포럼명과 [장소] 자동을 함께 쓰면 시작 시 첫 장소를 정하고 공고에 링크를 붙여요.\n"
             "**4 · 진행**  `/이벤트 일시정지` · `/이벤트 재개`로 같은 회차를 이어 가요. `/이벤트 모델변경`은 이 이벤트에만 적용돼요. 이동은 AI가 결정하며 `/이벤트 이동`으로 직접 경로를 열 수도 있어요. 문제가 생기면 `포럼정책`과 `장소지정`을 확인하고 `재시도`하세요.\n"
             "기존 이벤트는 /이벤트 업데이트에서 번호를 선택해요. 진행·정지 중에는 **항목 편집**에서 긴 원문과 인물 설정을 고쳐요. **표현 양식**에서 기본·자동·직접, 들여쓰기와 출력 토큰을 바꿔요. 직접 양식은 지문 설정의 문체와 분량 칸에 적어요. 시간·지문·혼합 중 선택. 0초는 지문 도착 시 진행, 줄 수 0은 자동이에요. 마감 전 댓글이 바뀌면 선작성 비용이 추가될 수 있어요.\n"
+            "게시된 주연 지문은 관리자가 메시지 링크를 복사해 /이벤트 지문수정 → 원문 편집으로 고쳐요.\n"
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
             "**자동화**  `/이미지 설정`에서 장면 사진 범위와 간격을 정해요. 지문사진에 자동·없음·종류·승인 번호·등록 주소를 쓸 수 있어요. `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "

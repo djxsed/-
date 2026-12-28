@@ -7,11 +7,14 @@ import re
 from ai import digest
 
 from .event_acting import can_speak
+from .event_continuity import snapshot
 from .event_performance import _key, _overlap, battle_context, past_actions
 from .event_scene import safe_fragment, staged
-from .event_style import MARKER, QUOTED, sound_only, take_order
+from .event_style import MARKER, QUOTED, action_only, outcomes, sound_only, take_order
 
-MEMORY_RULE = """접수_공격후보와 이번_변화의 번호는 압축 전 원문 기준이다. 접수_공격후보가 비었으면 새 공격이 있다는 근거부터 원문에서 확인한다. 기록은 과거의 순서와 제약을 확인할 때만 쓴다. 가장 최근 사실과 이번_지문이 앞선 자세·위치·관계를 갱신한다.
+MEMORY_RULE = """화자_구분은 현재 접수의 원문 행 번호 기준이다. 이번_지문은 참가자들이 쓴 글이다. 각 행의 나·내·나는 그 행의 화자이고, roles 안의 나는 그 roles.name이다. 지문 속 인용·효과음·다른 참가자에게 건넨 말은 내 대사가 아니다. 직전 장면, 과거 주연의 대사나 설정 예문을 방금 들은 말로 오인해 대답하지 않는다.
+확정_제약은 마지막 공개 상태다. 자세·물건·부상에 변화가 있으면 그 원인과 과정부터 쓴다. 처리한 공격을 다시 판정하지 않는다. 시야가 가려지면 소리와 마지막 위치로 대응한다. 발소리만으로 주인이나 의도를 단정하지 않는다.
+접수_공격후보와 이번_변화의 번호는 압축 전 원문 기준이다. 접수_공격후보가 비었으면 새 공격이 있다는 근거부터 원문에서 확인한다. 기록은 과거의 순서와 제약을 확인할 때만 쓴다. 가장 최근 사실과 이번_지문이 앞선 자세·위치·관계를 갱신한다.
 기록의 접수·언급 주제는 관찰 후보이고 결과는 게시된 장면이다. 이번_변화는 원문을 찾아갈 행 번호와 관찰 후보이다. 대사·추측·준비·시도를 성공한 사건으로 확정하지 않는다. 원문이 우선한다.
 새로운 화자가 끼어들거나 구조, 인계, 합류, 거리 변화가 일어나면 그 때문에 주연의 판단이나 행동이 실제로 바뀌어야 한다. 참가자끼리 주고받은 말을 자기에게 한 질문으로 오해하지 않는다.
 이미 해결된 공격을 다시 막지 않는다. 남은 부상은 전술을 바꾸는 제약이다. 새 충돌 없이 이전 방어, 효과음, 수치, 대사를 재생하지 않는다. 먼저 공격할 때는 새 행동으로 쓴다.
@@ -36,13 +39,19 @@ _CHANGES = (
     ("퇴장·이동", r"퇴장|떠난|사라[지진]|이동한|들어선|도착|빠져나"),
     ("준비", r"준비\s*운동|자세를\s*(?:잡|고쳐)|준비한|준비를"),
     ("연대·협상", r"동맹|동료|휴전|화합|협력|협상|결별|배신"),
-    ("회복·처치", r"치료|회복|지혈|수리|응급처치"),
+    ("회복·처치", r"치료(?!법)|회복(?!력)|지혈|수리|응급처치"),
     ("인계·소유", r"건네|건넨|건넸|넘겨|빼앗|가져간|맡긴|돌려준"),
     (
         "이전 충돌의 여파",
         r"상쇄[된됐]|(?:참격|일격|공격|검격)을\s*(?:대응해낸|받아낸|막아낸|피해낸)|이미\s*끝난",
     ),
     ("미결 약속·목표", r"계약|약속|맹세|목표|거래|거절|요구|제안"),
+    ("시야 제한", r"시야.{0,10}(?:차단|가리|가린|막|닫)|앞이 보이지 않|눈앞.{0,8}가려"),
+    ("한 명만 관찰", r"(?:단\s*)?한\s*명만\s*보|혼자만\s*보|만이?\s*모습을\s*보"),
+    (
+        "소리 단서",
+        r"발소리|발걸음.{0,8}소리|(?:소음|소리).{0,8}들려|달려가.{0,12}(?:소음|소리)",
+    ),
     ("회상·단서", r"회상|기억|참사|데자뷰|단서|과거의|잔재|그때"),
 )
 _UNCERTAIN = re.compile(
@@ -112,6 +121,16 @@ def _speaker(row):
     return name[:36].strip()
 
 
+def participants(lines):
+    """일반 메시지 화자도 같은 묶음 안에서 구별한다. 원문이나 ID를 저장하지 않는다."""
+    aliases = {}
+    return [
+        _speaker(row)
+        or aliases.setdefault(row.get("화자", ""), f"참가자{len(aliases) + 1}")
+        for row in lines
+    ]
+
+
 def intake(lines, profile):
     """현재 접수의 인물과 행동을 순서대로 색인한다. 짧은 사건을 긴 댓글 중간에서도 찾는다."""
     people = list(dict.fromkeys(n for row in lines if (n := _speaker(row))))
@@ -119,7 +138,7 @@ def intake(lines, profile):
     for index, row in enumerate(lines, 1):
         who = _speaker(row)
         text = row["지문"]
-        visible = QUOTED.sub("", text).replace(chr(96), "")
+        visible = action_only(text).replace(chr(96), "")
         # "사라진 듯 보인다"와 퇴장, 구조 시도와 성공을 구분한다.
         clauses = re.split(r"[,，.!?。\n]", visible)
         certain = "\n".join(c for c in clauses if not _UNCERTAIN.search(c))
@@ -129,6 +148,15 @@ def intake(lines, profile):
             for c in clauses
         ):
             actions.append("추정·시도·불발(미확정)")
+        actions.extend(outcomes(text))
+        if (
+            "퇴장·이동" in actions
+            and re.search(
+                r"(?:옆|뒤|측면|앞|배후|사각)(?:으?로|을|를|까지)?\s*이동", certain
+            )
+            and not re.search(r"퇴장|떠난|빠져나", certain)
+        ):
+            actions[actions.index("퇴장·이동")] = "위치 변경"
         targets = [n for n in people if n != who and n in visible]
         for target in targets:
             obj = re.escape(target) + r"[을를]\s*"
@@ -146,7 +174,7 @@ def intake(lines, profile):
         topics = list(
             dict.fromkeys(
                 re.findall(
-                    r"열쇠|유물|단서|목걸이|반지|증거|봉인|암호|계약|휴전|동료|협력|약속|배신|목표|거래|회복|부상|참사|사망",
+                    r"열쇠|유물|단서|목걸이|반지|증거|봉인|암호|계약|휴전|동료|협력|약속|배신|목표|거래|회복(?!력)|부상|참사|사망",
                     text,
                 )
             )
@@ -186,10 +214,10 @@ def _facts(text):
                 yield ("미확정 · " if _UNCERTAIN.search(sentence) else "") + compact
         for quote in QUOTED.findall(raw):
             if _PIN.search(quote) or re.search(
-                r"대신|약속|고른|부탁|하겠|하자|거절|원해|싫어|동의|[?？]", quote
+                r"대신|약속|고른|부탁|하겠|하자|거절|원해|싫어|동의", quote
             ):
                 content = _MARKS.sub("", quote[1:-1])
-                yield "발언 요지 " + (
+                yield "주연 본인 발언 · " + (
                     content
                     if len(content) <= 100
                     else content[:46] + " … " + content[-46:]
@@ -250,6 +278,25 @@ def remember_turn(e, r, p):
     story = r.story
     if story.get("last") == key:
         return
+    # 새로 만든 연기만 최근 몇 턴 동안 메시지 ID에 연결한다. 참가자 원문은 보관하지 않는다.
+    if p.get("posted"):
+        posts = story.setdefault("posts", [])
+        posts.append(
+            {
+                "turn": key,
+                "before": snapshot(e, r),
+                "rows": [
+                    [p["posted"].get(str(j), 0), name, body]
+                    for j, (name, body) in enumerate(p["messages"])
+                ],
+            }
+        )
+        while len(posts) > 1 and (
+            len(posts) > 8
+            or sum(len(body) for item in posts for _, _, body in item["rows"]) > 20000
+        ):
+            posts.pop(0)
+    story["physical"] = snapshot(e, r, p["messages"])
     said = story.setdefault("said", [])
     said.append(
         [
@@ -315,6 +362,23 @@ def remember_turn(e, r, p):
     story["last"] = key
 
 
+def _past_record(value):
+    # R8~R10은 주연의 의문문까지 그대로 남겼다. 발화자를 보존하되 과거의 반문을 다시 쓰지 않는다.
+    def summarize(match):
+        body = match[1].strip()
+        if "?" in body or "？" in body:
+            subjects = re.findall(
+                "약속|거래|동료|유물|정체|증거|열쇠|목적|행선지|휴전|동맹|계약|구조|이유",
+                body,
+            )
+            return "주연 본인의 이전 질문" + (
+                " (" + ", ".join(dict.fromkeys(subjects)) + ")" if subjects else ""
+            )
+        return "주연 본인의 과거 발언 · " + body
+
+    return re.sub(r"(?:발언 요지 |주연 본인 발언 · )([^/\n]+)", summarize, value)
+
+
 def recall(r, query, *, private=False):
     """직전의 결과와 연관된 옛 사건을 분리해 전달한다. 미공개 메모는 공개 경로로 복사하지 않는다."""
     timeline = r.story.get("timeline", [])
@@ -324,6 +388,7 @@ def recall(r, query, *, private=False):
     selected = []
     for row in timeline:
         content = {k: v for k, v in row.items() if k != "연출용" or private}
+        content["결과"] = [_past_record(x) for x in row.get("결과", [])]
         selected.append((len(keywords & terms(str(content))), content))
     recent = [row for _, row in selected[-2:]]
     older = sorted(
@@ -335,7 +400,9 @@ def recall(r, query, *, private=False):
         x for x in r.story.get("anchors", []) if x.split(" · ", 2)[-1] not in seen
     ]
     return {
-        "이전_주요사건": _select(anchors, keywords, 650, last=2),
+        "이전_주요사건": [
+            _past_record(x) for x in _select(anchors, keywords, 650, last=2)
+        ],
         "관련_기록": [selected[i][1] for i in indices],
         "최근_경과": recent,
     }
@@ -441,7 +508,7 @@ def plan_context(data, e, r, available, lines):
 
 def dialogue_hash(name, line):
     normalized = re.sub(r"[\W_]", "", take_order(line)[1])
-    return digest(name, normalized)[:20] if len(normalized) >= 10 else ""
+    return digest(name, normalized)[:20] if len(normalized) >= 7 else ""
 
 
 def selected_inputs(lines, changes):
@@ -488,8 +555,21 @@ def turn_history(r, acting, directed):
             and not r.entry
         ):
             return ""
+        # 같은 회차의 짧은 대화는 표기된 화자 순서를 그대로 유지한다.
+        # 새 회차, 이전 질문, 출처 불명 대사는 과거 답변을 유도하지 않게 걷어낸다.
         if (
-            not acting
+            (
+                not QUOTED.search(text)
+                or (
+                    r.turns
+                    and not re.search("[?？]", text)
+                    and any(
+                        text.startswith(n + " ") or "\n" + n + " " in text
+                        for n in r.leads
+                    )
+                )
+            )
+            and not acting
             and not directed
             and len(text) <= 200
             and not re.search(r"(?:〔|방어 ·|위력 |피격 ·|반격 ·)", text)
@@ -529,7 +609,31 @@ def combat_history(e, r, names, profile, data):
         # 공격이 끝난 턴에도 기술 사용·소모는 보존하고, 방어 표지를 다음 동작으로 오인하지 않게 한다.
         moves = records.get("최근기술", [])
         if not fresh:
-            moves = [_MARKS.sub("", x).strip() for x in moves]
+            # 지난 타격의 대상과 궤도를 현재 공격처럼 다시 제시하지 않는다.
+            moves = [
+                _MARKS.sub("", x).strip()
+                for x in moves
+                if re.search("재사용|소모|쿨타임|일회용|사용 불가", x)
+            ]
+        if not r.turns and not r.after and e.episode > 1:
+            # 새 회차는 기술의 소모만 보존한다. 직전 타격의 애니메이션은 재입력하지 않는다.
+            moves = [
+                m for m in moves if re.search("재사용|소모|쿨타임|일회용|사용 불가", m)
+            ]
+            state = state[-2:]
+        physical = data.get("확정_제약", {}).get(name, {})
+        if physical:
+            state = [
+                x
+                for x in state
+                if not any(
+                    side in physical
+                    and side in x.replace(" ", "")
+                    and re.search("경련|뼈소리|꺾인|꺾[이였]|불에 탄|화상", x)
+                    and not re.search("치유|부러|절단|회복|마비|소모|사용 불가", x)
+                    for side in ("왼팔", "오른팔")
+                )
+            ]
         moves = [x for x in moves if x and x not in known and x not in state]
         if state or moves or fresh:
             result[name] = {"상태변화": state, "최근기술": moves}
@@ -544,8 +648,13 @@ def _voices(name, text):
             [] if row.strip().startswith(("-#", "〔")) else [row]
         )
         for bit in bits:
-            if not sound_only(bit) and (h := dialogue_hash(name, bit)):
-                yield h
+            if sound_only(bit):
+                continue
+            for fragment in dict.fromkeys(
+                [bit, *re.split(r"(?<=[.!?。！？])\s+", bit)]
+            ):
+                if h := dialogue_hash(name, fragment):
+                    yield h
 
 
 def _actor_history(e, r):
@@ -578,6 +687,19 @@ def _actor_history(e, r):
         for line in re.split(r"(?<=[.?!。])\s+", action):
             if len(_key(line)) >= 14:
                 actions.setdefault(speaker, []).append(_key(line))
+    # 최근 몇 턴에 걸쳐 같은 동작을 한 줄씩 끌어와 재조립하는 경우도 잡는다.
+    for turn in r.story.get("timeline", [])[-4:]:
+        for row in turn.get("결과", []):
+            name, _, body = row.partition(" · ")
+            if name in e.cast:
+                for fragment in body.split(" / "):
+                    if (
+                        not fragment.startswith(
+                            ("주연 본인 발언", "발언 요지", "미확정")
+                        )
+                        and len(_key(fragment)) >= 14
+                    ):
+                        actions.setdefault(name, []).append(_key(fragment))
     return said, actions
 
 
@@ -653,7 +775,9 @@ def review_replay(e, r, out, profile, changes, *, apply=False):
                 repeat = True
                 continue
             for bit in re.split(r"(?<=[.?!。])\s+", line):
-                if not incoming and _same_action(bit, previous):
+                if _same_action(bit, previous) and (
+                    not incoming or (len(_key(bit)) >= 18 and not MARKER.search(bit))
+                ):
                     repeat = True
                     continue
                 kept.append(bit)
@@ -745,6 +869,17 @@ def _reaction_to_change(tags, e, name, r):
             if polite
             else "한 명만 쫓았다간, 다른 쪽에 등을 내주겠군."
         )
+    elif "시야 제한" in tags:
+        move = (
+            "시야를 가린 쪽에서 몸을 비켜 세우고 소리가 난 쪽에 귀를 기울인다."
+            if "소리 단서" in tags
+            else "보이지 않는 상대를 쫓지 않고 몸을 낮춘다."
+        )
+        words = (
+            "…눈으로 쫓을 수는 없겠네요."
+            if polite
+            else "…안 보여. 여기서 놓칠 순 없는데."
+        )
     elif "구조·받침" in tags:
         move = "부축하는 팔을 보자 시선이 그 손을 따라 올라간다. 새로 끼어든 쪽으로 몸을 돌리는 사이 옆이 휑하니 빈다."
         words = (
@@ -757,6 +892,9 @@ def _reaction_to_change(tags, e, name, r):
         words = (
             "이번엔 제가 자리를 골라 보죠." if polite else "이번엔 내가 자리를 고르지."
         )
+    elif not tags and not r.turns:
+        move = "입을 다물고 천천히 호흡을 고른다."
+        words = "…아직 할 일이 남았네요." if polite else "…내가 할 일은 아직 남았어."
     else:
         move = "한 걸음 옆으로 비켜서며 시선을 맞춘다."
         words = "…저부터 말씀드리죠." if polite else "…이번엔 내가 먼저 말하지."

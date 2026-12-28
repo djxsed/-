@@ -7,6 +7,7 @@ from difflib import SequenceMatcher
 
 # 따옴표 속 협박, 준비와 선언만으로 공격을 확정하지 않는다.
 ATTACK = re.compile(
+    r"(?:참격|검격|검기|일격|화살|탄환|포탄|화염구|광선|검풍|충격파|불덩이)(?:이|가|은|는|들이)?\s*(?:연이어|연달아|곧장|다시금|빠르게|잇따라|계속해서|정면으로)?\s*(?:날아[가간오온들든]|쇄도|쏟아[져진지]|밀려[오온든]|시야를?\s*(?:가[리린]|차단))|"
     r"(?:참격|검격|연격|일섬|베기|난타|타격|일격|연타|검기|공격)(?:을|를)?\s*(?:시도|가하|가한|날[리린]|퍼붓|쏟|이어|잇는|잇고|내리|휘두|꽂|뻗|발동|전개|시전|쏘|쏜)|"
     r"(?:향해|노리며|에게|한테).{0,28}(?:참격|검격|연격|연타|베기|난타)\s*$|"
     r"(?:참격|검격|검기|화살|주먹|칼날|불길|일격|화염).{0,35}(?:강타|가르려|베려|향해.{0,10}(?:나아|쇄도|쏟아|날아|뻗)|덮친|내리꽂|강습|가른다)|"
@@ -45,10 +46,85 @@ STILL = re.compile(
 MICRO = re.compile(r"턱|눈길|시선|무게|팔꿈치|장화|숨을|입술|손가락|한 박자|고개를")
 
 
+_DIALOGUE = re.compile(r'“[^”]*”|"[^"]*"|「[^」]*」')
+_PAST_ATTACK = re.compile(
+    r"날아[가오]던|날아[간온] 적|날아[가오]는 (?:듯|척|줄|모습을 회상)|날아[가오]지\s*(?:않|못)|날아[가오](?:면|려다)|이미.{0,12}(?:막아낸|피한|사라진|끝난)|회상한다|기억을 떠올"
+)
+
+
+def action_only(text):
+    return _DIALOGUE.sub("", text)
+
+
+# 접수 한 건 안에서도 이미 쏜 공격과 그 뒤 실패한 시도를 따로 판단한다.
+_WINDUP = re.compile(
+    r"(?:휘두르|베|찌르|쏘|치|던지|발사하|공격하|날리|내리찍|반격하|내지르)려\s*(?:하[나였]|했으나|했지만|다[가]?|는 순간|하지만|는데|던)|(?:참격|공격|반격|일격|시전).{0,14}(?:직전|하려[고다]|시도했으나)"
+)
+_STOPPED = re.compile(
+    r"무릎.{0,6}(?:꿇|꺾|접)|주저앉|쓰러|멈[춰춘췄]|기절|실패|불발|중단|포기|못하|못했|놓치|거둬|거두|힘이 풀|의식을 잃|휘두르지 못|막혔|시전을 취소|취소[했한하]|저지[돼되됐]|중지|멈추|빗나가기도 전"
+)
+_HIT = re.compile(
+    r"피\s*(?:한\s*웅큼|한\s*움큼|를\s*(?:토|뱉|쏟)|가.{0,6}(?:흐르|흘러|터))|(?:맞|피격|충격|공격에|얻어맞|벽을 뚫).{0,30}(?:밀려|날아|튕겨|처박|쓰러|내동댕)|나가떨어|벽에.{0,7}(?:부딪|처박)"
+)
+_DOWN = re.compile(
+    r"무릎.{0,6}(?:꿇[는었고은으]|꺾[인여였])|주저앉[는았고]|쓰러[진져졌]|기절[했한]|의식을 잃[는었]"
+)
+_FADES = re.compile(
+    r"(?:변신|폼|갑주|보호막|기운|능력|화염|불꽃|마력|전신의\s*[\w]+).{0,14}(?:풀[리렸린]|꺼[지졌진]|해제[된됐]|사라[진졌])"
+)
+_FAILED = re.compile(r"(?:않|못|실패|척|것처럼|수도|만약|다면|기 직전|려다|가정)")
+_RELEASED = re.compile(
+    r"날아[가간오온]|쏘아|발사[됐된했한]|내리꽂[힌혔]|방출[했된한]|강타[했한]|휘둘렀|휘두른다"
+)
+
+
+def _aborted(text):
+    for match in _WINDUP.finditer(text):
+        end = min(len(text), match.end() + 200)
+        stop = next(
+            (
+                m
+                for m in _STOPPED.finditer(text, match.end(), end)
+                if not re.match(r"지\s*않|는 척|을 듯", text[m.end() :])
+            ),
+            None,
+        )
+        if stop and not _RELEASED.search(text, match.end(), stop.start()):
+            yield match.span()
+
+
+def outcomes(text):
+    """지문 작성자의 진술만 색인하고, 행동의 성공이나 사망을 대신 판정하지 않는다."""
+    raw = action_only(text)
+    facts = []
+    if any(_aborted(raw)):
+        facts.append("공격 시도 중단")
+    for tag, pattern in (
+        ("피격 여파", _HIT),
+        ("힘·변신 해제", _FADES),
+        ("무릎 꿇음·쓰러짐", _DOWN),
+    ):
+        if any(
+            not _FAILED.search(raw[m.start() : m.end() + 6].split("\n")[0])
+            for m in pattern.finditer(raw)
+        ):
+            facts.append(tag)
+    return facts
+
+
+# ‘화살이 날아온다’와 ‘화살에 맞아 내가 날아간다’를 구분한다.
+_KNOCKED = re.compile(
+    r"(?:주먹|검기|일격|칼|참격|화살|충격파|광선|발차기|공격|타격)(?:에|을|를)\s*(?:(?:정통으로|그대로|세게)\s*)?(?:얻어)?(?:맞|당|밀려|튕겨).{0,25}?날아[가간갔]"
+)
+
+
 def is_attack(text):
+    raw = _KNOCKED.sub("", action_only(text))
+    for start, end in reversed(list(_aborted(raw))):
+        raw = raw[:start] + "\n" + raw[end:]
     return any(
-        ATTACK.search(s) and not PREP.search(s)
-        for s in re.split(r"[\n.!?。]", QUOTED.sub("", text))
+        ATTACK.search(s) and not PREP.search(s) and not _PAST_ATTACK.search(s)
+        for s in re.split(r"[\n.!?。]", raw)
     )
 
 
@@ -60,10 +136,17 @@ def signals(lines, leads=()):
         for row in lines
         if (m := re.fullmatch(r"배역[a-f0-9]{10}\((.+)\)", row.get("화자", "")))
     }
+    guests.update(
+        who
+        for row in lines
+        if (who := row.get("화자", ""))
+        and re.fullmatch(r"[가-힣A-Za-z][가-힣A-Za-z 0-9]{0,35}", who)
+        and not who.startswith(("참여자", "배역", "시간순 묶음"))
+    )
     guests.difference_update(leads)
     for index, row in enumerate(lines, 1):
         if is_attack(row["지문"]):
-            text = QUOTED.sub("", row["지문"])
+            text = action_only(row["지문"])
             if any(
                 re.search(re.escape(n) + r"(?:에게|한테|을 향해|를 향해)", text)
                 for n in guests
@@ -162,7 +245,7 @@ STYLE_RULE = """한국어 실시간 극본이다. 인물마다 평소 호칭·�
 자동은 장면에 따라 인용문·본문·제목을 직접 섞는다. 직접 양식에서는 사용자가 지정한 서식과 순서를 우선하며 순서 표지를 쓰지 않는다. 예시 복사, 링크, 이미지 번호, 코드 블록 금지."""
 
 _SOUND = re.compile(
-    r"^(?:화르|화아|촤아|촤라|퍼어|콰르|카아|쩌저|쩌적|빠지|쿠과|와장|찌걱|터덕|챙|짜각|파지직|파지지|콰직|쿵|쿵쾅|쩌엉|찰칵|철컹|쐐|쇄액|휘익|터엉|달그락|쿠르르|콰|쾅|쿵|쿠웅|탕|퍽|치직|치지|지직|쨍|파직|펑|쾌|카앙|철컥|카가|퍼억|퍽|빠각|콰직|우지|파앙|휙|슉|슈욱|끼익|탁|쿨럭|두근|바삭|쨍그랑)[가-힣!！.…~—\-]{0,14}[!！…—\-]$"
+    r"^(?:후우|후웅|후욱|후두둑|휘이잉|타다닥|타닥|다다닥|타타탁|차악|화르|화아|촤아|촤라|퍼어|콰르|카아|쩌저|쩌적|빠지|쿠과|와장|찌걱|터덕|챙|짜각|파지직|파지지|콰직|쿵|쿵쾅|쩌엉|찰칵|철컹|쐐|쇄액|휘익|터엉|달그락|쿠르르|콰|쾅|쿵|쿠웅|탕|퍽|치직|치지|지직|쨍|파직|펑|쾌|카앙|철컥|카가|퍼억|퍽|빠각|콰직|우지|파앙|휙|슉|슈욱|끼익|탁|쿨럭|두근|바삭|쨍그랑)[가-힣!！.…~—\-]{0,14}[!！…—\-]$"
 )
 _TICK = chr(96)
 
@@ -711,6 +794,10 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
                 else "버티던 힘이 풀린 순간, 방어가 늦은 쪽이 무방비로 열린다."
             )
         return
+    if out.get("limited_guard"):
+        # 시야·무기 제한 중에는 접촉 거리나 쓸 수 있는 팔을 임의로 가정하지 않는다.
+        out["short_window"] = True
+        return
     if not impact and not DEFLECT.search(action):
         # 표적이 불확실하면 강제 전투를 만들지 않는다.
         out["short_window"] = True
@@ -723,7 +810,7 @@ def combat_parts(out, allowed, profile, lines, *, closing, safe, previous=""):
     ):
         return
     if re.search(
-        r"광선|화살|검기|쏘|발사|총알|사격|원거리|휘청|밀려|내몰|부러|꺾이",
+        r"광선|화살|검기|쏘|발사|총알|사격|원거리|휘청|밀려|내몰|부러|꺾이|날아[오가들든온간]|시야.{0,8}(?:가리|가린|차단)|원격|사각",
         last + impact,
     ):
         out["short_window"] = True

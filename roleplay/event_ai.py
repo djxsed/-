@@ -13,12 +13,14 @@ from urllib.parse import urlsplit
 from ai import Notice, digest, obj
 
 from .event_acting import ACTOR_RULE, choose_actor, needs_voice
+from .event_continuity import Continuity
 from .event_format import align_actors, validate_event
 from .event_memory import (
     MEMORY_RULE,
     combat_history,
     episode_facts,
     intake,
+    participants,
     plan_context,
     recall,
     review_replay,
@@ -27,6 +29,7 @@ from .event_memory import (
     turn_history,
 )
 from .event_performance import recent_location, tactics
+from .event_response import RESPONSE_RULE, Response
 from .event_routes import key, scene_place
 from .event_scene import (
     BEAT,
@@ -62,7 +65,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R10"
+SCENE_REV = "RP-R12"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -589,6 +592,11 @@ class Director:
         available = available_now(e, r)
         acting = performance_profiles(e.cast, available)
         changes = intake(original, profile)
+        continuity = Continuity(
+            e, r, original, available, participants(original), changes
+        )
+        response = Response(e, r, original, available, profile, continuity, changes)
+        continuing = not r.after and not r.turns and not r.entry and e.episode > 1
         directed = staged(e)
         history = turn_history(r, bool(acting), directed)
         if len(available) < len(r.leads):
@@ -641,7 +649,7 @@ class Director:
                         e.model,
                         e.world,
                         "inputs",
-                        "이번 접수의 일부다. 각 화자 표지와 순서를 보존해 시도, 대상, 대사, 사진 첨부 여부, 수치와 조건을 빠짐없이 간추린다. 판정하지 않는다.",
+                        "이번 접수의 일부다. 각 행의 화자 표지와 순서를 보존해 행동 주체, 대상, 대사, 효과음, 사진 첨부 여부, 수치와 조건을 분리해 간추린다. 추정을 확정하거나 효과음을 대사로 옮기지 않는다.",
                         {"장소": r.place, "댓글": chunk},
                         COMPRESS,
                         2000,
@@ -664,6 +672,9 @@ class Director:
                         lines.append({**row, "지문": text})
                     continue
                 lines.append({"화자": "시간순 묶음", "지문": rec["record"]})
+        data.update(continuity.context(available))
+        data.update(response.context)
+        seen = set(e.performed) | continuity.observed
         if lines is not original:
             data["압축_전_핵심행"] = selected_inputs(original, changes)
         data.update(
@@ -681,7 +692,10 @@ class Director:
                 "직전_연기": history(r.recent),
                 "전투_이력": combat_history(e, r, available, profile, data),
                 "직전_중심": r.focus,
-                "첫_장면": not r.after and not r.turns and not r.entry,
+                "첫_장면": not continuing
+                and not r.after
+                and not r.turns
+                and not r.entry,
                 "장소_진입": r.entry,
                 "최근_실제도착": recent_location(r),
                 "이번_지문": lines,
@@ -695,8 +709,8 @@ class Director:
                 "지문_사진": "지정" if e.scene_art.isdecimal() else e.scene_art,
                 "지문_양식": e.style_mode,
                 "경과초": max(0, e.end - remaining - e.start - e.paused_seconds),
-                "공개된_배역": [n for n in available if n in e.performed],
-                "아직_미등장": [n for n in available if n not in e.performed],
+                "공개된_배역": [n for n in available if n in seen],
+                "아직_미등장": [n for n in available if n not in seen],
                 "접수시간_분": dict(zip(PACE, ranges(e.timers))),
                 "회차_남은초": remaining,
                 "마감": closing,
@@ -712,6 +726,10 @@ class Director:
                 else 0,
             }
         )
+        if continuing:
+            data["장면_호흡"] = (
+                "회차 연결 · 마지막으로 공개된 장면 직후다. 새 접수가 없다면 주연 자신의 미결 선택 한 가지를 이어 간다. 이전 질문에 답하거나 끝난 피해를 반복하지 않는다."
+            )
         if len(available) > 1 and not closing and intervention_window(r, original):
             lead, streak = solo_run(r)
             data["개입_검토"] = {
@@ -775,7 +793,13 @@ class Director:
                         e.model,
                         lore,
                         "beat",
-                        PLAN_BEAT + "\n" + PERFORMANCE + "\n" + MEMORY_RULE,
+                        PLAN_BEAT
+                        + "\n"
+                        + PERFORMANCE
+                        + "\n"
+                        + MEMORY_RULE
+                        + "\n"
+                        + RESPONSE_RULE,
                         data,
                         BEAT,
                         1850,
@@ -794,6 +818,7 @@ class Director:
                         "voice": "",
                     }
                     log.info("이벤트 #%s · 무료 연출 생략 · 공개 장면에서 계속", e.eid)
+            cue = response.plan(cue)
             allowed = select_leads(cue, available, r, original, closing=closing)
             if not allowed and available:
                 allowed = [choose_actor(available, r, original)]
@@ -858,18 +883,24 @@ class Director:
             )
             if r.story:
                 data["진행_요약"] = recall(r, query)
+            data.update(continuity.context(allowed))
+            data.update(response.context)
         if directed and len(allowed) > 1 and beat:
             data["개입_연기"] = {
                 "중심": allowed[0],
                 "개입": allowed[1:],
-                "방식": "이번_장면의_진행에서 정한 개입을 해당 인물의 roles 항목으로 실행한다. 남의 지문에서 요약하지 않는다.",
+                "방식": "참가자의 직전 행동에 직접 영향을 주는 개입만 남긴다. 개입 인물의 행동은 본인 roles 항목에만 쓴다.",
             }
         performer = choose_actor(
             allowed, r, original, preferred=allowed[0] if directed and allowed else ""
         )
         if performer:
             data["이번_응답의_중심"] = performer
-        if e.style_mode != "직접":
+        if not original:
+            data["감정_연기"] = (
+                "새로 들은 말이 없다. 마지막 선택이 남긴 대가, 다음에 스스로 하려는 일 중 하나를 본인의 목소리로 드러낸다."
+            )
+        elif e.style_mode != "직접":
             data["감정_연기"] = (
                 "충격음과 목소리를 구별한다. 맞은 찰나의 숨이 끊기는 비명·신음, 허세가 무너지는 순간, 반격의 외침 중 성격에 맞는 한 박자를 행동 사이에 직접 연기한다. 냉철한 인물은 짧게 절제한다."
                 if profile["공격후보_행번호"]
@@ -904,10 +935,15 @@ class Director:
         focus = (
             "현재_주연이 비면 roles를 비운다. 화자가 셋 이상이면 마지막 행동까지 한 장면으로 묶는다. "
             "연속정체가 있으면 즉시 목적과 다음 사건을 행동으로 보여 준다. "
+            "이번_장면의_진행은 제안이다. 직접 확인되는 이번_지문과 마지막 공개 상태가 우선이다. "
             "장면_단서의 답할_행번호는 질문·제안·도움 요청이다. 실제 수신자에 맞게 반응하며 참가자간_행동을 주연에게 향한 것으로 오인하지 않는다. "
             "주연이 있으면 독립 해설과 단역은 비운다. 상황 변화는 해당 배역의 action에 넣고 대사·효과음과 교차한다. 직접 양식과 발화 불가 설정은 우선한다. "
             "picture는 실제로 보이는 파편, 충돌, 폭발, 붕괴 등 순간의 효과를 우선하고 장소 전환에만 배경을 고른다."
         )
+        if not original:
+            focus += " 이번 접수는 비었다. 새 공격·대사·응답 요구를 지어내거나 옛 대사를 되묻지 않는다."
+        elif continuity.no_talk:
+            focus += " 이번 접수에는 새 발화가 뚜렷하지 않다. 효과음이나 옛 질문을 받아치지 말고 행동·감각 단서에 반응한다."
         if not catalog:
             focus += " 이번에는 branches를 빈 배열로 둔다."
         schema = routed(TURN, catalog)
@@ -924,7 +960,7 @@ class Director:
                 " 대괄호로 충돌·피격을 해설하지 않는다. combat.actor는 공격받은 현재 주연의 이름. combat.impact에 첫 충돌과 연계 공격 전부의 방어·피격 결과를, "
                 "combat.counter에 즉시 실제로 날린 반격의 경로와 대상을 담는다. 두 항목은 해당 인물의 지문 처음과 끝에 배치한다. "
                 "roles는 둘 사이의 대사와 연계 행동이며 중복시키지 않는다. 각 행동에 〔반격 · 기술명 · 위력 수치 · 힘 수치〕 형식으로 주연 자신의 확인된 수치만 적는다. 상대 수치를 가져오지 않는다. "
-                "state는 반격이 기본. 무력화된 때만 반격불가, 공격 자체가 아니거나 다른 대상이면 대상아님과 빈 문자열을 쓴다."
+                "state는 반격이 기본. 시야·거리·부상·무기 제약으로 반격할 수 없으면 반격불가와 빈 counter, 공격 자체가 아니거나 다른 대상이면 대상아님과 빈 문자열을 쓴다."
             )
         system = (
             DIRECT
@@ -934,6 +970,8 @@ class Director:
             + PERFORMANCE
             + "\n"
             + MEMORY_RULE
+            + "\n"
+            + RESPONSE_RULE
             + ("\n" + ACTOR_RULE if allowed and e.style_mode != "직접" else "")
             + "\n직전_연기와 공개_기억은 사건의 연속성에만 사용한다. 과거 글의 조판을 모방하지 말고 이번 지문_양식을 적용한다.\n"
             + focus
@@ -964,6 +1002,22 @@ class Director:
             )
 
             align_actors(result, r.leads)
+            combat = result.get("combat")
+            if combat and not combat.get("actor") and combat.get("state") != "대상아님":
+                involved = [p["name"] for p in result["roles"] if p["name"] in allowed]
+                targets = [
+                    n
+                    for n in allowed
+                    if any(
+                        n in original[i - 1]["지문"] for i in profile["공격후보_행번호"]
+                    )
+                ]
+                combat["actor"] = next(
+                    iter(targets),
+                    performer
+                    if performer in involved
+                    else next(iter(involved), performer),
+                )
             if len(allowed) == 1:
                 for part in result["roles"]:
                     if not part["name"]:
@@ -984,14 +1038,15 @@ class Director:
             or ops.router.config("event").get("backup") not in MODELS
         )
 
+        def conflict(value):
+            return response.inspect(value) or continuity.inspect(value)
+
         def assess(value):
+            if allowed and (reason := conflict(value)):
+                return reason
             if needs_voice(e, value, available):
                 return "설명만 있는 초안이다. 이번_응답의_중심의 이름과 살아 있는 직접 대사를 roles[0].name, speech에 먼저 쓰고, action에 현장음과 그 인물의 대응을 넣어라. 해설은 비운다."
-            if (
-                original
-                and allowed
-                and (problem := review_replay(e, r, value, profile, changes))
-            ):
+            if allowed and (problem := review_replay(e, r, value, profile, changes)):
                 return problem
             return (
                 quality_issue(value, r.recent, profile)
@@ -1012,13 +1067,28 @@ class Director:
                         )
                     candidate = await write(revision)
                 remaining_issue = assess(candidate)
-                if not remaining_issue or (
-                    needs_voice(e, out, available)
-                    and any(
-                        part["name"] in allowed
-                        and part["speech"].strip()
-                        and safe_fragment(part["speech"], len(part["speech"]))
-                        for part in candidate["roles"]
+                if (
+                    not remaining_issue
+                    or (
+                        # 형식상의 사소한 문제가 남아도 화자와 인과가 복구된 초안을 우선한다.
+                        conflict(out)
+                        and not conflict(candidate)
+                        and not needs_voice(e, candidate, available)
+                        and any(
+                            part["name"] in allowed and part["action"].strip()
+                            for part in candidate["roles"]
+                        )
+                        and not review_replay(e, r, candidate, profile, changes)
+                    )
+                    or (
+                        needs_voice(e, out, available)
+                        and not conflict(candidate)
+                        and any(
+                            part["name"] in allowed
+                            and part["speech"].strip()
+                            and safe_fragment(part["speech"], len(part["speech"]))
+                            for part in candidate["roles"]
+                        )
                     )
                 ):
                     out, issue = candidate, remaining_issue
@@ -1026,6 +1096,12 @@ class Director:
                 log.info("이벤트 지문 보완 요청 지연 · 최초 응답 검증 계속")
         if issue:
             out["progress"] = False
+        fighter = out.get("combat", {}).get("actor") or performer
+        if (
+            "무기" in continuity.states.get(fighter, {})
+            or "시야 제한" in continuity.tags
+        ):
+            out["limited_guard"] = True
         combat_parts(
             out,
             list(dict.fromkeys([*allowed, *available])),
@@ -1111,8 +1187,10 @@ class Director:
                         type(exc).__name__,
                     )
         # 보강으로 다시 섞인 구문과 보완 요청 실패도 마지막에 같은 기준으로 처리한다.
-        if original and allowed:
+        if allowed:
+            continuity.finish(out, performer)
             review_replay(e, r, out, profile, changes, apply=True)
+            response.inspect(out, apply=True)
         out["changes"] = changes
         log.info(
             "%s · 이벤트 #%s · %s턴 · 공개 지문 검증 완료 · 배역 글 %s개",
@@ -1135,6 +1213,10 @@ class Director:
                 "전투_이력",
                 "장면_단서",
                 "장면_호흡",
+                "화자_구분",
+                "이번_반응",
+                "배역_관계",
+                "확정_제약",
                 "진행_요약",
                 "이번_변화",
                 "교전_판단",
@@ -1155,7 +1237,15 @@ class Director:
             model,
             "",
             "detail",
-            DETAIL_RULE + "\n" + STYLE_RULE + "\n" + PERFORMANCE + "\n" + MEMORY_RULE,
+            DETAIL_RULE
+            + "\n"
+            + STYLE_RULE
+            + "\n"
+            + PERFORMANCE
+            + "\n"
+            + MEMORY_RULE
+            + "\n"
+            + RESPONSE_RULE,
             context,
             DETAIL,
             budget,
