@@ -39,6 +39,16 @@ def trusted(out, docs, q):
     n = out["source"]
     if not out["confident"] or not (1 <= n <= len(docs)) or REVIEW.search(q):
         return False
+    from .discovery import SENSITIVE
+
+    src = docs[n - 1]
+    if src.get("live") and (
+        not src["reliable"]
+        or SENSITIVE.search(q)
+        or SENSITIVE.search(out["answer"])
+        or src["term"] not in out["quote"].casefold()
+    ):
+        return False
     quote = out["quote"].strip()
     return bool(
         len(quote) >= 6
@@ -348,19 +358,28 @@ class Tickets:
         if ch.id not in self.work or self.work[ch.id].done():
             self.work[ch.id] = asyncio.create_task(self.run(ch))
 
-    async def recover(self, scan=False):
+    async def recover(self, scan=False, *, only=None):
         o = self.o
         if not o.cfg.get("category"):
             return
+        if only is not None:
+            self.bot_tail.pop(only, None)
         if scan:
             self.bot_tail.clear()
-        scan = scan or time.monotonic() >= self.next_scan
+        scan = bool(scan or only is not None or time.monotonic() >= self.next_scan)
+        if o.bot.traffic.paused():
+            scan = False
+        if only is not None and not scan:
+            self.next_scan = 0
+            return
         rows = await o.pool.fetch(
-            "SELECT channel,seen,pending,paused FROM academy_events.tickets WHERE guild=$1 AND ($2::boolean OR (NOT paused AND pending>seen))",
+            """SELECT channel,seen,pending,paused FROM academy_events.tickets WHERE guild=$1
+               AND ($2::boolean OR (NOT paused AND pending>seen)) AND ($3::bigint IS NULL OR channel=$3)""",
             o.gid,
             scan,
+            only,
         )
-        if scan:
+        if scan and only is None:
             self.next_scan = time.monotonic() + 300
             known = {r["channel"] for r in rows}
             for ch in o.guild.text_channels:
@@ -382,6 +401,7 @@ class Tickets:
                 continue
             if (
                 scan
+                and not o.bot.traffic.paused()
                 and type(ch.last_message_id) is int
                 and self.bot_tail.get(ch.id) != ch.last_message_id
                 and ch.last_message_id > max(row["seen"], row["pending"])
@@ -599,13 +619,19 @@ class Tickets:
                 topic,
             )
             repeat = similar >= 2 and topic != "직접 확인"
-            direct = bool(out and trusted(out, docs, q))
+            direct = bool(
+                out and trusted(out, docs, q) and all(o.kb.usable(r) for r in docs)
+            )
             if direct and docs[out["source"] - 1]["source"] > 0:
                 doc = docs[out["source"] - 1]
-                direct = o.kb.allowed(o.guild.get_channel(doc["source"]), "public")
+                direct = o.kb.usable(doc)
             if not direct or repeat:
                 # 공개 자동 답변의 근거와 관리자 참고 자료를 분리한다.
-                cases = [] if incident else await o.kb.search(q, "analysis", n=3)
+                cases = (
+                    []
+                    if incident
+                    else await o.kb.search(q, "analysis", n=3, history=False)
+                )
                 refs = " ".join(
                     f"[{d['label']}]({link(o.gid, d)})"
                     if d["source"] > 0

@@ -417,8 +417,9 @@ class Wallet(IsolatedAsyncioTestCase):
             self.assertIsNone(await c.fetchval("select to_regclass('public.rp_wallet')"))
             self.assertEqual(
                 await c.fetchval("""select count(*) from pg_class
-                where relnamespace='academy_private'::regnamespace and relkind='r' and relrowsecurity"""),
-                5,
+                where relnamespace='academy_private'::regnamespace and relkind='r' and relrowsecurity
+                and relname IN ('rp_installation','rp_wallet','rp_orders','rp_turns','rp_ledger','discord_login_retry')"""),
+                6,
             )
             self.assertFalse(
                 await c.fetchval("""select exists(select from pg_namespace n,

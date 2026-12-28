@@ -379,8 +379,11 @@ async def reaction(en, p):
 
     async def sync():
         for n in range(15):
-            en.dirty.discard(k)
             await asyncio.sleep(min(0.8 + n * 0.5, 5))
+            # 대기 중 모인 반응까지 바로 다음 조회에 포함된다.
+            en.dirty.discard(k)
+            if (p.channel_id, p.message_id) not in en.recruit_ids:
+                return
             try:
                 async with en.db.claim(en.recruit_ids[p.channel_id, p.message_id]) as (
                     e,
