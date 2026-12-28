@@ -22,6 +22,7 @@ from ai import Notice, digest
 from .event_ai import EFFECTS, PHOTOS, enum, image_url
 from .event_discord import scene_embed, search_photos
 from .event_store import now
+from .scene_fx import action_text, render, strongest
 
 log = logging.getLogger("academy")
 API = "https://api.openverse.org/v1/"
@@ -49,28 +50,49 @@ EFFECT_CUES = (
     ("건물.{0,15}무너|붕괴|잔해|지면.{0,9}갈라|쿠르르릉", "붕괴"),
     ("번쩍|섬광|빛줄기|눈부신 빛", "섬광"),
     ("전류|벼락|번개|전격", "번개"),
-    ("불길|화염|불꽃|불기둥|화르륵|화르르|청염", "화염"),
+    ("불길(?![한하했해함])|화염|불꽃|불기둥|화르륵|화르르|청염", "화염"),
     ("물줄기|물보라|파도|급류", "물보라"),
     (
         "충격파|격돌|불똥|불티|스파크|충돌|부딪[히쳐]|맞부딪|박살|칼날.{0,8}튕|검날.{0,10}긁|카아앙",
         "충돌",
     ),
-    ("연기(?:가|를|는|로|에|처럼|와| 속|$)|먼지|흙먼지", "연기"),
+    (
+        r"(?:연기(?:가|를|는|로|에|처럼|와| 속|$)|먼지).{0,16}(?:피어|가득|덮|자욱|솟|떨어|번지|흩어|뒤덮|오른)",
+        "연기",
+    ),
     ("눈밭|눈더미|설원|눈보라|눈송이|폭설", "눈"),
-    ("방어|가드|방패", "방어"),
+    (
+        r"(?:방어막|방패|가드).{0,16}(?:번쩍|막아|받아|파괴|깨지|깨진|내려|펼치|펼친)",
+        "방어",
+    ),
 )
 
 
 def scene_tags(body, suggested):
     # 장소 추천보다 실제로 드러난 효과를 우선한다. 원문은 검색 제공처에 보내지 않는다.
-    body = re.sub(r"[\x60][^\x60\n]*(?:위력|스탯)[^\x60\n]*[\x60]", "", body)
+    body = "\n".join(
+        sentence
+        for sentence in re.split(r"[.!?。\n]", action_text(body))
+        if not re.search(
+            r"지\s*않|지\s*못|사라[진졌]|잦아[들든]|던\s*(?:때|시절)|기억|상상|비유|가정|준비|다면",
+            sentence,
+        )
+    )
     cues = [tag for pattern, tag in EFFECT_CUES if re.search(pattern, body)]
-    if isinstance(suggested, str) and suggested in PHOTOS:
-        if suggested in EFFECTS and suggested in cues:
-            cues.remove(suggested)
-            cues.insert(0, suggested)
-        else:
-            cues.append(suggested)
+    if isinstance(suggested, str) and suggested in cues:
+        cues.remove(suggested)
+        cues.insert(0, suggested)
+    elif (
+        isinstance(suggested, str)
+        and suggested in PHOTOS
+        and suggested not in EFFECTS
+        and suggested != "눈"
+        and suggested in body
+        and re.search(
+            r"도착|진입|들어[가선서]|펼쳐|보인|바뀌|지나[가간]|올라[선간]", body
+        )
+    ):
+        cues.append(suggested)
     return list(dict.fromkeys(cues))
 
 
@@ -255,7 +277,11 @@ class Pictures:
         )
 
     async def find(self, tag, query="", *, automatic=False, exclude=()):
-        key = digest(tag, query.strip().casefold())
+        key = (
+            digest(tag, query.strip().casefold())
+            if automatic
+            else digest("manual", tag, query.strip().casefold())
+        )
         async with self.lock:
             until, rows = self.cache.get(key, (0, []))
             depleted = (
@@ -351,26 +377,54 @@ class Pictures:
             return []
         if e.scene_art in PHOTOS:
             return [e.scene_art]
-        body = " ".join(text for _, text in pending["messages"])
+        body = "\n".join(
+            action_text(text, name) for name, text in pending["messages"] if name
+        )
         choices = scene_tags(body, pending.get("picture"))
-        if (
-            self.cfg["mode"] == "자동검색"
-            and not choices
-            and self.shown_places.get(getattr(r, "thread", None))
-            == (getattr(e, "eid", None), getattr(e, "episode", None), r.place)
-        ):
-            # 같은 장소에서 이어지는 대화마다 장소 기본 사진을 반복하지 않는다.
-            return []
-        choices += [k for k in PHOTOS if k in r.place]
-        if re.search("도심|번화가|시가지|공터", r.place):
-            choices.append("도시")
-        if re.search("지하실|잔해|부서진 건물", r.place):
-            choices.append("폐허")
-        if any(w in r.place for w in ("하람고", "정문", "운동장", "학교")):
-            choices.append("학교")
-        if e.rooms and e.rooms[0].thread == r.thread:
-            choices.append(e.picture)
-        choices += [k for k in PHOTOS if k not in EFFECTS and k != "눈" and k in body]
+        if strike := strongest(pending["messages"]):
+            return list(
+                dict.fromkeys(
+                    [
+                        strike.kind,
+                        *(
+                            k
+                            for k in choices
+                            if k in EFFECTS and k not in ("회상", "연기")
+                        ),
+                    ]
+                )
+            )
+        # 장소 배경은 첫 장면이나 실제 이동에만. 효과가 없다고 엉뚱한 장소로 대체하지 않는다.
+        same_place = self.shown_places.get(getattr(r, "thread", None)) == (
+            getattr(e, "eid", None),
+            getattr(e, "episode", None),
+            r.place,
+        )
+        arrival = bool(
+            re.search(
+                r"도착|들어서|들어선|도시로|진입|발을 들|문을 열고|옮겨[왔온]", body
+            )
+        )
+        if not choices and not (same_place or (r.turns and not arrival)):
+            choices += [
+                k for k in PHOTOS if k not in EFFECTS and k != "눈" and k in r.place
+            ]
+            if re.search("도심|번화가|시가지|공터", r.place) and "지하" not in r.place:
+                choices.append("도시")
+            if re.search("폐허|잔해|부서진 건물", r.place):
+                choices.append("폐허")
+            if any(w in r.place for w in ("하람고", "정문", "운동장", "학교")):
+                choices.append("학교")
+            if (
+                e.rooms
+                and e.rooms[0].thread == r.thread
+                and not r.turns
+                and not choices
+                and "지하" not in r.place
+            ):
+                choices.append(e.picture)
+        if any(tag in EFFECTS for tag in choices):
+            choices = [tag for tag in choices if tag in EFFECTS]
         tags = list(dict.fromkeys(x for x in choices if x in PHOTOS))
         if self.cfg["mode"] == "자동검색":
             self.pool(e, tags)
@@ -383,6 +437,8 @@ class Pictures:
         fallback = next((j for j, (speaker, _) in enumerate(messages) if speaker), 0)
         if not self.due("이벤트", r.turns + 1) or e.scene_art == "없음":
             return fallback
+        if e.scene_art == "자동" and (strike := strongest(messages)):
+            return strike.index
         if e.scene_art.isdecimal():
             tags = [self.events.api.photos.get(e.scene_art, {}).get("tag")]
         else:
@@ -396,7 +452,7 @@ class Pictures:
                         (
                             j
                             for j, (_, text) in enumerate(messages)
-                            if re.search(pattern, text)
+                            if re.search(pattern, action_text(text))
                         ),
                         fallback,
                     )
@@ -530,11 +586,11 @@ class Pictures:
                     m[1] for row in rows if (m := _THUMB.fullmatch(row.get("url", "")))
                 ]
                 if ids and until > now():
-                    pool[tag] = [until, self.pages.get(key, 0), ids[:20]]
-            elif tag in pool and until <= now():
-                expires, page, ids = pool[tag]
+                    pool["r10:" + tag] = [until, self.pages.get(key, 0), ids[:20]]
+            elif "r10:" + tag in pool and until <= now():
+                expires, page, ids = pool["r10:" + tag]
                 if expires <= now():
-                    del pool[tag]
+                    del pool["r10:" + tag]
                     continue
                 rows = [
                     {
@@ -567,12 +623,50 @@ class Pictures:
             log.info("지정 사진 생략 · %s", type(exc).__name__)
         return {}
 
+    async def effect(self, ch, strike, seed, history=None):
+        """로컬 효과는 외부 검색 할당량과 무관하며 별도 Discord 메시지를 만들지 않는다."""
+        if self.cfg["mode"] != "자동검색":
+            return {}
+        try:
+            if not ch.permissions_for(ch.guild.me).attach_files:
+                self.last_failure = "전투 효과는 파일 첨부 권한이 필요해요. 같은 분류의 등록 사진만 확인해요."
+                return {}
+            data = await asyncio.to_thread(render, strike, seed)
+            limit = getattr(ch.guild, "filesize_limit", None)
+            if isinstance(limit, int) and len(data) > limit:
+                self.last_failure = "전투 효과가 채널의 첨부 크기를 초과했어요."
+                return {}
+            file = discord.File(io.BytesIO(data), filename="scene.png")
+        except Exception as exc:  # noqa: BLE001 - 이미지 처리로 지문을 중단하지 않는다.
+            self.last_failure = "전투 효과 준비 실패 · " + type(exc).__name__
+            log.warning("%s", self.last_failure)
+            return {}
+        if history is not None:
+            history.append(seed[:24])
+            del history[:-256]
+        self.last = f"{strike.kind} · 전투 효과 파일 준비 완료"
+        return {"file": file}
+
     async def event(self, ch, e, r, pending):
         if not self.due("이벤트", r.turns + 1) or e.scene_art == "없음":
             self.last = f"이벤트 {r.turns + 1}턴 생략 · 지문 사진 {e.scene_art} · {self.cfg['mode']} / {self.cfg['scope']} / {self.cfg['every']}턴 간격"
             return {}
         if e.scene_art.isdecimal():
             return await self.selected(ch, e.scene_art)
+        strike = strongest(pending["messages"]) if e.scene_art == "자동" else None
+        if strike:
+            seed = digest(
+                "fx",
+                str(getattr(e, "eid", 0)),
+                str(getattr(e, "episode", 0)),
+                str(r.thread),
+                str(r.turns + 1),
+                pending["messages"][strike.index][1],
+            )
+            if effect := await self.effect(
+                ch, strike, seed, getattr(e, "image_history", None)
+            ):
+                return effect
         choices = self.event_tags(e, r, pending)
         if not choices:
             self.last = "장면 전환이나 효과가 없어 이번 사진은 생략했어요."
@@ -587,6 +681,7 @@ class Pictures:
             r.turns + 1,
             history=getattr(e, "image_history", None),
             selection=selection,
+            registered_only=bool(strike),
         )
         self.pool(e, choices, save=True)
         if not art:
@@ -610,7 +705,16 @@ class Pictures:
         return await self.pick(ch, [tag], scope, turn, bucket=tag)
 
     async def pick(
-        self, ch, choices, scope, turn, *, history=None, bucket="", selection=None
+        self,
+        ch,
+        choices,
+        scope,
+        turn,
+        *,
+        history=None,
+        bucket="",
+        selection=None,
+        registered_only=False,
     ):
         if not self.due(scope, turn):
             return {}
@@ -622,7 +726,7 @@ class Pictures:
             history = self.recent_images.setdefault(key, [])
             if len(self.recent_images) > 256:
                 self.recent_images.pop(next(iter(self.recent_images)))
-        automatic = self.cfg["mode"] == "자동검색"
+        automatic = self.cfg["mode"] == "자동검색" and not registered_only
         if automatic:
             choices = self.ranked(choices, history)
         perms = ch.permissions_for(ch.guild.me)
@@ -752,11 +856,17 @@ class Pictures:
                 for line in v.get("act", [])
                 if isinstance(line, str)
             )
+            strike = strongest([("NPC", body)])
+            if strike:
+                seed = digest("npc", str(s.channel.id), str(s.turns + 1), body)
+                if effect := await self.effect(s.channel, strike, seed):
+                    return effect
             return await self.pick(
                 s.channel,
-                scene_tags(body, data.get("picture")),
+                [strike.kind] if strike else scene_tags(body, data.get("picture")),
                 "일반역극",
                 s.turns + 1,
+                registered_only=bool(strike),
             )
         except (KeyError, StopIteration, AttributeError, ValueError, TypeError):
             pass
@@ -771,7 +881,7 @@ class Pictures:
             f"**{cfg['scope']}** · 장면별 {cfg['every']}번째 AI 답변마다 사진 선택 가능\n"
             f"**서버 자동 검색** 오늘 {used}/{cfg['daily']}회 · 최소 {cfg['gap']}분 간격 · 한국 자정 초기화\n"
             f"**Openverse** {'키 입력됨 · /이미지 진단으로 확인' if self.provider.configured else '키 미설정'}\n"
-            "자동검색은 장면에 맞는 미사용 사진을 고르고, 검색 실패 시 다른 효과나 장소의 등록 사진도 확인해요.\n"
+            "자동검색에서 지문 사진을 자동으로 두면 전투 효과를 직접 그려요. 파일 첨부 권한이 필요하고 외부 검색 횟수는 쓰지 않아요.\n"
             "자동검색은 운영진 검수 전 사진도 공개돼요. 초안 후보는 /이벤트 설정의 자동사진에서 따로 켜며 같은 예산을 써요.\n"
             "수동 검색은 서버 예산에서 제외돼요. 모집·장소 개설용 승인 사진은 기존대로 유지돼요."
             + ("\n최근 장면 검색 · " + self.last if self.last else "")
@@ -807,8 +917,6 @@ class Pictures:
             "gap": 대기분,
             "daily": 하루검색,
         }
-        if 방식 == "자동검색" and not self.provider.configured:
-            self.provider.ready()
         async with self.lock:
             cfg = {**self.cfg, **{k: v for k, v in opts.items() if v is not None}}
             await self.events.db.set_pictures(cfg)

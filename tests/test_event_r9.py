@@ -184,7 +184,7 @@ class FiveTurns(IsolatedAsyncioTestCase):
             if t == 2:
                 e.model = LUNA
                 e.model_locked = True
-            if t == 3:
+            if t == 2:
                 perms.embed_links, perms.attach_files = False, True
             if t == 4:
                 perms.embed_links, perms.attach_files = True, False
@@ -226,11 +226,11 @@ class FiveTurns(IsolatedAsyncioTestCase):
         self.assertNotEqual(
             posts[0][1][0]["embed"].image.url, posts[1][1][0]["embed"].image.url
         )
-        self.assertEqual(
-            posts[2][1][0]["embed"].image.url, "https://example.org/city.png"
-        )
-        self.assertEqual(posts[3][1][0]["file"].filename, "scene.png")
-        self.assertEqual(calls, ["smoke", "broken glass", "fire sparks"])
+        # 전투 중 파편에 도시 사진을 대체 첨부하던 동작을 막는다.
+        for n in (2, 3):
+            self.assertEqual(posts[n][1][0]["file"].filename, "scene.png")
+            self.assertNotIn("embed", posts[n][1][0])
+        self.assertEqual(calls, ["smoke"])
         self.assertEqual(len(e.image_history), 4)
         self.assertEqual(rp.free._request.await_count, 4)
         self.assertEqual(rp.clients[LUNA]._request.await_count, 6)

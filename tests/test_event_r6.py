@@ -36,6 +36,8 @@ def duel():
 class ActorTurn(IsolatedAsyncioTestCase):
     async def test_only_stage_twice(self):
         e, r = duel()
+        # R9부터 준비되지 않은 수치는 생략한다. 이 검증에서는 방어 수치를 명시한다.
+        e.cast["검은 안개"]["info"] = "힘 7\n방어: 위력 7"
         rp = rp_for()
         self.assertEqual(signals(LINES, r.leads)["공격후보_행번호"], [1])
         rp.free._post = AsyncMock(return_value=(200, chat({"narration": WALL}), {}))

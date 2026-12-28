@@ -2,7 +2,7 @@
 
 import re
 
-SCENE_REV = "RP-R9"
+SCENE_REV = "RP-R10"
 
 
 def actor_name(text, allowed):

@@ -141,8 +141,65 @@ def _previous_actions(recent, names):
     return result
 
 
-def _distinct(text, seen, name="", previous=()):
-    order, body = take_order(text)
+_IMPACT_NOTE = re.compile(
+    r"[\[【〔]\s*(?:충돌|피격 결과|충돌 결과|전투 결과|충돌 묘사)\s*[·:：]\s*([^\]】〕\n]+)[\]】〕]"
+)
+
+
+def clean_annotations(text):
+    """버려야 할 표지만 따로 온 경우, 유일한 사건 본문은 살린다."""
+    if not _IMPACT_NOTE.search(text):
+        return text
+    prose = _IMPACT_NOTE.sub("", text).strip()
+    if not _key(prose):
+        return _IMPACT_NOTE.sub(r"\1", text)
+    return prose
+
+
+def _impact_facts(text):
+    facts = set()
+    if re.search(r"어깨|팔뚝|손목|가슴|옆구리|허벅지", text) and re.search(
+        "불길|불꽃|화염|그을|태우|타오|덮친", text
+    ):
+        for part in re.findall(
+            r"(?:왼|오른)?(?:어깨|팔뚝|손목|가슴|옆구리|허벅지)", text
+        ):
+            facts.add(part + "화상")
+    if re.search(r"무릎.{0,12}꺾", text):
+        facts.add("무릎")
+    if re.search(r"(?:검날|칼날|검끝|칼끝).{0,16}바닥.{0,8}(?:박|파고|꽂)", text):
+        facts.add("검박힘")
+    if re.search(r"참격.{0,16}(?:갈라|쪼개)|갈라진참격", text):
+        facts.add("참격분리")
+    return facts
+
+
+def _retold_hit(key, previous):
+    # 별도 impact와 roles가 한 번의 피격을 다른 시제로 두 번 서술하는 경우만.
+    if re.search(
+        r"\d|않|아니|못|없|반격|다음|재차|두번째|연이어|일어|탈출|되돌|기습|회복|휘둘|휘두|치유|치료|도약|도망|내지|발사|출혈|부러|놓친|떨어|구하|달려",
+        key,
+    ):
+        return False
+    facts = _impact_facts(key)
+    if not facts:
+        return False
+    # 한 단어에 기대어 다른 사건을 없애지 않는다.
+    shared = set(
+        re.findall(
+            r"검날|어깨|검끝|칼날|화염|불길|참격|무릎|돌바닥|충격|갈라|꺾|태우|파편|박히",
+            key,
+        )
+    )
+    return (
+        len(shared) >= 3
+        and facts.issubset(_impact_facts(previous))
+        and all(x in previous for x in shared)
+    )
+
+
+def _distinct(text, seen, name="", previous=(), impact=""):
+    order, body = take_order(clean_annotations(text))
     keep = []
     for line in body.splitlines():
         parts = []
@@ -161,7 +218,24 @@ def _distinct(text, seen, name="", previous=()):
             key = re.sub(r"(?:했다|한다|하였다)$", "하다", key)
             key = re.sub(r"(?:접힌다|접혔다)$", "접히다", key)
             key = re.sub(r"(?:쏜다|쐈다|발사하다)$", "발사", key)
-            if _overlap(key, seen[-40:]):
+            if impact and "지만," in sentence:
+                start, _, tail = sentence.partition("지만,")
+                if (
+                    _retold_hit(_key(tail), impact)
+                    and start.endswith(("흘리", "비키", "밀어내", "받아내", "가로막"))
+                    and not MARKER.search(tail)
+                ):
+                    sentence = (
+                        start[:-1]
+                        + {
+                            "리": "린다.",
+                            "키": "킨다.",
+                            "내": "낸다.",
+                            "막": "막는다.",
+                        }[start[-1]]
+                    )
+                    key = _key(sentence)
+            if _overlap(key, seen[-40:]) or (impact and _retold_hit(key, impact)):
                 if tags := MARKER.findall(sentence):
                     parts.extend("〔" + k + v + "〕" for k, v in tags)
                 continue
@@ -189,7 +263,7 @@ def distinct_scene(out, recent=""):
             )
         seen = quotes.setdefault(part["name"], set())
         words = []
-        for line in part["speech"].splitlines():
+        for line in clean_annotations(part["speech"]).splitlines():
             key = _key(line)
             if key and key in seen:
                 continue
@@ -197,6 +271,7 @@ def distinct_scene(out, recent=""):
                 seen.add(key)
             words.append(line)
         part["speech"] = "\n".join(words)
+    impacts = {}
     for part in roles:
         name = part["name"]
         action = "\n".join(
@@ -205,8 +280,14 @@ def distinct_scene(out, recent=""):
             if _key(line) not in quotes[name]
         )
         part["action"] = _distinct(
-            action, actions.setdefault(name, []), name, previous.get(name, ())
+            action,
+            actions.setdefault(name, []),
+            name,
+            previous.get(name, ()),
+            impacts.get(name, "") if not part.get("kind") else "",
         )
+        if part.get("kind") in ("방어", "피격"):
+            impacts[name] = _key(part["action"])
     roles = [
         part
         for part in roles

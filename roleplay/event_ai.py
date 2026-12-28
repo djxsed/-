@@ -36,12 +36,14 @@ from .event_scene import (
     PERFORMANCE,
     PLAN_BEAT,
     available_now,
+    intervention_window,
     performance_profiles,
     public_turn,
     safe_fragment,
     scene_brief,
     scene_rhythm,
     select_leads,
+    solo_run,
     staged,
     visible_previous,
 )
@@ -60,7 +62,7 @@ from .providers import FREE_MODEL, FREE_MODELS, _matches, _unique
 from .rates import MODELS
 
 log = logging.getLogger("academy")
-SCENE_REV = "RP-R9"
+SCENE_REV = "RP-R10"
 KST = timezone(timedelta(hours=9))
 FREEDOM = {
     "하": "결정적인 사건과 순서를 지키되 유저의 행동·성공 여부는 단정하지 않는다.",
@@ -673,7 +675,9 @@ class Director:
                 else "대화·비교전 우선. 무기나 잔상·불꽃·남은 부상만으로 공격이나 방어를 만들지 않는다. 직접 새 기술을 쓰거나 공격할 땐 해당 동작만 수치화한다.",
                 "접수_공격후보": profile["공격후보_행번호"],
                 "현재_주연": available,
-                "장면_호흡": scene_rhythm(r, original, profile, closing),
+                "장면_호흡": scene_rhythm(
+                    r, original, profile, closing, eligible=available
+                ),
                 "직전_연기": history(r.recent),
                 "전투_이력": combat_history(e, r, available, profile, data),
                 "직전_중심": r.focus,
@@ -708,6 +712,13 @@ class Director:
                 else 0,
             }
         )
+        if len(available) > 1 and not closing and intervention_window(r, original):
+            lead, streak = solo_run(r)
+            data["개입_검토"] = {
+                "연속_단독": [lead, streak],
+                "다른_후보": [name for name in available if name != lead],
+                "기준": "현재의 목표와 거리, 원고의 등장 조건을 충족한 한 명이 지금의 판도를 바꿀 수 있으면 그 역할을 명시한다. 인원 채우기와 차례대로 등장은 금지.",
+            }
         if e.writing:
             data["운영진_지문분량과_서술방식"] = e.writing
         # 긴 설정이나 기억 뒤에 실제 화자의 접수를 시간순으로 둔다.
@@ -783,7 +794,7 @@ class Director:
                         "voice": "",
                     }
                     log.info("이벤트 #%s · 무료 연출 생략 · 공개 장면에서 계속", e.eid)
-            allowed = select_leads(cue, available, r, original)
+            allowed = select_leads(cue, available, r, original, closing=closing)
             if not allowed and available:
                 allowed = [choose_actor(available, r, original)]
             reasons = []
@@ -847,9 +858,23 @@ class Director:
             )
             if r.story:
                 data["진행_요약"] = recall(r, query)
-        performer = choose_actor(allowed, r, original)
+        if directed and len(allowed) > 1 and beat:
+            data["개입_연기"] = {
+                "중심": allowed[0],
+                "개입": allowed[1:],
+                "방식": "이번_장면의_진행에서 정한 개입을 해당 인물의 roles 항목으로 실행한다. 남의 지문에서 요약하지 않는다.",
+            }
+        performer = choose_actor(
+            allowed, r, original, preferred=allowed[0] if directed and allowed else ""
+        )
         if performer:
             data["이번_응답의_중심"] = performer
+        if e.style_mode != "직접":
+            data["감정_연기"] = (
+                "충격음과 목소리를 구별한다. 맞은 찰나의 숨이 끊기는 비명·신음, 허세가 무너지는 순간, 반격의 외침 중 성격에 맞는 한 박자를 행동 사이에 직접 연기한다. 냉철한 인물은 짧게 절제한다."
+                if profile["공격후보_행번호"]
+                else "상대가 한 선택에 내 기대가 어떻게 뒤집혔는지 보여라. 말실수, 헛웃음, 뜻밖의 안도처럼 이 인물다운 반응 뒤에 자기 속내 하나를 솔직히 말한다. 차분한 대화는 차분하게 이어간다."
+            )
         profiles = performance_profiles(e.cast, allowed)
         if profiles:
             data["최신_연기원문"] = profiles
@@ -896,7 +921,7 @@ class Director:
             )
             schema["required"].append("combat")
             focus += (
-                " combat.actor는 공격받은 현재 주연의 이름. combat.impact에 첫 충돌과 연계 공격 전부의 방어·피격 결과를, "
+                " 대괄호로 충돌·피격을 해설하지 않는다. combat.actor는 공격받은 현재 주연의 이름. combat.impact에 첫 충돌과 연계 공격 전부의 방어·피격 결과를, "
                 "combat.counter에 즉시 실제로 날린 반격의 경로와 대상을 담는다. 두 항목은 해당 인물의 지문 처음과 끝에 배치한다. "
                 "roles는 둘 사이의 대사와 연계 행동이며 중복시키지 않는다. 각 행동에 〔반격 · 기술명 · 위력 수치 · 힘 수치〕 형식으로 주연 자신의 확인된 수치만 적는다. 상대 수치를 가져오지 않는다. "
                 "state는 반격이 기본. 무력화된 때만 반격불가, 공격 자체가 아니거나 다른 대상이면 대상아님과 빈 문자열을 쓴다."

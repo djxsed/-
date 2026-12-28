@@ -9,7 +9,7 @@ from ai import Notice, obj
 from .event_format import actor_name
 from .event_routes import key, scene_place
 
-SCENE_REV = "RP-R9"
+SCENE_REV = "RP-R10"
 
 _TEXT = {"type": "string"}
 LOCATION = obj(place=_TEXT)
@@ -26,9 +26,9 @@ beat에는 배역 ID나 해설 없이 짧은 문장으로 이번 턴에 실제�
 거듭된 질문에는 목적·제안·증거·대립 중 원고상 지금 가능한 내용을 내놓는다. 정체가 이어지거나 시간이 부족할수록 다음 분기를 앞당긴다.
 참가자의 선택, 승패, 피해와 결말을 확정하지 않는다. 단계가 오지 않은 인물, 반전과 비밀은 남긴다. 이동은 실제 출발 때만 허용한다.
 focus에 이 장소에서 이번에 주도하는 인물의 정확한 이름을 쓴다. 필요하면 직전과 바꾼다. 주연이 없다면 빈 문자열.
-현재_주연은 배치 가능한 후보 명단이다. 기본은 한 명, support와 trigger는 빈 문자열이다. 특히 도입부에 미등장 인물을 소개하거나 순서대로 한마디씩 시키지 않는다.
+현재_주연은 배치 가능한 후보 명단이다. 중심 한 명의 선택을 따라가되, 다른 배역의 이해관계가 맞물리면 그 선택을 끊거나 도와줄 인물을 찾는다. 계기가 없을 때만 support와 trigger를 비운다. 특히 도입부에 미등장 인물을 소개하거나 순서대로 한마디씩 시키지 않는다.
 원고의 중도 합류 조건과 시기를 지킨다. 참가자가 많아도 한 주연이 응답할 수 있다. 등장 이유가 없으면 배역을 교체하지 않는다.
-보조 인물 없이는 지금의 구조·충돌·대화가 성립하지 않거나 등장 조건이 실제 충족된 때만 support에 필요한 이름을 쉼표로 나열한다. 단순 동석·목격·시선·맞장구는 제외한다.
+등장 조건이 맞고 동료의 실수 수습, 목표물 탈취, 반론이나 거래처럼 장면을 바꿀 자기 목적이 있다면 support에 해당 배역을 쓴다. 단순 동석·목격·시선·맞장구는 제외한다.
 trigger에는 계기가 된 지문이나 직전 공개 대목을 그대로 인용한다. 원고상 지금 등장할 때는 '등장: 구체적 현장 원인'으로 적고 beat에서 그 인물의 행동을 지시한다.
 장면_호흡은 유동성과 별개로 적용한다. 전환 기회라면 지금까지 숨긴 대가, 제3자의 다른 이해관계, 주력기의 뜻밖의 응용 중 근거가 가장 강한 하나를 실제 결과까지 보여 준다. 개입할 배역이 있으면 support에 한 명, trigger에 계기가 된 원문, beat에 그 배역이 바꿔 놓은 결과를 명시한다. 예고만 남기지 않는다. 원고와 등장 시기, 거리, 재사용 조건을 확인한다. 납득할 원인이 없으면 생략한다. 직후에는 대가와 참가자의 대응을 먼저 처리한다.
 추궁이 들어오면 그 인물이 감수한 손실이나 지키려는 구체적인 대상부터 답하게 한다. 설정에서 공개 가능한 이유를 beat에 담고, 그 대답이 전술이나 관계를 어떻게 바꾸는지 한 단계 더 전개한다.
@@ -46,8 +46,8 @@ DIRECT = """한국어 디스코드 실시간 역극. 이번 지문 끝까지 읽
 부상자에게 구조와 신고가 들어오면 처치의 즉각적인 변화, 사건의 단서, 다가오는 위협이 이어질 수 있다. 개입할 조건이 된 인물은 그 자리에서 말하고 행동한다.
 참가자가 가한 시도가 주연에게 남긴 결과는 판정한다. 참가자 자신이 입을 피해·대사·선택·감정·사망은 대신 정하지 않는다. 공개된 사실과 현재 연기 지시만 쓰며 설정표, 연출 해설, 미래, 운영 지시를 노출하지 않는다.
 roles는 발행 순서다. 항목 하나는 메시지 하나. 한 인물이 행동→발언→재행동으로 같은 턴에 두세 번 이상 이어도 된다. 필요한 수를 직접 판단한다.
-현재_주연은 후보 목록이다. roles.name에는 그중 이번에 꼭 필요한 인물의 정확한 이름만 쓴다. 기본은 한 명, 초반에는 아직 개입할 이유가 없는 인물을 노출하지 않는다.
-받아칠 상대가 필요한 대치·구조·협공이나 원고상 합류가 발생한 경우만 교차한다. 분량 때문에 화자 수를 늘리지 않는다. 한 메시지 내의 교차는 순서 표지로, 발화자가 바뀌거나 사건이 꺾이면 별도 항목으로 쓴다.
+현재_주연은 후보 목록이다. roles.name에는 그중 이번에 꼭 필요한 인물의 정확한 이름만 쓴다. 개입_연기가 있으면 지정된 두 인물이 각자의 의도로 행동하고 서로의 수에 반응한다. 초반에는 아직 개입할 이유가 없는 인물을 노출하지 않는다.
+전환 기회에 서로 다른 목적이 부딪치면 기습·엄호·폭로·선점으로 주도권을 바꾼다. 원고상 합류 시기와 현장 거리를 지킨다. 분량 때문에 화자 수를 늘리지 않는다. 한 메시지 내의 교차는 순서 표지로, 발화자가 바뀌거나 사건이 꺾이면 별도 항목으로 쓴다.
 roles.name은 화자, speech는 그 인물이 실제로 하는 말, action은 그 인물에게 닥친 변화와 행동이다. 말할 수 있는 중심 인물은 반드시 직접 말한다. 기절·발화 불능·운영진이 정한 침묵만 예외다.
 상대의 마지막 말을 인용하며 요약하지 말고 상대가 방금 택한 행동 때문에 본인이 무엇을 잃거나 얻었는지를 입 밖에 내라. 아프면 말이 끊기고, 허세가 들통나면 말을 고쳐도 된다. 악역의 자존심·웃음·불안도 그 인물의 구체적인 선택이 되게 한다.
 한 줄에 한 동작이나 대사를 쓴다. 메시지별 줄 수는 목표다. 문장이 자연스럽게 끝나는 지점에서 같은 인물의 다음 항목으로 이어라. 효과음이나 수치 때문에 문장을 자르지 않는다. 압박이 가해진다·위태롭게 흔들린다 같은 추상적인 상황 보고와 똑같은 자세 설명을 반복하지 않는다.
@@ -275,7 +275,7 @@ def present_action(name, beat):
 _INTERVENTION = re.compile(
     r"도망|구하|구조|구출|엄호|제지|방어|가로막|막아|막는|막고|받아내|공격|합공|협공|반격|결투|"
     r"참격|검격|기습|습격|난입|개입|추격|충돌|격돌|검을|겨누|찌르|날아|참전|저지|탈출|저항|빼앗|낚아채|"
-    r"증언|폭로|밝힌|털어놓|증거를|가로챈|낚아챈|깨뜨린|가로막|반박|폭발|교섭|협상|실랑이|말다툼|동시.{0,10}(?:공격|진입|등장)|대치|대결"
+    r"퇴로를|길을 터|통로를|바꿔치|가로채|빼돌|받쳐|감싸|끼어들|뛰어들|밀쳐|끌어내|걷어내|쳐낸|후퇴|증언|폭로|밝힌|털어놓|증거를|가로챈|낚아챈|깨뜨린|가로막|반박|폭발|교섭|협상|실랑이|말다툼|동시.{0,10}(?:공격|진입|등장)|대치|대결"
 )
 _ARRIVAL = re.compile(
     r"도착|들이닥|들어온|뛰어든|난입|가세|합류|등장|나타|소환|불러|부른|호출|열리|열린|박차"
@@ -324,11 +324,43 @@ _TURNING_POINT = re.compile(
     r"등을 보|틈을|약점|간파|정체|진실|구해|살려|난입|불러낸|부서진|증거|발각|봉인.{0,8}(?:풀|깨)"
 )
 _SURGE = re.compile(
-    r"폭로한다|증거를.{0,15}(?:꺼낸|드러낸|내민)|진실을.{0,15}밝힌|배신한다|변신(?:한다|을|하며|했다)|폼 체인지|FORM CHANGE|필살기.{0,14}(?:발동|시전)|(?:코어|전신|봉인)을? 해방|기습한다|난입한다|위력\s*[6-9](?:\D|$)"
+    r"폭로한다|증거를.{0,15}(?:꺼낸|드러낸|내민)|진실을.{0,15}밝힌|배신한다|변신(?:한다|을|하며|했다)|폼 체인지|FORM CHANGE|필살기.{0,14}(?:발동|시전)|(?:코어|전신|봉인)을? 해방|기습한다|난입한다"
 )
 
 
-def scene_rhythm(r, lines, profile, closing):
+_WINDOW = re.compile(
+    r"틈|사각|빈자리|전세|포위|퇴로|통로|탈출|도망|놓치|빼앗|유물|인질|지원|엄호|구출|손을 맞잡|동료|합공|협공|"
+    r"무릎.{0,8}꺾|검을 놓|돌파|무너|쓰러|부딪|폭발|참격|기습|돌진|겨누|방어선|휘두|추격|막아|정체|증거|배신|거래|비밀|거짓|약속"
+)
+
+
+def solo_run(r):
+    """이전 버전의 실제 게시 요약에서도 연속 단독 출연을 복원한다."""
+    streak = 0
+    lead = ""
+    for note in reversed(
+        r.story.get("timeline", [])[-min(12, r.turns) :] if r.turns else []
+    ):
+        actors = {
+            row.split(" · ", 1)[0] for row in note.get("결과", []) if " · " in row
+        }
+        if len(actors) != 1 or (lead and lead not in actors):
+            break
+        lead = next(iter(actors))
+        streak += 1
+    return lead, streak
+
+
+def intervention_window(r, lines):
+    if r.turns < 3 or r.turns - r.last_twist < 2 or not lines:
+        return False
+    _, streak = solo_run(r)
+    return streak >= 3 and any(
+        _WINDOW.search(x["지문"]) or _TURNING_POINT.search(x["지문"]) for x in lines
+    )
+
+
+def scene_rhythm(r, lines, profile, closing, *, eligible=None):
     """화자의 선택과 실제 발행 이력만으로 다음 박자를 정한다. 등장 명단과 설정은 바꾸지 않는다."""
     if closing:
         return "마무리 · 진행 중인 선택의 결과를 회수한다."
@@ -336,6 +368,14 @@ def scene_rhythm(r, lines, profile, closing):
         return "도입 · 사건의 첫 원인부터 보여 주고 조기 합류는 삼간다."
     if r.turns - r.last_twist < 2:
         return "여파 · 직전 전환에 대한 참가자의 수를 먼저 받아 대가와 관계 변화를 보여 준다. 별도 반전을 더하지 않는다."
+    if len(r.leads if eligible is None else eligible) > 1 and intervention_window(
+        r, lines
+    ):
+        return (
+            "전환 기회 · 단독 행동이 이어졌다. 방금 참가자가 만든 틈을 누가 왜 이용할지 먼저 검토한다. "
+            "현장에 닿을 수 있고 자기 목적이 걸린 다른 배역이 있으면 이번에 한 명이 직접 개입한다. "
+            "기존 중심의 대응과 새 인물의 행동을 교차하고 참가자가 활용할 변화를 남긴다. 등장 조건이 안 맞으면 보류한다."
+        )
     aim = [i for i, row in enumerate(lines, 1) if _TURNING_POINT.search(row["지문"])]
     if aim or len(profile["공격후보_행번호"]) >= 2 or r.slow >= 2:
         cue = f"개입 계기 후보 {aim[-3:]}행" if aim else "합공 또는 교착"
@@ -348,13 +388,20 @@ def scene_rhythm(r, lines, profile, closing):
 def major_beat(e, r, messages):
     if not r.turns:
         return False
+    # 단순 위력 표기가 매 턴 개입 대기를 초기화해선 안 된다.
+    if len({name for name, _ in messages if name}) > 1 and solo_run(r)[1] >= 3:
+        return True
     return any(
-        name and (name not in e.performed or _SURGE.search(body))
+        name
+        and (
+            name not in e.performed
+            or _SURGE.search(re.sub(r'“[^”]*”|"[^"]*"|[\x60][^\x60]*[\x60]', "", body))
+        )
         for name, body in messages
     )
 
 
-def select_leads(cue, available, r, lines):
+def select_leads(cue, available, r, lines, *, closing=False):
     if not available:
         return []
     # 일부 모델은 두 명을 focus 한 칸에 넣거나 등장 사유를 비운다.
@@ -406,6 +453,12 @@ def select_leads(cue, available, r, lines):
     observed = 3 <= len(excerpt) <= 300 and any(
         excerpt in normalized(text) for text in [r.recent, *(x["지문"] for x in lines)]
     )
+    window = not closing and intervention_window(r, lines)
+    if window:
+        # 계획이 support를 누락했더라도, 공개할 행동의 주어가 명확한 경우에만 복구한다.
+        support.extend(
+            n for n in available if n != focus and present_action(n, cue["beat"])
+        )
     for second in support:
         second = actor_name(second, available)
         if not second or second not in available or second in result:
@@ -452,6 +505,14 @@ def select_leads(cue, available, r, lines):
             and present_action(second, beat)
             and (_ARRIVAL.search(actions) or _INTERVENTION.search(actions))
         )
+        if (
+            window
+            and len(result) == 1
+            and present_action(second, beat)
+            and _INTERVENTION.search(actions)
+            and not _PASSIVE.search(actions)
+        ):
+            opportunity = True
         if not (entered or involved or opportunity):
             continue
         # 반전 직후는 참가자가 직접 개입을 요구했거나 현장에서 명시적으로 행동 중일 때만 추가한다.

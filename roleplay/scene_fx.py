@@ -1,0 +1,359 @@
+"""지문에서 실제로 일어난 동작만 골라 한 턴에 한 컷의 효과를 만든다."""
+
+from __future__ import annotations
+
+import io
+import math
+import random
+import re
+from dataclasses import dataclass
+from itertools import pairwise
+
+_NO_ACTION = re.compile(
+    r"지\s*않|지\s*못|진\s*않|않았|않는|아니라|(?:했|였|하)던|한다면|기억|예정|가정|할까|준비|직전|상상|가라앉|사그라|잦아들|멎었|사라진다"
+)
+_CONTACT = re.compile(
+    r"격돌|충돌|맞부딪|부딪[혀쳤치힌]|내리꽂|직격|강타|작렬|터뜨|폭발|폭파|폭음|박살|산산|분쇄|충격파|관통|갈라[진졌지]|"
+    r"내리찍|후려|가격한다|고꾸라|나가떨|때려|얻어맞|베[어었]|꿰뚫|휘둘|휘두|발사|내리친|내려[치친]|파고[든들]|튕겨|"
+    r"쳐[낸내]|받아[낸친내]|막아[낸섰]|강하게.{0,6}밀어|퍼붓|쏘아|폭주|폭쇄|솟구|휘갈|가르며|뻗[어는]|내지[르른]|"
+    r"찌른|내려찍|휘몰아|힘껏.{0,6}던|터져|내리쳐|박혔|꽂[히힌혔]|발동|분출|강습|덮[쳐친]|쇄도|쏜다|방어해|내려꽂|"
+    r"맞받|휩쓸|무너[진져]|뿜어|가른다|찢어|휩쓴|쏟아[진졌]|휘감|방출|치솟|날[린리]|내지른|가르[는고]|기폭|들이받|걷어[찬차]|"
+    r"파편.{0,16}(?:튄|튀어|흩어|쏟아|쏘아|날아)|유리.{0,12}(?:깨|부서)|(?:번개|벼락).{0,16}내리"
+)
+_WEAPON = re.compile(
+    r"필살기|마력|기공|충격파|발경|장풍|검으로|창을|낫을|창날|낫날|도끼|망치|권총|대포|포탄|주먹|발차기|펀치|어퍼컷|"
+    r"팔꿈치|무릎으로|타격|공격|방패|가드|장벽|방벽|결계|검[이끝날격기]|검을|칼[날등끝을]|참격|창끝|화살|총탄|탄환|광선|포격|"
+    r"무기|일격|충격|격돌|폭발|폭파|폭음|파편|지면|콘크리트|철근|파열|잔해|벽이|건물이"
+)
+_ELEMENTS = (
+    ("번개", r"전류|전격|전기(?:가|로|를|의|충격)|번개|낙뢰|벼락|방전"),
+    ("화염", r"불길(?![한하했해함])|화염|화구|불꽃|불기둥|청염|불덩|불바다|지옥불"),
+    ("물보라", r"물줄기|물보라|수류(?!탄)|파도|해일|물대포|얼음|빙결|빙창"),
+    ("섬광", r"광선|광탄|섬광|빛줄기|빛의 검|레이저"),
+    ("폭발", r"폭발|폭파|폭음|폭풍|폭쇄|화약|수류탄"),
+    ("방어", r"방패|장벽|방벽|결계"),
+    ("파편", r"파편|산산|붕괴|박살|잔해|유리.{0,8}(?:깨|부서)|지면.{0,10}갈라"),
+)
+_COLORS = (
+    ("violet", "(?<!물)보라|자주색|자줏빛|자색|자줏색|남보라|보랏"),
+    ("ice", "푸른|푸르|파란|파랗|청색|청염|청광|하늘색|푸른빛|얼음"),
+    ("red", "붉|빨[간갛]|진홍|선홍|핏빛|홍염|적색"),
+    ("mint", "초록|녹색|황록|연두|에메랄드|청록|비취"),
+    ("gold", "황금|금빛|황색|노란|노랗|금색"),
+    ("pink", "분홍|핑크|장미빛"),
+)
+_SLASH = re.compile(
+    r"검[기격을날]|참격|칼날|칼끝|베어|검으로|검이|검을|절단|초승달|낫을"
+)
+_DEBRIS = re.compile(
+    r"무너|파편|잔해|산산|부서|분쇄|박살|지면|벽을|땅을|갈라|돌바닥|폭발|균열|조각|깨[진졌지]"
+)
+
+
+def action_text(body, name=""):
+    body = re.sub(r'“[^”]*”|"[^"]*"|「[^」]*」', "", body)
+    body = re.sub(
+        r"[\x60]([^\x60\n]+)[\x60]",
+        lambda m: (
+            m[1]
+            if len(m[1]) > 12 and not re.search("위력|스탯|방어 ·|공격 ·", m[1])
+            else ""
+        ),
+        body,
+    )
+    body = re.sub(r"[〔\x60\[][^\n〕\x60\]]*[〕\x60\]]", "", body)
+    body = re.sub(r'(?m)^\s*[#>*_\-　 ]*["“”].*$', "", body)
+    if name:
+        body = re.sub(
+            r"(?<!\w)" + re.escape(name) + r"(?=은|는|이|가|의|을|를|에|도|\s|$)",
+            "",
+            body,
+        )
+    return body
+
+
+@dataclass(frozen=True)
+class Strike:
+    index: int
+    kind: str
+    color: str
+    slash: bool
+    rubble: bool
+    tilt: str
+
+
+def strongest(messages):
+    """대사·스탯·대기 자세는 제외한다. 동작과 효과가 함께 있는 문장 우선."""
+    best = None
+    score = 0
+    for i, (actor, text) in enumerate(messages):
+        if not actor:
+            continue
+        body = action_text(text, actor)
+        for sentence in re.split(r"[\n.!?。]", body):
+            sentence = re.sub(
+                r"^.*(?:지\s*않고|지\s*못하고|대신)[,，]?\s*", "", sentence
+            )
+            if re.search(
+                "눈물|웃음|기쁨|울분|감정|분노|폭소|함성|주문을 외울|손을 흔들|파도가 부딪",
+                sentence,
+            ) and not re.search("검날|참격|타격|발사|주먹|강타|일격|화염", sentence):
+                continue
+            if _NO_ACTION.search(sentence) or not _CONTACT.search(sentence):
+                continue
+            kind = next(
+                (tag for tag, pattern in _ELEMENTS if re.search(pattern, sentence)), ""
+            )
+            if not kind and not _WEAPON.search(sentence):
+                continue
+            if re.search("뻗|휘감|부딪", sentence) and not (
+                kind
+                or _SLASH.search(sentence)
+                or re.search(
+                    r"일격|주먹|충격|직격|강타|공격|내리|격돌|충돌|반격|내지른|발사|방패",
+                    sentence,
+                )
+            ):
+                continue
+            slash = bool(_SLASH.search(sentence))
+            rubble = bool(_DEBRIS.search(sentence))
+            weight = (
+                1
+                + slash
+                + rubble
+                + 3 * bool(kind)
+                + 2
+                * bool(
+                    re.search(r"직격|파열|격돌|폭발|충돌|강타|부딪|관통|작렬", sentence)
+                )
+            )
+            if weight <= score:
+                continue
+            color = next((k for k, v in _COLORS if re.search(v, sentence)), "")
+            # 색과 공격이 한 줄씩 나뉘어도 같은 속성의 색만 이어받는다.
+            if not color and kind:
+                element = dict(_ELEMENTS)[kind]
+                color = next(
+                    (
+                        k
+                        for k, v in _COLORS
+                        if re.search("(?:" + v + r").{0,7}(?:" + element + ")", body)
+                    ),
+                    "",
+                )
+            tilt = (
+                "down"
+                if re.search("내리|내려|위에서", sentence)
+                else "up"
+                if re.search("솟구|치솟|올려|아래에서", sentence)
+                else ""
+            )
+            best = Strike(i, kind or "충돌", color, slash, rubble, tilt)
+            score = weight
+    return best
+
+
+# 암부, 반사광, 주색, 고광, 심지
+_PALETTES = {
+    "violet": ("#100d21", "#392062", "#8539ea", "#d585ff", "#fff1ff"),
+    "ice": ("#081222", "#123964", "#087fea", "#5ce5ff", "#eaffff"),
+    "red": ("#1c0d18", "#52122a", "#d91a30", "#ff653d", "#fff4c2"),
+    "mint": ("#071820", "#11403f", "#00ab81", "#82f762", "#ecffce"),
+    "gold": ("#19121b", "#4b2924", "#ed6316", "#ffc430", "#fffce5"),
+    "pink": ("#1b0b22", "#471546", "#c82990", "#ff83bb", "#fff4fe"),
+}
+_DEFAULT = {
+    "화염": "red",
+    "물보라": "ice",
+    "번개": "ice",
+    "방어": "mint",
+    "섬광": "ice",
+    "폭발": "gold",
+}
+
+
+def render(strike, seed):
+    """로컬 난수로 재전송 때 같은 구도 유지. 네트워크와 외부 에셋은 사용하지 않는다."""
+    from PIL import Image, ImageDraw
+
+    rng = random.Random(seed)
+    u = rng.uniform
+    one = rng.choice
+    dark, mid, hue, glow, core = _PALETTES[
+        strike.color or _DEFAULT.get(strike.kind) or one(("gold", "ice"))
+    ]
+    w, h = 960, 480
+    canvas = Image.new("RGB", (w * 2, h * 2), dark)
+    brush = ImageDraw.Draw(canvas)
+
+    def poly(points, color):
+        brush.polygon([(round(x * 2), round(y * 2)) for x, y in points], color)
+
+    x0, y0 = u(345, 615), u(188, 282)
+
+    def point(a, t, n=0):
+        return x0 + t * math.cos(a) - n * math.sin(a), y0 + t * math.sin(
+            a
+        ) + n * math.cos(a)
+
+    def ray(a, start, end, half, col):
+        poly(
+            [
+                point(a, start),
+                point(a, start + (end - start) * 0.24, half),
+                point(a, end),
+                point(a, start + (end - start) * 0.34, -half * 0.48),
+            ],
+            col,
+        )
+
+    angle = u(0.22, 0.76) * ({"up": -1, "down": 1}.get(strike.tilt) or one((-1, 1)))
+    # 원근을 따라 가늘어지는 배경 쐐기와 역광
+    for j in range(58):
+        a = u(0, math.tau)
+        poly(
+            [point(a, u(20, 240)), point(a, 780), point(a + u(0.002, 0.085), 780)],
+            one((dark, mid, mid)),
+        )
+    for j in range(24):
+        a = u(0, math.tau)
+        ray(a, u(16, 130), u(220, 820), u(0.4, 4), one((hue, mid, hue)))
+
+    def ribbon(axis, bend, width, lo, hi, col):
+        def at(t, side):
+            return point(
+                axis,
+                t,
+                bend * (t / 480) ** 2
+                + side
+                * width
+                * max(0.0, math.sin(math.pi * (t - lo) / (hi - lo))) ** 0.8,
+            )
+
+        line = [lo + (hi - lo) * j / 44 for j in range(45)]
+        poly([at(t, 1) for t in line] + [at(t, -0.45) for t in reversed(line)], col)
+
+    # 지면에서 솟는 충격에는 기울어진 단층을 깐다.
+    if strike.rubble and not strike.slash:
+        for layer in range(2):
+            for side in (-1, 1):
+                t = 10
+                while t < 680:
+                    length = u(22, 140)
+                    a = angle * 0.3 + math.pi * (side < 0)
+                    s = side * (30 + layer * 110 - 0.11 * t + u(-24, 34))
+                    l = point(a, t, s)
+                    r = point(a, t + length, s + side * u(-50, 5))
+                    down = (r[0], h + 260)
+                    poly([l, r, down, (l[0], h + 260)], mid if not layer else "#0b0a18")
+                    poly(
+                        [l, r, (r[0], r[1] + u(3, 8)), (l[0], l[1] + 2)],
+                        hue if not layer else mid,
+                    )
+                    t += length
+    if strike.kind == "번개":
+        for j in range(8):
+            a = j * 0.79 + u(-0.3, 0.3)
+            zig = [point(a, 0)] + [point(a, k * 53, u(-38, 38)) for k in range(1, 11)]
+            for start, end in pairwise(zig):
+                for thickness, col in ((22, hue), (9, glow), (4, core)):
+                    brush.line(
+                        [tuple(round(t * 2) for t in p) for p in (start, end)],
+                        fill=col,
+                        width=thickness,
+                    )
+    if strike.kind in ("화염", "물보라", "폭발"):
+        for j in range(27):
+            a = u(-math.pi, 0.25) if strike.kind != "폭발" else u(0, math.tau)
+            length = u(155, 436)
+            bend = u(-155, 155)
+            for size, col in ((1, hue), (0.78, glow), (0.46, core)):
+                outline = [
+                    (0, 0),
+                    (0.45, -38),
+                    (0.47, -51),
+                    (0.81, -30),
+                    (0.65, -29),
+                    (0.85, -11),
+                    (1, 1),
+                    (0.81, 1),
+                    (0.68, 24),
+                    (0.58, 12),
+                    (0.66, 29),
+                    (0.79, 41),
+                    (0.62, 35),
+                    (0.43, 9),
+                    (0.32, 41),
+                    (0.11, 32),
+                ]
+                poly(
+                    [
+                        point(a, t * length * size, (n + bend * t * t) * size)
+                        for t, n in outline
+                    ],
+                    col,
+                )
+    if strike.slash or strike.kind in ("방어", "섬광"):
+        bend = u(68, 145) * one((-1, 1)) if strike.kind != "섬광" else 0
+        for offset, col, thickness in (
+            (0, hue, 48),
+            (0.13, glow, 4),
+            (-0.08, glow, 3),
+            (0, glow, 27),
+            (0, core, 15),
+        ):
+            ribbon(angle + offset, bend, thickness, -690, 730, col)
+        for j in range(9):
+            ribbon(
+                angle + u(-0.16, 0.16),
+                bend + u(-67, 67),
+                u(1, 4),
+                u(-650, -320),
+                u(230, 710),
+                one((glow, core, hue)),
+            )
+        if strike.kind == "방어":
+            ribbon(angle + 1.5, 390, 14, -370, 370, glow)
+    spiky = strike.kind in ("충돌", "섬광", "폭발")
+    for j in range(25 if spiky else 13):
+        a = u(0, math.tau)
+        length = u(54, 285) if spiky else u(42, 174)
+        size = u(2, 26) if spiky else u(2, 16)
+        for scale, col in ((1.15, hue), (0.94, glow), (0.72, core)):
+            ray(a, -12, length * scale, size * scale, col)
+    for a in (angle, angle + math.pi, angle + 1.6, angle - 1.54):
+        ray(a, -8, u(255, 675), u(0.5, 3.5), core)
+    # 외곽의 큰 파편에는 빛을 받는 면과 깨진 단면만 분리
+    for j in range(76 if strike.rubble else 30):
+        a = u(0, math.tau)
+        t = u(70, 565)
+        s = (t / 380) ** 1.32 * u(3, 57 if strike.rubble else 17)
+        p, q, r, v, z = [
+            point(a, t + s * dt, s * dn)
+            for dt, dn in (
+                (-1, 0),
+                (-0.41, -0.76),
+                (1.2, -0.23),
+                (0.88, 0.54),
+                (-0.2, 0.45),
+            )
+        ]
+        poly([p, q, r, v, z], "#090914")
+        poly([p, q, r, point(a, t + 0.15 * s, -0.17 * s)], mid)
+        poly(
+            [
+                p,
+                q,
+                point(a, t - 0.40 * s, -0.59 * s),
+                point(a, t - 0.77 * s, 0.09 * s),
+                z,
+            ],
+            hue if j % 3 else glow,
+        )
+    for j in range(150):
+        a = u(0, math.tau)
+        t = u(64, 530)
+        ray(a, t, t + u(3, 33), u(0.6, 3.1), one((core, glow, glow, hue)))
+    buf = io.BytesIO()
+    canvas.resize((w, h), Image.Resampling.LANCZOS).save(buf, "PNG", compress_level=2)
+    return buf.getvalue()

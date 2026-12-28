@@ -10,6 +10,8 @@ from .event_style import DISABLED, MARKER, PAUSE, has_sound, sound_only, take_or
 
 ACTOR_RULE = """중심 인물의 입으로 말하고 그 몸으로 움직여라. 한 턴을 관찰자 시점으로 요약하지 않는다.
 먼저 speech에 지금 건넨 말에 대한 자기 입장을 쓴다. 일상에서는 취향과 이해관계가 묻어나는 짧은 이야기를 건넨다. action에는 그 말과 어긋나거나 그것을 증명하는 구체적인 행동을 쓴다. 통증은 '경련이 심해진다'를 반복하는 대신 쥐던 것을 떨어뜨리거나 싸우는 손을 바꾸는 등 다음 수를 바꾼다.
+말투는 최신 설정이 먼저다. 극도로 냉정하거나 과묵하다는 설정이 없으면 감정을 논평으로 정리하지 마라. 허세를 부리다 말이 꼬이거나, 아파서 욕을 삼키거나, 기뻐 자기 말에 웃는 등 상대의 구체적 한 수에 목소리와 다음 선택이 함께 달라져야 한다. 신념이나 세계관을 매번 설교하지 않는다.
+격한 순간엔 행동에 물체가 내는 소리, speech에 피격의 신음·튀어나온 외침을 구별해 쓴다. 비명은 맞은 순간에, 기술명은 발동 순간에 놓는다. 같은 효과음과 감탄사를 연속으로 복제하지 않는다.
 기본 양식에서는 평상시 제목 없이 대화한다. 결정적인 외침·기술 선언 한 줄만 # 또는 ## 로 강조할 수 있다. 소리가 나는 행동에는 〔효과음: 짧은 의성어〕를 독립 행으로 넣는다. 상황 보고와 화자별 요약을 앞뒤에 붙이지 않는다.
 호흡의 예시. 성격과 상황에 맞춰 다른 말로 새로 쓴다.
 • 허세가 깨진 결투. speech는 '## 하, 하하…!\\n**봤지? 이게 내가 왼손을 아껴 둔 이유야!**', action은 '〔순서:행대행대〕〔효과음: 짜각—!〕오른손에서 부러진 손잡이가 툭, 떨어진다.\\n왼손이 부러진 날을 낚아채 그대로 빈틈을 찌른다.'
@@ -33,7 +35,7 @@ _BREAK = re.compile(r"빈틈|틈이|틈을|노출|무방비|약점|벌어진|비
 _QUOTES = re.compile(r'^(?:#{1,3}\s+)?[*_~]*["“「].+["”」][*_~]*[.!?…]*$')
 
 
-def choose_actor(available, r, lines):
+def choose_actor(available, r, lines, *, preferred=""):
     """출연 시기·장소 검사를 통과한 명단 안에서만 실제 지문의 상대를 찾는다."""
     for row in reversed(lines):
         for name in sorted(available, key=len, reverse=True):
@@ -42,7 +44,7 @@ def choose_actor(available, r, lines):
                 row["지문"],
             ):
                 return name
-    return next((n for n in (r.focus, *available) if n in available), "")
+    return next((n for n in (preferred, r.focus, *available) if n in available), "")
 
 
 def can_speak(e, name, action):
@@ -169,7 +171,7 @@ def _reaction(info, body, prev, turns, combat):
         r"존대.{0,7}(?:않|금지)|반말", info
     )
     wild = re.search(r"광기|광적|쾌락|호전|열혈|흥분", info)
-    cold = re.search(r"냉정|과묵|무뚝뚝|냉소|무심|침착", info)
+    cold = _STOIC.search(info)
     # 실제로 지정한 상황별 발화가 있으면 그 한 줄을 우선한다. 일반 예시나 비공개 원고를 복사하지 않는다.
     if combat:
         trigger = r"(?:피격|부상)" if _INJURY.search(body) else r"(?:방어|전투)"
@@ -180,7 +182,12 @@ def _reaction(info, body, prev, turns, combat):
             )
             if match and match[1] not in prev and safe_fragment(match[1], 100):
                 return match[1]
-        if polite:
+        if polite and _INJURY.search(body) and not cold:
+            options = (
+                "아, 아파라…!\n**잠깐만요. 저 아직 안 끝났어요!**",
+                "큭…!\n이런, 저도 모르게 소리가 나왔네요.",
+            )
+        elif polite:
             options = (
                 "## 물러서세요!\n**더는 양보하지 않겠습니다.**",
                 "### **…이만하면 충분히 참았습니다.**",
@@ -253,6 +260,90 @@ def _reaction(info, body, prev, turns, combat):
         ),
         options[0],
     )
+
+
+_HURT = re.compile(
+    r"피를 (?:토|뱉|쏟)|비명|고통에|무릎.{0,12}꺾|갈비뼈.{0,10}(?:금|부러)|"
+    r"(?:어깨|가슴|팔뚝|옆구리|복부|허벅지|손등|등판|몸통).{0,14}(?:관통|파고|찢|꿰뚫|태우|타오|직격|베이|찍혀|얻어맞)|숨이 턱 막"
+)
+_VOCAL = re.compile(
+    r"(?:^|[\s“\x22*_])(?:끄|크|그|으|흐|커|컥|큭|꺽|하|윽|악|억|꺄|아|헉|읏|칫|칵)[으아어하악흐윽웃르읏억헉극컥흑큭앗]*[!！…—\-]|신음을 내|비명을 (?:지|내)"
+)
+_STOIC = re.compile(
+    r"극도(?:로|의)?\s*(?:냉[철정]|차갑)|철저히\s*냉|무감[정각]|감정.{0,12}(?:결여|없|드러내지|표현하지|숨기|억제)|무표정|과묵|극냉|완전히 냉철|무통|고통을 느끼지|냉정[하한]|비명.{0,8}(?:금지|없|않)"
+)
+
+
+def accent_hit(e, r, parts, out):
+    """실제 피격이 명시된 경우만. 기존 발화와 개인 양식을 우선한다."""
+    name = out.get("combat_actor")
+    if not name or e.style_mode == "직접" or name not in e.cast:
+        return
+    own = [p for p in parts if p["name"] == name]
+    action = "\n".join(p["action"] for p in own)
+    voice = "\n".join(p["speech"] for p in own)
+    hit = next((p for p in own if p.get("kind") in ("피격", "방어")), None)
+    if not hit:
+        hit = next(
+            (p for p in own if not p.get("kind") and _HURT.search(p["action"])), None
+        )
+    if not hit:
+        return
+    impact = hit["action"]
+    injury = next(
+        (
+            s
+            for s in re.split(r"[.!?。\n]", impact)
+            if _HURT.search(s)
+            and not re.search(
+                r"지 않|지 못|한다면|가정|아니|상대의|적의|상대가|억눌|기색도|가까스로 피|참아|참는|[가-힣]{2,}의 (?:어깨|팔뚝|허벅지|무릎)",
+                s,
+            )
+        ),
+        "",
+    )
+    if not injury:
+        return
+    if not any(has_sound(p["action"] + "\n" + p["speech"]) for p in parts):
+        sounds = (
+            ("화르르륵—!!", "콰르르릉—!")
+            if re.search("불길|화염|불꽃", impact)
+            else ("파지지직—!!", "빠지직—!")
+            if re.search("전류|벼락|번개|전격", impact)
+            else ("카아앙—!!", "카가가각—!")
+            if _BLADES.search(impact)
+            else ("퍼어억—!!", "콰직—!")
+        )
+        sound = next((x for x in sounds if x not in r.recent), sounds[-1])
+        hit["action"] = "〔효과음: " + sound + "〕\n" + impact
+    if (
+        not can_speak(e, name, action)
+        or _STOIC.search(e.writing + "\n" + e.cast[name].get("info", ""))
+        or _VOCAL.search(voice + "\n" + action)
+        or re.search(
+            r"하하|아하|큭|크윽|으악|흐읍|으아|하앗|윽|커헉|크흑|끄악|으윽|끅|끄윽|아악",
+            voice,
+        )
+        or re.search(
+            "숨을 참|이를 악물|입을 다물|소리를 삼|비명을 삼|참아낸|신음을 삼|침묵",
+            action,
+        )
+        or re.search(r"크아악|으윽|커헉|끄윽|으아악|큭, 아", r.recent)
+    ):
+        return
+    cries = (
+        ("커헉—!", "크흑…!")
+        if re.search("복부|숨이|가슴|피를", injury)
+        else ("으윽…!", "크아악—!!", "끄윽—!")
+    )
+    cry = cries[r.turns % len(cries)]
+    # 대사는 충격 직후, 기존 대답이나 반격보다 앞에 둔다.
+    if not hit["speech"]:
+        hit["speech"] = cry
+        if not take_order(hit["action"])[0]:
+            hit["action"] = "〔순서:행행대〕" + hit["action"]
+    else:
+        hit["speech"] = cry + "\n" + hit["speech"]
 
 
 def actor_script(e, r, out, clue=""):
@@ -341,4 +432,5 @@ def actor_script(e, r, out, clue=""):
                     else "검을 끌어올리는 팔이 한 박자 늦는다. 그 짧은 순간, 옆구리가 빈다."
                 )
                 main["action"] += "\n" + gap
+    accent_hit(e, r, parts, out)
     return [p for p in parts if p["action"].strip() or p["speech"].strip()]

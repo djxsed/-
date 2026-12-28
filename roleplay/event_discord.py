@@ -280,6 +280,59 @@ def openverse_photo(item, tag):
     }
 
 
+_OFF_TOPIC = re.compile(
+    r"\b(?:smokers?|smoking|cigarettes?|tobacco|vaping|vape|cigars?|selfie|hair|headphones|fashion|ladies|lady|models|faces|couple|marlboro|nicotine|ashtray|earphones|lipstick|lips|makeup)\b|흡연|담배|인물사진",
+    re.IGNORECASE,
+)
+_SUBJECTS = {
+    "번개": "lightning|thunderbolt",
+    "화염": "fire|flames?|embers?|sparks?|bonfire|blaze",
+    "연기": "smoke|fog|mist|dust|haze",
+    "물보라": "splash|spray|waves?|water",
+    "파편": "broken|shattered|shards?|debris|fragments?",
+    "폭발": "explosion|blast|fireball",
+    "방어": "shield|barrier|light",
+    "충돌": "sparks?|collision|impact",
+    "붕괴": "rubble|demolition|collapse|ruins?",
+    "회상": "bokeh",
+    "섬광": "light|flash|flare",
+    "학교": "school|campus|corridor",
+    "교실": "classroom",
+    "도시": "city|urban|street|skyline|cityscape",
+    "밤거리": "night|nightscape",
+    "폐허": "abandoned|ruins?|derelict",
+    "숲": "woods?|forest|trees?|woodland",
+    "연구소": "lab|laboratory",
+    "옥상": "roof|rooftop|skyline",
+    "해변": "beach|shore|coast",
+    "눈": "snow|snowy|winter",
+    "하늘": "sky|clouds?|cloudy",
+}
+
+
+def matches_subject(item, tag):
+    caption = " ".join(
+        [
+            str(item.get("title") or ""),
+            *(
+                str(t.get("name", ""))
+                for t in item.get("tags") or []
+                if isinstance(t, dict)
+            ),
+        ]
+    )
+    caption = re.sub(r"[_-]", " ", caption)
+    return (
+        not PEOPLE.search(caption)
+        and not _OFF_TOPIC.search(caption)
+        and bool(
+            re.search(
+                r"\b(?:" + _SUBJECTS.get(tag, "(?!)") + r")\b", caption, re.IGNORECASE
+            )
+        )
+    )
+
+
 async def search_photos(client, tag, query="", *, page=0):
     if tag not in PHOTOS:
         raise Notice("목록에서 사진 종류를 선택해 주세요.")
@@ -297,7 +350,9 @@ async def search_photos(client, tag, query="", *, page=0):
         raise Notice("사진 목록을 읽지 못했어요. 잠시 후 다시 시도해 주세요.")
     found = {}
     for item in data["results"]:
-        if row := openverse_photo(item, tag):
+        if (row := openverse_photo(item, tag)) and (
+            not page or matches_subject(item, tag)
+        ):
             found[row["url"]] = row
     # 관리실 카드는 네 장만, 자동 연출은 안전 필터를 통과한 한 페이지 전체를 보관한다.
     if page:
