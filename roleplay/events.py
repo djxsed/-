@@ -97,7 +97,7 @@ from .event_writing import (
 from .providers import FREE_MODEL, FREE_MODELS
 from .rates import MODELS
 
-SCENE_REV = "RP-R12"
+SCENE_REV = "RP-R13"
 log = logging.getLogger("academy")
 
 Model = Literal["무료", "하위", "중위", "상위", "최상위"]
@@ -302,7 +302,7 @@ SETTINGS = {
             (
                 "지문사진",
                 "scene_art",
-                "지문 사진 · 자동 / 없음 / 종류 / 승인 번호·주소",
+                "지문 사진 · 자동 / Pillow / 없음 / 종류 / 승인 번호·주소",
             ),
             ("선작성", "prewrite", "30초 전 선작성 · 켜기 / 끄기 (재작성 비용 주의)"),
         ],
@@ -784,7 +784,7 @@ class Events(Engine):
         try:
             async with asyncio.timeout(2):
                 await self.guard(i)
-                options = [(v, v) for v in ("자동", "없음", *PHOTOS)]
+                options = [(v, v) for v in ("자동", "Pillow", "없음", *PHOTOS)]
                 options.extend(
                     (f"{p['tag']} · #{k}", k)
                     for k, p in reversed(list(self.api.photos.items()))
@@ -792,7 +792,7 @@ class Events(Engine):
                 return [
                     ac.Choice(name=label, value=val)
                     for label, val in options
-                    if current in label
+                    if current.casefold() in label.casefold()
                 ][:25]
         except (Notice, TimeoutError, OSError):
             return []
@@ -1456,7 +1456,7 @@ class Events(Engine):
         묶음수="혼합 방식에서 마감 전 진행할 유효 댓글 수 · 기본 3개",
         대사줄="메시지 하나의 대사 줄 수 · 0은 자동, 초과분은 이어서 전송",
         행동줄="메시지 하나의 행동 줄 수 · 0은 자동, 초과분은 이어서 전송",
-        지문사진="자동, 없음, 종류 또는 승인한 사진 번호·HTTPS 주소 · 이미지 설정 간격 적용",
+        지문사진="자동, Pillow(직접 그린 효과만), 없음, 종류 또는 승인 사진 번호·주소 · 이미지 설정 간격 적용",
         선작성="시간·혼합에서 마감 30초 전 초안 작성 · 새 지문이 오면 재작성 비용이 추가될 수 있어요",
         지문분량="장면별 분량이나 서술 방식 · 예시 행동은 자세히, 대사는 짧게",
         출력토큰="모델에 요청할 한 턴의 최대 토큰 수 · 생략하면 기본값, 유료 모델은 비용 주의",
@@ -1649,7 +1649,7 @@ class Events(Engine):
             batch_size=묶음수,
             speech_lines=line_limit(대사줄),
             action_lines=line_limit(행동줄),
-            scene_art=picture_option(지문사진, self.api.photos),
+            scene_art=picture_option(지문사진, self.api.photos, event=True),
             style_mode=layout_mode(fields.get("지문양식", "기본")),
             indent=indent_size(fields.get("들여쓰기", 1)),
             prewrite=선작성,
@@ -1877,7 +1877,7 @@ class Events(Engine):
             )
         ):
             raise Notice(
-                "이벤트 파일 버전이 달라요. RP-R12 패치 파일을 같은 배포에 적용해 주세요."
+                "이벤트 파일 버전이 달라요. RP-R13 패치 파일을 같은 배포에 적용해 주세요."
             )
 
         async with self.edit_claim(번호) as (e, save):
@@ -1932,7 +1932,7 @@ class Events(Engine):
         묶음수="혼합 방식에서 마감 전 진행할 유효 댓글 수 · 기본 3개",
         대사줄="메시지 하나의 대사 줄 수 · 0은 자동, 초과분은 이어서 전송",
         행동줄="메시지 하나의 행동 줄 수 · 0은 자동, 초과분은 이어서 전송",
-        지문사진="자동, 없음, 종류 또는 승인한 사진 번호·HTTPS 주소 · 이미지 설정 간격 적용",
+        지문사진="자동, Pillow(직접 그린 효과만), 없음, 종류 또는 승인 사진 번호·주소 · 이미지 설정 간격 적용",
         선작성="시간·혼합에서 마감 30초 전 초안 작성 · 새 지문이 오면 재작성 비용이 추가될 수 있어요",
         지문분량="지문 분량이나 서술 방식 · - 입력 시 초기화",
         지문양식="기본 극본체, 장면에 맞춰 자동 또는 지문분량에 적은 직접 양식",
@@ -2203,7 +2203,9 @@ class Events(Engine):
             if "들여쓰기" in opts:
                 e.indent = indent_size(opts["들여쓰기"])
             if "지문사진" in opts:
-                e.scene_art = picture_option(opts["지문사진"], self.api.photos)
+                e.scene_art = picture_option(
+                    opts["지문사진"], self.api.photos, event=True
+                )
             if "선작성" in opts:
                 e.prewrite = switch(opts["선작성"])
             if "모집인원" in opts:
@@ -2823,7 +2825,7 @@ class Events(Engine):
             "기존 이벤트는 /이벤트 업데이트에서 번호를 선택해요. 진행·정지 중에는 **항목 편집**에서 긴 원문과 인물 설정을 고쳐요. **표현 양식**에서 기본·자동·직접, 들여쓰기와 출력 토큰을 바꿔요. 직접 양식은 지문 설정의 문체와 분량 칸에 적어요. 시간·지문·혼합 중 선택. 0초는 지문 도착 시 진행, 줄 수 0은 자동이에요. 마감 전 댓글이 바뀌면 선작성 비용이 추가될 수 있어요.\n"
             "게시된 주연 지문은 관리자가 메시지 링크를 복사해 /이벤트 지문수정 → 원문 편집으로 고쳐요.\n"
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
-            "**자동화**  `/이미지 설정`에서 장면 사진 범위와 간격을 정해요. 지문사진에 자동·없음·종류·승인 번호·등록 주소를 쓸 수 있어요. `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
+            "**자동화**  `/이미지 설정`에서 장면 사진 범위와 간격을 정해요. 지문사진에 자동·Pillow·없음·종류·승인 번호·등록 주소를 쓸 수 있어요. Pillow는 검색 없이 매 지정 턴에 효과나 분위기 컷만 그려요. `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "
             "참여자는 `/역극조회`로 게시된 기록을 검색해요. `/이벤트 삭제`는 종료 건을 휴지통에 넣어요. /운영 공고수정으로 기존 공고를 갱신해요.",
             ephemeral=True,

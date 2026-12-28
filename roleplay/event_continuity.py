@@ -8,7 +8,7 @@ from .event_acting import can_speak
 from .event_performance import _key
 from .event_style import DISABLED, MARKER, action_only, sound_only, take_order
 
-SCENE_REV = "RP-R12"
+SCENE_REV = "RP-R13"
 
 # 관찰한 대상에게 붙은 수식어를 제외하고 주연 본인의 동작만 상태로 환산한다.
 _OTHER_KNEE = re.compile(
@@ -89,6 +89,31 @@ def _reduce(state, body):
             )
         if _released(s):
             state.pop("무기", None)
+        # 크기를 바꾼 뒤 매 턴 설정상의 원래 길이로 되돌아가지 않도록 한다.
+        if not _UNCERTAIN.search(s) and re.search(
+            r"(?:검|칼|도끼|무기|창)(?:날|신|의|을|이|에|과|끝|자루|\s)", s
+        ):
+            change = re.search(
+                r"(?:크기|사이즈|길이|검신|칼날|검날|검을|칼을).{0,20}(줄[여이인]|축소|작아|키[워운우]|늘[여린리]|확대|커[진지])",
+                s,
+            )
+            if change:
+                size = re.search(
+                    r"\d+(?:\.\d+)?\s*(?:m|미터|cm|센티미터)(?=로|까지|가량으로| 정도로)",
+                    s,
+                )
+                state["무기 크기"] = (
+                    size[0]
+                    if size
+                    else "축소됨"
+                    if change[1].startswith(("줄", "축소", "작"))
+                    else "확대됨"
+                ) + ". 다시 조절하기 전까지 유지"
+            elif re.search(
+                r"(?:원래|본래|원상).{0,12}(?:길이|크기|사이즈|모습).{0,12}(?:되돌|돌아|복원|회복)",
+                s,
+            ):
+                state.pop("무기 크기", None)
         if _PATH.search(s) and not re.search(
             "열리지 않|열리지 못|열려 있지 않|뚫리지 않|막으려|막으려고|열려면|열리면|열렸다면",
             s,
@@ -223,6 +248,20 @@ def frame(e, r, lines, names, states, speakers):
             ]
             if addressed:
                 part["직접_호명"] = addressed[:4]
+                if not set(addressed).intersection(e.cast):
+                    part["대화_상대"] = "참가자 사이의 호명. 주연이 대신 답하지 않는다."
+            elif any(
+                n
+                and n != who
+                and re.search(
+                    re.escape(n) + r"(?:에게|한테|[을를] 보며|의 옆모습을 바라보며)",
+                    action_only(text),
+                )
+                for n in speakers
+            ) and not any(n in text for n in names):
+                part["대화_상대"] = (
+                    "동료에게 한 말인지 확인. 주연에게 한 질문으로 단정하지 않는다."
+                )
             part["대사_줄"] = spoken
             part["발화"] = "이 참가자의 인용·발화"
         elif _SIGHT.search(text) or _SOUND_CLUE.search(text):

@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import re
 
-from .event_performance import distinct_scene
+from .event_performance import distinct_scene, techniques, used_skills
 from .event_scene import available_now, performance_profiles, safe_fragment
-from .event_style import DISABLED, MARKER, PAUSE, has_sound, sound_only, take_order
+from .event_style import (
+    DISABLED,
+    MARKER,
+    PAUSE,
+    has_sound,
+    sound_only,
+    split_heading,
+    take_order,
+)
 
-SCENE_REV = "RP-R12"
+SCENE_REV = "RP-R13"
 
 ACTOR_RULE = """중심 인물의 입으로 말하고 그 몸으로 움직여라. 한 턴을 관찰자 시점으로 요약하지 않는다.
 지금 상대가 내게 말을 걸었으면 speech에 자기 입장을 쓴다. 말 없이 공격했다면 그 순간 주연이 직접 내뱉을 말을 쓴다. 일상에서는 취향과 이해관계가 묻어나는 짧은 이야기를 건넨다. action에는 그 말과 어긋나거나 그것을 증명하는 구체적인 행동을 쓴다. 통증은 '경련이 심해진다'를 반복하는 대신 쥐던 것을 떨어뜨리거나 싸우는 손을 바꾸는 등 다음 수를 바꾼다.
 말투는 최신 설정이 먼저다. 극도로 냉정하거나 과묵하다는 설정이 없으면 감정을 논평으로 정리하지 마라. 허세를 부리다 말이 꼬이거나, 아파서 욕을 삼키거나, 기뻐 자기 말에 웃는 등 상대의 구체적 한 수에 목소리와 다음 선택이 함께 달라져야 한다. 신념이나 세계관을 매번 설교하지 않는다.
 격한 순간엔 행동에 물체가 내는 소리, speech에 피격의 신음·튀어나온 외침을 구별해 쓴다. 비명은 맞은 순간에, 기술명은 발동 순간에 놓는다. 같은 효과음과 감탄사를 연속으로 복제하지 않는다.
-기본 양식에서는 평상시 제목 없이 대화한다. 결정적인 외침·기술 선언 한 줄만 # 또는 ## 로 강조할 수 있다. 소리가 나는 행동에는 〔효과음: 짧은 의성어〕를 독립 행으로 넣는다. 상황 보고와 화자별 요약을 앞뒤에 붙이지 않는다.
+기본 양식에서는 평상시 제목 없이 대화한다. 기술 선언과 외침을 분리하고 절정에서는 효과음과 결정적 대사를 각각 강조한다. 소리가 나는 행동에는 〔효과음: 짧은 의성어〕를 독립 행으로 넣는다. 상황 보고와 화자별 요약을 앞뒤에 붙이지 않는다.
 상대의 마지막 동작이 실패하거나 중단되면 그게 내 다음 판단을 어떻게 바꿨는지 쓴다. 남의 부상·자세를 내 것으로 옮기지 않는다. 설정 속 예문은 말투만 참고한다.
 싸움·변신·도주·고백의 박자를 똑같이 맞추지 않는다. 참가자가 시도한 것만 받아 주고, 그 사람의 다음 대사·피해·행동을 창작하지 않는다."""
 
@@ -114,8 +122,12 @@ def _spoken_lines(action, speech):
         row = row.strip()
         if not row:
             continue
-        content = row.removeprefix("-# ").strip()
-        if _QUOTES.fullmatch(content) and not sound_only(content):
+        content = re.sub(r"^-#\s*", "", row).strip()
+        _, unmarked = split_heading(content)
+        fragment = re.fullmatch(
+            r'(?:[*_~]*["“「][^"”」]+|[^"“「]+["”」][*_~]*)', unmarked
+        )
+        if (_QUOTES.fullmatch(content) or fragment) and not sound_only(content):
             if content.strip('“”"*_ ') not in speech:
                 words.append(content)
                 timing.append("대")
@@ -170,8 +182,8 @@ def _reaction(info, body, prev, turns, combat):
     polite = re.search(r"존댓말|존대|경어|합니다체", info) and not re.search(
         r"존대.{0,7}(?:않|금지)|반말", info
     )
-    wild = re.search(r"광기|광적|쾌락|호전|열혈|흥분", info)
-    cold = _STOIC.search(info)
+    wild = expressive(info)
+    cold = _STOIC.search(_cadence(info))
     # 실제로 지정한 상황별 발화가 있으면 그 한 줄을 우선한다. 일반 예시나 비공개 원고를 복사하지 않는다.
     if combat:
         trigger = r"(?:피격|부상)" if _INJURY.search(body) else r"(?:방어|전투)"
@@ -274,6 +286,185 @@ _STOIC = re.compile(
 )
 
 
+def announce_setting(e, name):
+    """비공개 원고는 참/거짓 판단에만 쓴다. 선언할 문자열은 공개 프로필에서만 찾는다."""
+    for source in (
+        e.cast.get(name, {}).get("info", ""),
+        e.writing,
+        e.extra,
+        e.plot,
+        e.world,
+    ):
+        for row in re.split(r"[.!?。\n;；]", source):
+            if not re.search(
+                r"(?:기술|스킬|필살기)(?:\s*(?:명|이름)|.{0,18}(?:외[치친쳐]|호명|선언|말[하한해]))",
+                row,
+            ):
+                continue
+            if (
+                any(other != name and other in row for other in e.cast)
+                and name not in row
+            ):
+                continue
+            if re.search(
+                r"금지|생략|무언|비공개|말하지|외치지|말하면 안|없이|하지 않|필요 없|말하지 않|발언 불가|언급하지|말하지 말|말하지마",
+                row,
+            ):
+                return False
+            if re.search(
+                r"외[치친쳐]|호명|영창|선언|발화|말[하한해]|발음|읊|대사|소리|부른|부르|필수",
+                row,
+            ):
+                return True
+    return None
+
+
+def announce_skills(e, parts, profiles):
+    custom = e.style_mode == "직접"
+    for name, info in profiles.items():
+        rule = announce_setting(e, name)
+        if rule is False or (custom and not rule):
+            continue
+        own = [p for p in parts if p["name"] == name]
+        spoken = "\n".join(x["speech"] for x in own)
+        if not can_speak(e, name, "\n".join(x["action"] for x in own)):
+            continue
+        for part in own:
+            action = part["action"]
+            if not can_speak(e, name, action) or re.search(
+                r"무언|소리 없이|침묵|영창 없이|무영창|입을 다문", action
+            ):
+                continue
+            for skill in used_skills(action, info, part.get("kind", "")):
+                if skill in spoken:
+                    continue
+                # 발동 이전의 서술이 길어도 선언은 발동 바로 앞에 붙인다.
+                _, body = take_order(part["action"])
+                row = next(
+                    (
+                        line
+                        for line in body.splitlines()
+                        if skill in line and not line.startswith("〔")
+                    ),
+                    "",
+                )
+                call = ("" if custom else "## ") + skill + "!"
+                if not custom and row and "\n" in body and body.index(row) > 0:
+                    # 동일한 행동 문자열 안에서도 발동 지점에만 별도 대사를 끼운다.
+                    part["action"] = part["action"].replace(
+                        row, '## "' + skill + '!"\n' + row, 1
+                    )
+                else:
+                    part["speech"] = "\n".join(filter(None, [part["speech"], call]))
+                    part["action"] = "〔순서:대행〕" + body
+                spoken += "\n" + call
+
+
+def _cadence(info):
+    return re.sub(
+        r"(?:냉정|냉철|차분)(?:함|감|한 성격)?(?:을|를|은|이)?\s*(?:잃|놓|아니|하지 않|하지 못|하지도 않|과는 거리가|깨)",
+        "",
+        info,
+    )
+
+
+def expressive(info):
+    # 냉철 5 같은 수치와 말투 지시를 혼동하지 않는다.
+    info = _cadence(info)
+    info = re.sub(
+        r"(?:흥분|격정|감정적|격앙|폭소|광기|호전적)(?:을|이|이지|하[지진]|을 보이지)?\s*(?:않|없|아니|안 함)",
+        "",
+        info,
+    )
+    return bool(
+        re.search(
+            r"광기|광적|쾌락|호전|열혈|흥분|격정|다혈질|감정적|격앙|폭소|호쾌|조증|잔혹을 즐|미쳐",
+            info,
+        )
+        and not _STOIC.search(info)
+    )
+
+
+def accent_pages(e, r, out, messages, profiles):
+    """턴 전체에서 큰 글씨 후보를 고른다. 페이지 개수와 무관하게 한 번만 편집한다."""
+    if e.style_mode == "직접":
+        return
+    off = re.search(
+        r"(?:큰\s*글(?:씨|자)|제목|헤더|마크다운|#).{0,12}(?:쓰지|금지|생략|사용하지|없이)",
+        e.writing,
+    )
+    action = "\n".join(p["action"] for p in out["roles"])
+    voice = "\n".join(p["speech"] for p in out["roles"])
+    emotional = bool(re.search(r"[!！]{2,}|하하|흐흐|푸핫|으아|오열|절규", voice))
+    active = bool(
+        emotional
+        or out.get("combat_actor")
+        or out.get("peak")
+        or re.search(
+            "발동|시전|휘둘|휘두|폭발|변신|격돌|충돌|돌진|발사|내지[르른]|내리[친찍]|절규|포효|고함|오열|폭소|웃음을 터뜨|외치며|기습|무너[진지져]",
+            action,
+        )
+    )
+    if not active and not off:
+        return
+    peak = active and (
+        out.get("peak")
+        or out.get("pace") == "대형"
+        or (
+            r.turns >= 6
+            and (out.get("combat_actor") or emotional or _DRAMA.search(action))
+        )
+        or re.search(r"최후|필살|각성|해방|폭주|위력\s*[6-9]|일제히|결정타", action)
+    )
+    limit = 0 if off else 3 if peak else 1
+    candidates = []
+    pages = []
+    for page, (name, text) in enumerate(messages):
+        rows = text.splitlines()
+        pages.append(rows)
+        if not name:
+            continue
+        skills = techniques(profiles.get(name, ""))
+        for i, row in enumerate(rows):
+            title, text = split_heading(row)
+            if not text or title in ("-#", ">"):
+                continue
+            said = text.strip('*~_"“”「」　 ')
+            sound = sound_only(text)
+            if not sound and not re.search('["“「]', text):
+                continue
+            if title.startswith("#") and (off or title != "###"):
+                rows[i] = "\u3000" * e.indent + text
+            if off or len(said) > 96 or not said:
+                continue
+            call = any(k in said for k in skills)
+            weight = (12 if call else 0) + (4 if title in ("#", "##") else 0)
+            weight += (
+                3
+                if re.search(r"[!！]{2,}|하하|으아|흐아|죽어|덤벼|비켜|끝이다", said)
+                else 1
+                if "!" in said
+                else 0
+            )
+            if sound:
+                if not peak:
+                    continue
+                weight = 2
+            elif _STOIC.search(_cadence(profiles.get(name, ""))) and not (
+                call or weight
+            ):
+                continue
+            if weight or (peak and title != "###"):
+                candidates.append((weight, page, i, title, text))
+    for rank, (_, page, i, title, text) in enumerate(
+        sorted(candidates, reverse=True)[:limit]
+    ):
+        mark = "#" if (peak and rank == 0) or title == "#" else "##"
+        pages[page][i] = mark + " " + "\u3000" * e.indent + text
+    for pair, rows in zip(messages, pages):
+        pair[1] = "\n".join(rows)
+
+
 def accent_hit(e, r, parts, out):
     """실제 피격이 명시된 경우만. 기존 발화와 개인 양식을 우선한다."""
     name = out.get("combat_actor")
@@ -318,7 +509,7 @@ def accent_hit(e, r, parts, out):
         hit["action"] = "〔효과음: " + sound + "〕\n" + impact
     if (
         not can_speak(e, name, action)
-        or _STOIC.search(e.writing + "\n" + e.cast[name].get("info", ""))
+        or _STOIC.search(_cadence(e.writing + "\n" + e.cast[name].get("info", "")))
         or _VOCAL.search(voice + "\n" + action)
         or re.search(
             r"하하|아하|큭|크윽|으악|흐읍|으아|하앗|윽|커헉|크흑|끄악|으윽|끅|끄윽|아악",
@@ -406,6 +597,7 @@ def actor_script(e, r, out, clue=""):
             main["action"] += f"\n**[{name}]** {take_order(body)[1]}"
     if clue and not any(clue in p["action"] + p["speech"] for p in parts):
         parts[-1]["action"] += "\n**단서** · " + clue
+    announce_skills(e, parts, performance_profiles(e.cast, {p["name"] for p in parts}))
     if e.style_mode != "직접" and not any(_has_voice(p["speech"]) for p in parts):
         body = "\n".join(p["action"] for p in parts if p["name"] == focus)
         battle = bool(

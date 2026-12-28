@@ -22,7 +22,7 @@ from ai import Notice, digest
 from .event_ai import EFFECTS, PHOTOS, enum, image_url
 from .event_discord import scene_embed, search_photos
 from .event_store import now
-from .scene_fx import action_text, render, strongest
+from .scene_fx import action_text, render, scene_effect, strongest
 
 log = logging.getLogger("academy")
 API = "https://api.openverse.org/v1/"
@@ -199,8 +199,16 @@ class Openverse:
             ) from None
 
 
-def picture_option(value, photos):
+def picture_option(value, photos, *, event=False):
     value = str(value).strip()
+    if event and value.casefold().replace(" ", "") in (
+        "pillow",
+        "pillow만",
+        "필로우",
+        "효과만",
+        "이펙트만",
+    ):
+        return "Pillow"
     if value in ("자동", "없음", *PHOTOS):
         return value
     key = value.removeprefix("#")
@@ -212,7 +220,8 @@ def picture_option(value, photos):
             if row["url"] == url:
                 return str(key)
     raise Notice(
-        "자동, 없음, 사진 종류 또는 승인된 사진 번호·주소를 입력하세요. 새 사진은 관리실에서 사진검색과 사진관리로 등록해 주세요."
+        ("자동, Pillow, " if event else "자동, ")
+        + "없음, 사진 종류 또는 승인된 사진 번호·주소를 입력하세요. 새 사진은 관리실에서 사진검색과 사진관리로 등록해 주세요."
     )
 
 
@@ -378,7 +387,9 @@ class Pictures:
         if e.scene_art in PHOTOS:
             return [e.scene_art]
         body = "\n".join(
-            action_text(text, name) for name, text in pending["messages"] if name
+            action_text(text, name)
+            for name, text in pending["messages"]
+            if name or not text.startswith("## ")
         )
         choices = scene_tags(body, pending.get("picture"))
         if strike := strongest(pending["messages"]):
@@ -402,8 +413,10 @@ class Pictures:
         )
         arrival = bool(
             re.search(
-                r"도착|들어서|들어선|도시로|진입|발을 들|문을 열고|옮겨[왔온]", body
+                r"도착|들어서|들어선|도시로|진입|발을 들|문을 열고|옮겨[왔온]|에 나타[나난]",
+                body,
             )
+            or body.strip() == r.place
         )
         if not choices and not (same_place or (r.turns and not arrival)):
             choices += [
@@ -426,9 +439,6 @@ class Pictures:
         if any(tag in EFFECTS for tag in choices):
             choices = [tag for tag in choices if tag in EFFECTS]
         tags = list(dict.fromkeys(x for x in choices if x in PHOTOS))
-        if self.cfg["mode"] == "자동검색":
-            self.pool(e, tags)
-            return self.ranked(tags, getattr(e, "image_history", ()))
         return tags
 
     def message_index(self, e, r, pending):
@@ -437,7 +447,7 @@ class Pictures:
         fallback = next((j for j, (speaker, _) in enumerate(messages) if speaker), 0)
         if not self.due("이벤트", r.turns + 1) or e.scene_art == "없음":
             return fallback
-        if e.scene_art == "자동" and (strike := strongest(messages)):
+        if strike := self.event_effect(e, pending):
             return strike.index
         if e.scene_art.isdecimal():
             tags = [self.events.api.photos.get(e.scene_art, {}).get("tag")]
@@ -623,13 +633,29 @@ class Pictures:
             log.info("지정 사진 생략 · %s", type(exc).__name__)
         return {}
 
-    async def effect(self, ch, strike, seed, history=None):
+    def event_effect(self, e, pending):
+        messages = pending["messages"]
+        # 장면 선택과 실제 첨부가 같은 컷을 사용한다. 지정한 등록 번호와 끄기는 우선한다.
+        if e.scene_art == "Pillow":
+            return scene_effect(messages, ambient=True)
+        if self.cfg["mode"] == "자동검색":
+            if e.scene_art == "자동":
+                return scene_effect(
+                    messages, ambient=bool(pending.get("combat_visual"))
+                )
+            if e.scene_art in EFFECTS or e.scene_art == "눈":
+                return scene_effect(messages, forced=e.scene_art)
+        return None
+
+    async def effect(self, ch, strike, seed, history=None, *, local=False):
         """로컬 효과는 외부 검색 할당량과 무관하며 별도 Discord 메시지를 만들지 않는다."""
-        if self.cfg["mode"] != "자동검색":
+        if self.cfg["mode"] != "자동검색" and not local:
             return {}
         try:
             if not ch.permissions_for(ch.guild.me).attach_files:
-                self.last_failure = "전투 효과는 파일 첨부 권한이 필요해요. 같은 분류의 등록 사진만 확인해요."
+                self.last_failure = (
+                    "효과를 표시하려면 해당 포럼의 파일 첨부 권한이 필요해요."
+                )
                 return {}
             data = await asyncio.to_thread(render, strike, seed)
             limit = getattr(ch.guild, "filesize_limit", None)
@@ -653,7 +679,7 @@ class Pictures:
             return {}
         if e.scene_art.isdecimal():
             return await self.selected(ch, e.scene_art)
-        strike = strongest(pending["messages"]) if e.scene_art == "자동" else None
+        strike = self.event_effect(e, pending)
         if strike:
             seed = digest(
                 "fx",
@@ -664,15 +690,23 @@ class Pictures:
                 pending["messages"][strike.index][1],
             )
             if effect := await self.effect(
-                ch, strike, seed, getattr(e, "image_history", None)
+                ch,
+                strike,
+                seed,
+                getattr(e, "image_history", None),
+                local=e.scene_art == "Pillow",
             ):
                 return effect
-        choices = self.event_tags(e, r, pending)
+        if e.scene_art == "Pillow":
+            self.last = (
+                self.last_failure if strike else "효과를 붙일 배역 지문이 없어요."
+            )
+            return {}
+        # 미검수 검색 결과와 구버전의 자동 검색 캐시는 이벤트 본문에 사용하지 않는다.
+        choices = [strike.kind] if strike else self.event_tags(e, r, pending)
         if not choices:
             self.last = "장면 전환이나 효과가 없어 이번 사진은 생략했어요."
             return {}
-        if e.scene_art in PHOTOS:
-            self.pool(e, choices)
         selection = []
         art = await self.pick(
             ch,
@@ -681,9 +715,8 @@ class Pictures:
             r.turns + 1,
             history=getattr(e, "image_history", None),
             selection=selection,
-            registered_only=bool(strike),
+            registered_only=True,
         )
-        self.pool(e, choices, save=True)
         if not art:
             log.info(
                 "이벤트 #%s · %s턴 · 사진 생략 · %s",
@@ -881,8 +914,8 @@ class Pictures:
             f"**{cfg['scope']}** · 장면별 {cfg['every']}번째 AI 답변마다 사진 선택 가능\n"
             f"**서버 자동 검색** 오늘 {used}/{cfg['daily']}회 · 최소 {cfg['gap']}분 간격 · 한국 자정 초기화\n"
             f"**Openverse** {'키 입력됨 · /이미지 진단으로 확인' if self.provider.configured else '키 미설정'}\n"
-            "자동검색에서 지문 사진을 자동으로 두면 전투 효과를 직접 그려요. 파일 첨부 권한이 필요하고 외부 검색 횟수는 쓰지 않아요.\n"
-            "자동검색은 운영진 검수 전 사진도 공개돼요. 초안 후보는 /이벤트 설정의 자동사진에서 따로 켜며 같은 예산을 써요.\n"
+            "이벤트 자동은 직접 그린 효과와 승인 사진만 사용해요. 승인만 설정에선 승인 사진만 써요. 지문사진 Pillow는 두 방식 모두 직접 그린 컷만 써요. 파일 첨부 권한이 필요해요.\n"
+            "일반 역극 자동검색은 미검수 사진도 공개돼요. 초안 후보는 /이벤트 설정의 자동사진에서 따로 켜며 같은 예산을 써요.\n"
             "수동 검색은 서버 예산에서 제외돼요. 모집·장소 개설용 승인 사진은 기존대로 유지돼요."
             + ("\n최근 장면 검색 · " + self.last if self.last else "")
             + (
@@ -893,7 +926,7 @@ class Pictures:
         )
 
     @ac.describe(
-        방식="승인만은 등록 사진만 · 자동검색은 미검수 결과도 채널에 게시 · 끄기는 진행 지문 사진 끄기",
+        방식="이벤트 자동검색은 로컬 효과와 승인 사진 · 일반 역극은 미검수 검색 포함 · 끄기는 지문 사진 끄기",
         범위="사진을 넣을 역극 선택",
         턴간격="장소마다 AI 답변을 몇 번 보낸 뒤 사진을 선택할지 · 기본 1",
         대기분="서버 전체 자동 검색 사이 최소 분 · 0이면 대기 생략",

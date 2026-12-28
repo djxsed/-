@@ -5,7 +5,15 @@ from __future__ import annotations
 import re
 from difflib import SequenceMatcher
 
-from .event_style import COUNTER, MARKER, QUOTED, STAT, is_attack, take_order
+from .event_style import (
+    COUNTER,
+    MARKER,
+    QUOTED,
+    STAT,
+    is_attack,
+    real_counter,
+    take_order,
+)
 
 _CONDITION = re.compile(
     r"팔이 처|약점|가드가 무너|상처|출혈|피가|피를|핏물|멍이|부상|다친|다쳤|금이|균열|부러|깨졌|파손|손상|"
@@ -314,17 +322,17 @@ _BADGE = re.compile(
 )
 _KIND = re.compile(r"^(공격|방어|반격|회피|피격|기술)")
 _HIT = re.compile(
-    r"직격|강타|적중|얻어맞|피격|충격에|꽂혔|타격에|가드가 무너|금이 간|금이 갔|상처가 벌"
+    r"(?:등|턱|복부|허리|어깨|옆구리)[을를]?\s*때리자|직격|강타|적중|얻어맞|피격|충격에|꽂혔|타격에|가드가 무너|금이 간|금이 갔|상처가 벌"
 )
 # 검기·상처·자세는 상태일 수 있다. 실제 발동이나 교전 동작에 한해 수치를 표시한다.
 _CONTACT = re.compile(
     r"참격|검격|일격|화살|탄환|폭발|발차기|주먹|칼날|공격|검기|타격|돌진|충격파|펀치|강타|직격|피격|(?:적|상대)의?\s*(?:검|칼|창)|방패로"
 )
 _GUARD = re.compile(
-    r"막아[내낸]|받아[내낸]|쳐낸|튕겨[내낸]|방어(?:한|하)|가드[를을]?\s*세|막(?:는|고|았|는다)|흘려[내낸]|피(?:해|한|하)"
+    r"막아[내낸]|받아[내낸]|쳐낸|튕겨[내낸]|방어(?:한|하)|가드[를을]?\s*세|막(?:는|고|았|는다)|흘려[내낸]|피(?:해(?![를가의는]|량)|한|하)"
 )
 _SKILL_USE = re.compile(
-    r"발동(?:한|하|시|된|되)|시전(?:한|하|된|되)|해방(?:한|하|시)|소환(?:한|하)|변신(?:한|하)|전개한다|내뿜는다|폭발시[키킨]"
+    r"발동(?:한|하|해|시|된|되)|시전(?:한|하|해|된|되)|해방(?:한|하|해|시)|소환(?:한|하|해)|변신(?:한|하|해)|전개(?:한|하|해)|내뿜는다|폭발시[키킨]"
 )
 _STRIKE = re.compile(
     r"베어|휘둘러|후려[친치]|쓸어\s*찬|내려[친치찍]|공격을\s*날|찔러|내지른|쏘아|던져|내던진|찌른|쏜다|휘두[르른]|뻗어\s*친"
@@ -337,6 +345,11 @@ _PASSIVE = re.compile(
 def scene_kind(description, combat=False):
     """한 페이지 안의 행동만 판정한다. 한 전투 턴에도 대화 페이지가 있을 수 있다."""
     for clause in reversed(re.split(r"[.!?。！？\n]", description)):
+        if re.search(
+            r"(?:옆차기|발차기|펀치|일격|주먹|공격|참격)[이가].{0,24}(?:때리[자며]|강타[하했]|적중|파고들자|내리꽂히|꽂[히힌혔])",
+            clause,
+        ) and re.search(r"밀려|휘청|꺾|쓰러|날아가|접힌|충격|피를", clause):
+            return "피격"
         if _PASSIVE.search(clause):
             continue
         if COUNTER.search(clause):
@@ -358,11 +371,121 @@ _SKILL = re.compile(
 )
 
 
+_BAD_SKILL = re.compile(
+    r"^(?:기본(?:기| 공격)?|일반(?: 공격)?|공격|반격|회피|방어|피격|기술명?|스킬명?|스탯|능력|필살기|주력기|위력|힘|속도|이동속도|최대|전투|체력|평타|평상시|평소|효과|사용|설명|없음|미정|미상|불명|\d+)$"
+)
+_SKILL_LABEL = re.compile(
+    r"^(?:(?:\d+|[①-⑳])[.、)번:\s-]+)?(?:필살기|주력기|기술(?:명| 이름)?|스킬(?:명| 이름)?|능력)\s*\d*\s*[:：·-]\s*"
+)
+_SKILL_NAME = re.compile(
+    r"[가-힣A-Za-z0-9一-龥ぁ-ヿ][가-힣A-Za-z0-9一-龥ぁ-ヿ ·_-]{0,31}"
+)
+
+
+def _skill_rows(info):
+    # TXT는 한 인물의 설명을 한 줄에 쓴다. 기술 목록 앞의 성격·스탯은 이름에서 제외한다.
+    text = info.replace("**", "")
+    text = re.sub(
+        r"(?<=[\s,，/·])(?=(?:필살기|주력기|기술(?:명| 이름)?|스킬(?:명| 이름)?|능력)\s*\d*\s*[:：])",
+        "\n",
+        text,
+    )
+    for raw in re.split(r"[\n;；,，]|(?<=[)）\]】])\s*/\s*", text):
+        line = re.sub(r"^(?:\d+|[①-⑳])[.、)번:\s-]+", "", raw.strip(" *-\t"))
+        if line:
+            yield line
+
+
+def techniques(info):
+    """프로필에 명시된 이름만 후보로 쓴다. 수치가 없는 기술도 호명할 수 있다."""
+    found = dict.fromkeys(skill_powers(info))
+    for group in re.finditer(
+        r"(?:기술|스킬|필살기)(?:명| 목록)?\s*[:：]\s*((?:\[[^]\n]{1,32}\]\s*[,，/·]?\s*)+)",
+        info,
+    ):
+        for name in re.findall(r"\[([^]\n]+)\]", group[1]):
+            if not STAT.search(name):
+                found[name.strip()] = None
+    for line in _skill_rows(info):
+        label = _SKILL_LABEL.match(line)
+        if label:
+            line = line[label.end() :]
+        wrapped = re.match(r"[\[【「《〈](.{1,32}?)[\]】」》〉]", line)
+        if wrapped and (label or re.search("위력|발동|쿨타임|재사용", line)):
+            found[wrapped[1].strip()] = None
+        elif label:
+            name = re.split(
+                r"[:：·,，(（\[【]|\s+-\s+|\s+(?:위력|쿨타임|재사용)", line, 1
+            )[0]
+            found[name.strip(' "*“”「」.')] = None
+    return [
+        k
+        for k in found
+        if _SKILL_NAME.fullmatch(k)
+        and not _BAD_SKILL.fullmatch(k)
+        and not re.search(
+            r"기술명|스킬명|말한다|한다$|할 때|외[친치]|금지|불가|말하|사용 시", k
+        )
+    ]
+
+
+def used_skills(action, info, kind=""):
+    """적이 날린 기술, 준비와 실패, 전투 수치만 있는 행은 선언하지 않는다."""
+    if kind == "피격":
+        return []
+    used = []
+    known = sorted(techniques(info), key=len, reverse=True)
+    if not known:
+        return []
+    for sentence in re.split(r"[.!?。\n]", QUOTED.sub("", action)):
+        if re.search(
+            r"준비|회상|직전|지 않|지 못|하려다|실패|불발|중단|해제|금지|봉인|취소|재사용|떠올|상대의|적의|맞아|얻어맞|피격",
+            sentence,
+        ):
+            continue
+        if not (
+            real_counter(sentence)
+            or _SKILL_USE.search(sentence)
+            or re.search(
+                r"사용[하한해]|펼[쳐친]|두른다|일으[키킨]|시동|불러[낸내]|전개[한하]",
+                sentence,
+            )
+        ):
+            continue
+        for skill in known:
+            if skill in sentence and not any(skill in k for k in used):
+                if not re.search(
+                    re.escape(skill) + r"(?:에|의|[을를]\s*(?:막|피|받|쳐내|견디))",
+                    sentence,
+                ):
+                    used.append(skill)
+    # 일부 모델은 동작에 이어지는 수치 표지에만 기술명을 적는다.
+    if not used and real_counter(action):
+        for marker in MARKER.finditer(action):
+            if marker[1] in ("반격", "공격"):
+                tokens = re.split(r"\s*[·,|:：]\s*", marker[2].strip())
+                declared = next((s for s in known if s in tokens), "")
+                if declared and not re.search(
+                    re.escape(declared)
+                    + r".{0,10}(?:실패|불발|봉인|금지|준비|취소|못|않)",
+                    action,
+                ):
+                    used.append(declared)
+    return used
+
+
 def skill_powers(info):
     result = {}
-    for row in re.split(r"[\n;；]|(?<=\d)[,，]\s*", info):
-        match = _SKILL.match(row.strip("* "))
-        if match and not STAT.search(match["name"]):
+    for row in _skill_rows(info):
+        line = _SKILL_LABEL.sub("", row).strip(' "“”')
+        line = re.sub(r'^[“"「《](.+?)[”"」》]', r"\1", line)
+        line = re.sub(r"\s*[\[【(（]\s*(?=위력)", " · ", line)
+        match = _SKILL.match(line)
+        if (
+            match
+            and not STAT.search(match["name"])
+            and _SKILL_NAME.fullmatch(match["name"].strip())
+        ):
             result[match["name"].strip("* ")] = match["power"]
     return result
 
@@ -413,6 +536,12 @@ def battle_page(body, info, kind="", combat=False, indent=1):
             kind = label[1]
     if kind == "대화" or not base.strip():
         return base.rstrip()
+    if (
+        kind in ("공격", "반격")
+        and not real_counter(description)
+        and not _SKILL_USE.search(description)
+    ):
+        return base.rstrip()
     if kind == "방어" and _HIT.search(description):
         kind = "피격"
     known = {}
@@ -426,7 +555,9 @@ def battle_page(body, info, kind="", combat=False, indent=1):
     skill = max(relevant, key=len, default="")
     explicit = dict(STAT.findall(" ".join(labels)))
     # 기술명이 다르거나 위력이 여러 가지일 때 임의의 숫자를 선택하지 않는다.
-    power = skills.get(skill) or skills.get(kind)
+    power = (
+        skills.get(skill) if kind not in ("피격", "방어", "회피") else None
+    ) or skills.get(kind)
     if kind in ("공격", "반격", "기술") and not skills and actor.get("위력"):
         power = actor["위력"]
     power = power or explicit.get("위력")
