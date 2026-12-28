@@ -66,7 +66,7 @@ def _has_voice(speech):
 
 
 def needs_voice(e, out, eligible):
-    """단역이나 거절된 배역이 말한 것은 주연의 발화로 세지 않는다."""
+    """단역이나 거절된 배역이 말한 것은 주연의 발화로 세지 않는다"""
     if e.style_mode == "직접" or not eligible:
         return False
     parts = [p for p in out["roles"] if p["name"] in eligible]
