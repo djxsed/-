@@ -142,6 +142,21 @@ class AcademyBot(discord.Client):
         self.ops = Operations(self)
         self.tree.error(self.report_error)
 
+    async def login(self, token: str) -> None:
+        # start()와 게이트웨이는 한 번만 시작한다. 실패한 HTTP 세션은 대기 전에 닫는다.
+        login = super().login
+
+        async def attempt():
+            try:
+                await login(token)
+            except (discord.HTTPException, discord.RateLimited):
+                await self.http.close()
+                # discord.py 2.7.1의 static_login은 MISSING일 때 새 커넥터를 만든다.
+                self.http.connector = discord.utils.MISSING
+                raise
+
+        await self.traffic.login(attempt)
+
     async def on_thread_delete(self, thread):
         if (
             thread.parent_id == self.service.cfg.forum
@@ -190,10 +205,23 @@ class AcademyBot(discord.Client):
                 log.warning("NPC 포럼 ID %s 또는 채널 보기 권한을 확인하세요.", forum_id)
 
     async def on_disconnect(self):
+        if self.connected and not self.is_closed():
+            log.warning("Discord 게이트웨이 연결 끊김 · 자동 복구 중")
         self.connected = False
 
     async def on_resumed(self):
         self.connected = True
+        log.info("Discord 게이트웨이 세션 복구 완료")
+
+    async def on_interaction(self, interaction):
+        # 명령 처리는 CommandTree에 맡긴다. 사용자 입력값과 토큰은 기록하지 않는다.
+        if interaction.type is discord.InteractionType.application_command:
+            data = interaction.data or {}
+            names = [data.get("name", "?")]
+            while sub := next((o for o in data.get("options", []) if o.get("type") in (1, 2)), None):
+                names.append(sub.get("name", "?"))
+                data = sub
+            log.info("Discord 명령 수신 · /%s", " ".join(names))
 
     async def check_post_change(self, thread):
         try:
@@ -364,7 +392,20 @@ class AcademyBot(discord.Client):
         await self.ops.school(interaction, question=question)
 
     async def report_error(self, interaction, error):
-        message = error_text(getattr(error, "original", error))
+        cause = getattr(error, "original", error)
+        if (
+            isinstance(cause, discord.HTTPException)
+            and cause.status == 429
+            and not interaction.response.is_done()
+        ):
+            log.warning("Discord 명령 처리 제한 · HTTP 429 · 즉시 추가 응답 생략")
+            return
+        if isinstance(cause, discord.InteractionResponded) or (
+            isinstance(cause, discord.HTTPException) and cause.code in (10062, 40060)
+        ):
+            log.warning("Discord 응답 만료 또는 중복 · 코드 %s", getattr(cause, "code", 40060))
+            return
+        message = error_text(cause)
         if interaction.response.type == discord.InteractionResponseType.deferred_channel_message:
             await interaction.edit_original_response(content=message, allowed_mentions=NO_PINGS)
         else:
@@ -377,11 +418,16 @@ def make_web(bot):
     async def live(_request):
         return web.Response(text="alive")
 
-    async def ready(_request):
+    async def ready(request):
         ok = bot.connected and bot.is_ready() and not bot.is_closed()
+        # 제한 대기 중 재시작하면 로그인 요청이 반복된다. 준비 여부는 /readyz에서 확인한다.
+        waiting = not ok and not bot.is_closed() and getattr(
+            getattr(bot, "traffic", None), "retrying", False
+        )
+        healthy = ok or (waiting and request.path != "/readyz")
         return web.Response(
-            status=200 if ok else 503,
-            text="ready" if ok else "offline",
+            status=200 if healthy else 503,
+            text="ready" if ok else "discord-retry" if waiting else "offline",
             headers={"Cache-Control": "no-store"},
         )
 
@@ -441,7 +487,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R4.2 · 로그인 시작 · 중복 요청 절감")
+                log.info("Discord R14 · 로그인 시작 · 429 자동 복구")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()
@@ -467,11 +513,10 @@ if __name__ == "__main__":
     except discord.Forbidden:
         sys.exit("GUILD_ID, 서버 초대 상태와 applications.commands 권한을 확인하세요.")
     except discord.HTTPException as exc:
-        logging.getLogger("academy").exception(
-            "Discord HTTP 오류 | HTTP 상태: %s | Discord 코드: %s | 응답: %s",
+        log.error(
+            "Discord HTTP 오류 · HTTP %s · Discord 코드 %s",
             exc.status,
             exc.code,
-            exc.text,
         )
         sys.exit(1)
     except KeyboardInterrupt:
