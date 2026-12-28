@@ -157,33 +157,20 @@ class AcademyBot(discord.Client):
         self.tree.error(self.report_error)
 
     async def login(self, token: str) -> None:
-        # start()와 게이트웨이는 한 번만 시작한다. 실패한 HTTP 세션은 대기 전에 닫는다.
-        login = super().login
-
-        async def attempt():
-            try:
-                await login(token)
-            except (
-                discord.HTTPException,
-                discord.RateLimited,
-                aiohttp.ClientError,
-                TimeoutError,
-            ):
-                await self.http.close()
-                # discord.py 2.7.1의 static_login은 MISSING일 때 새 커넥터를 만든다.
-                self.http.connector = discord.utils.MISSING
-                raise
-
-        # 장시간 429는 라이브러리 내부 대기 대신 DB에 출처와 남은 시간을 남긴다.
-        previous = self.http.max_ratelimit_timeout
-        self.http.max_ratelimit_timeout = 30
+        # DB의 과거 예약을 조회하지 않는다. 정상 로그인과 게이트웨이 시작은 각 한 번이다.
+        self.traffic.logging_in = True
+        self.traffic.login_limited = False
         try:
-            await self.traffic.login(attempt)
+            await super().login(token)
+            self.traffic.gateway_pending = True
+        except (discord.HTTPException, discord.RateLimited) as exc:
+            self.traffic.login_limited = (
+                isinstance(exc, discord.RateLimited)
+                or getattr(exc, "status", None) == 429
+            )
+            raise
         finally:
-            self.http.max_ratelimit_timeout = previous
-
-    async def application_info(self):
-        return await self.traffic.application(super().application_info)
+            self.traffic.logging_in = False
 
     async def on_thread_delete(self, thread):
         self.ops.kb.discovery.reset()
@@ -219,7 +206,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R17 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R18 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -497,7 +484,7 @@ def make_web(bot):
         ok = bot.connected and bot.is_ready() and not bot.is_closed()
         # 상태 URL은 메모리만 확인한다. Render의 재시작과 게이트웨이 재연결을 분리한다.
         traffic = getattr(bot, "traffic", None)
-        waiting = not ok and not bot.is_closed() and getattr(traffic, "retrying", False)
+        limited = not ok and getattr(traffic, "login_limited", False)
         connecting = (
             not ok
             and not bot.is_closed()
@@ -506,16 +493,14 @@ def make_web(bot):
                 or getattr(traffic, "gateway_pending", False)
             )
         )
-        healthy = ok or ((waiting or connecting) and request.path != "/readyz")
+        healthy = ok or ((limited or connecting) and request.path != "/readyz")
         headers = {"Cache-Control": "no-store"}
-        if waiting and hasattr(traffic, "remaining") and traffic.remaining():
-            headers["X-Discord-Retry-In"] = str(traffic.remaining())
         return web.Response(
             status=200 if healthy else 503,
             text="ready"
             if ok
-            else "discord-retry"
-            if waiting
+            else "discord-limited"
+            if limited
             else "connecting"
             if connecting
             else "offline",
@@ -544,20 +529,33 @@ async def run_discord(bot, token):
             stopping = True
             current.cancel()
 
+    installed = False
     try:
         loop.add_signal_handler(signal.SIGTERM, stop)
+        installed = True
     except (NotImplementedError, RuntimeError, ValueError):
-        # Windows 또는 메인 스레드 밖의 실행 환경.
-        await bot.start(token)
-        return
+        pass
     try:
-        await bot.start(token)
+        try:
+            await bot.start(token)
+        except (discord.HTTPException, discord.RateLimited):
+            if not getattr(getattr(bot, "traffic", None), "login_limited", False):
+                raise
+            # 실패한 인증 세션을 정리한다. 웹 서버만 유지해 프로세스 재시작에 따른
+            # 로그인 폭주를 막는다. 타이머·재접속 작업은 없고 SIGTERM으로 종료된다.
+            await bot.http.close()
+            log.error(
+                "Discord 인증 제한 · 로그인 중단 · 웹 상태만 유지 · "
+                "제한 해제 후 Render에서 Restart service를 한 번 실행하세요."
+            )
+            await asyncio.Event().wait()
     except asyncio.CancelledError:
         if not stopping:
             raise
         log.info("종료 신호 수신 · 이벤트 처리권 반환")
     finally:
-        loop.remove_signal_handler(signal.SIGTERM)
+        if installed:
+            loop.remove_signal_handler(signal.SIGTERM)
 
 
 async def main():
@@ -580,7 +578,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R17 · 로그인 시작 · 대기 근거 추적")
+                log.info("Discord R18 · 로그인 시작 · 예약 없이 1회")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()

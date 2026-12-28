@@ -6,10 +6,8 @@ import asyncio
 import json
 import logging
 import math
-import secrets
 import time
 from collections import Counter
-from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 import aiohttp
@@ -18,7 +16,6 @@ import discord
 from ai import digest
 
 log = logging.getLogger("academy")
-KST = timezone(timedelta(hours=9))
 
 
 def _number(value):
@@ -31,10 +28,9 @@ def _number(value):
     return None
 
 
-def _hint(error, data=None, *, headers=None):
+def _hint(error, data=None):
     """초 단위의 실제 재시도 지시를 우선한다. 버킷 초기화는 별개의 정보다."""
-    if headers is None:
-        headers = getattr(getattr(error, "response", error), "headers", {}) or {}
+    headers = getattr(getattr(error, "response", error), "headers", {}) or {}
     hint = headers.get("Retry-After")
     delay = _number(hint)
     if hint and delay is None:
@@ -67,27 +63,31 @@ def retry_seconds(error, data=None):
     return _hint(error, data)[0]
 
 
-async def retry_delay(error, failures, *, headers=None):
-    body = getattr(error, "text", "") or ""
-    cloudflare = "1015" in body and "cloudflare" in body.lower()
-    response = getattr(error, "response", None)
+async def _describe_limit(response):
+    """실제 오류 한 건만 읽는다. 진단에 필요한 정보 외에는 보관하지 않는다."""
+    body = b""
+    try:
+        async with asyncio.timeout(2):
+            async for part in response.content.iter_chunked(4096):
+                body += part
+                if len(body) >= 16384:
+                    break
+    except (aiohttp.ClientError, TimeoutError):
+        pass
+    finally:
+        response.release()
     data = None
-    if (
-        response is not None
-        and getattr(response, "content_type", "") == "application/json"
-    ):
+    if body.lstrip().startswith(b"{"):
         try:
-            data = await response.json()
-        except (ValueError, aiohttp.ClientError, RuntimeError, AttributeError):
+            data = json.loads(body)
+        except (ValueError, RecursionError):
             pass
-    hint, source = _hint(error, data, headers=headers)
-    if source:
-        return max(1, hint) + 1, ("Cloudflare 1015 · " if cloudflare else "") + source
-    # 대기 시간이 없는 429에만 지수 백오프를 쓴다. 배포 횟수로 늘리지 않는다.
-    base = 300 if cloudflare else 60
-    return min(1800, base * 2 ** min(max(0, failures), 5)), (
-        "Cloudflare 1015 · 자체 대기" if cloudflare else "시간 미제공 · 자체 대기"
+    provider = (
+        "Cloudflare 1015"
+        if b"cloudflare" in body.lower() and b"1015" in body
+        else "HTTP 429"
     )
+    return provider, _hint(response, data)
 
 
 class DiscordTraffic:
@@ -97,14 +97,7 @@ class DiscordTraffic:
         self.counts = Counter()
         self.sync_task = None
         self.logging_in = False
-        self.retrying = False
-        self.login_until = 0.0
-        self.login_failures = 0
-        self.basis = ""
-        self.last_headers = None
-        self.claimant = secrets.token_hex(12)
-        self.reserved = False
-        self.start_lock = asyncio.Lock()
+        self.login_limited = False
         self.background_until = 0.0
         self.gateway_pending = False
         self.created = time.monotonic()
@@ -125,7 +118,7 @@ class DiscordTraffic:
         )
 
     async def before(self, session, ctx, params):
-        # TraceConfig는 관측만 한다. 대기열, 응답 본문 읽기, 별도 재시도 없음.
+        # 경로 분류에는 토큰이나 URL을 저장하지 않는다.
         ctx.authenticated = params.headers.get("Authorization", "").startswith("Bot ")
         if not ctx.authenticated:
             path = getattr(getattr(params, "url", None), "path", "")
@@ -175,34 +168,32 @@ class DiscordTraffic:
         if getattr(ctx, "authenticated", False) and params.response.status == 429:
             headers = getattr(params.response, "headers", {}) or {}
             self.counts["limits"] += 1
-            hint, label = _hint(params.response)
-            if self.logging_in:
-                self.last_headers = {
-                    k: headers[k]
-                    for k in (
-                        "Retry-After",
-                        "Date",
-                        "X-RateLimit-Reset-After",
-                        "X-RateLimit-Remaining",
-                    )
-                    if k in headers
-                }
+            kind = getattr(ctx, "kind", "기타")
+            # 인증·앱 정보·명령 등록이 429면 해당 시작 작업을 한 번으로 끝낸다.
+            # Via가 있는 JSON도 discord.py의 내부 반복 요청에 들어가기 전에 반환한다.
+            finish = (
+                self.logging_in and kind in ("인증", "앱 정보")
+            ) or kind == "명령 등록"
+            if finish:
+                provider, (hint, label) = await _describe_limit(params.response)
             else:
+                provider = "Cloudflare 경유" if headers.get("CF-Ray") else "일반 응답"
+                hint, label = _hint(params.response)
+            if not self.logging_in:
                 # 일반 작업의 429로 전체 봇을 잠그지 않는다. 비필수 자동 조회만 쉬게 한다.
                 self.background_until = max(
                     self.background_until, time.monotonic() + min(120, hint or 30)
                 )
             log.warning(
                 "Discord HTTP 429 · %s · 범위 %s · %s · %s",
-                getattr(ctx, "kind", "기타"),
+                kind,
                 headers.get("X-RateLimit-Scope", "미표시"),
-                f"{label} {hint}초" if label else "헤더에 시간 없음",
-                "Cloudflare 경유" if headers.get("CF-Ray") else "일반 응답",
+                f"서버 응답 {label} {hint}초" if label else "시간 정보 없음",
+                provider,
             )
-            if self.logging_in:
-                # Via가 붙은 JSON 429는 discord.py가 내부에서 기다리기도 한다.
-                self.retrying = True
             self.report("429 감지")
+            if finish:
+                raise discord.HTTPException(params.response, provider)
 
     def summary(self):
         total = self.calls
@@ -218,186 +209,6 @@ class DiscordTraffic:
     def paused(self):
         return self.background_until > time.monotonic()
 
-    def remaining(self):
-        return max(0, math.ceil(self.login_until - time.monotonic()))
-
-    async def _claim(self):
-        """로그인 시도 직전에만 잠깐 행을 잡는다. 대기 중인 DB 세션은 없다."""
-        if not self.db:
-            return True
-        try:
-            async with asyncio.timeout(5), self.db.tx() as c:
-                await c.execute(
-                    """INSERT INTO academy_private.discord_login_retry(guild,retry_at,failures,basis)
-                    VALUES($1,clock_timestamp(),0,'초기') ON CONFLICT DO NOTHING""",
-                    self.guild,
-                )
-                r = await c.fetchrow(
-                    """SELECT basis, failures, claimant,
-                    extract(epoch FROM retry_at-clock_timestamp())::float8 AS remaining
-                    FROM academy_private.discord_login_retry WHERE guild=$1 FOR UPDATE""",
-                    self.guild,
-                )
-                if not r:
-                    return True
-                remaining = r["remaining"]
-                basis = r["basis"]
-                self.login_failures = max(self.login_failures, r["failures"])
-                if remaining > 1800 and basis is None:
-                    # 구버전은 Reset-After와 Retry-After 중 큰 숫자만 보관했다.
-                    # 출처 없는 비정상 장기 예약에 한해 1회만 유예 후 통상 로그인을 시도한다.
-                    # 전환을 DB에 먼저 확정하므로 반복 배포해도 시간이 초기화되지 않는다.
-                    basis = "R15·R16 출처 미상 · 최초 확인"
-                    log.warning(
-                        "구버전 DB 대기 %d초 · 원래 헤더 정보 없음 · 5분 후 정상 로그인 1회로 재확인",
-                        math.ceil(remaining),
-                    )
-                    remaining = 300
-                    await c.execute(
-                        """UPDATE academy_private.discord_login_retry SET
-                        basis=$2,observed_at=clock_timestamp(),seconds=300,
-                        retry_at=clock_timestamp()+interval '300 seconds' WHERE guild=$1""",
-                        self.guild,
-                        basis,
-                    )
-                if remaining > 0:
-                    self.login_until = time.monotonic() + remaining
-                    self.basis = basis or "구버전 DB 대기"
-                    self.retrying = True
-                    return False
-                # 동시에 깨어난 두 프로세스가 같은 로그인 요청을 쏘지 않게 한다.
-                await c.execute(
-                    """UPDATE academy_private.discord_login_retry SET claimant=$2,
-                    retry_at=clock_timestamp()+interval '45 seconds',basis='다른 실행의 로그인 진행 중',
-                    observed_at=clock_timestamp(),seconds=45 WHERE guild=$1""",
-                    self.guild,
-                    self.claimant,
-                )
-                self.reserved = True
-                return True
-        except Exception as exc:
-            log.warning(
-                "로그인 기록 확인 생략 · %s · 프로세스 내부 대기로 전환",
-                type(exc).__name__,
-            )
-            return True
-
-    async def _record(self, success=False):
-        if not self.db:
-            return
-        try:
-            async with asyncio.timeout(5), self.db.tx() as c:
-                if success:
-                    await c.execute(
-                        """DELETE FROM academy_private.discord_login_retry
-                     WHERE guild=$1 AND claimant=$2""",
-                        self.guild,
-                        self.claimant,
-                    )
-                else:
-                    await c.execute(
-                        """INSERT INTO academy_private.discord_login_retry AS t
-                        (guild,retry_at,failures,basis,observed_at,seconds,claimant)
-                        VALUES($1,clock_timestamp()+$2::float8*interval '1 second',$3,$4,clock_timestamp(),$2,NULL)
-                        ON CONFLICT(guild) DO UPDATE SET retry_at=excluded.retry_at,failures=excluded.failures,
-                        basis=excluded.basis,observed_at=excluded.observed_at,seconds=excluded.seconds,claimant=NULL
-                        WHERE t.claimant=$5 OR t.retry_at<excluded.retry_at""",
-                        self.guild,
-                        max(0, self.login_until - time.monotonic()),
-                        self.login_failures,
-                        self.basis,
-                        self.claimant,
-                    )
-        except Exception as exc:
-            log.warning(
-                "로그인 상태 저장 생략 · %s · 메모리에서 계속", type(exc).__name__
-            )
-        finally:
-            self.reserved = False
-
-    async def wait_login(self):
-        remaining = self.login_until - time.monotonic()
-        if remaining <= 0:
-            return
-        try:
-            due = (datetime.now(KST) + timedelta(seconds=remaining)).strftime(
-                "%m-%d %H:%M:%S"
-            )
-        except OverflowError:
-            due = "시각 범위 초과"
-        log.warning(
-            "Discord 로그인 대기 · %s · 남은 %d초 · %s KST 자동 재시도 · 대기 중 Discord 요청 없음",
-            self.basis,
-            math.ceil(remaining),
-            due,
-        )
-        await asyncio.sleep(remaining)
-        self.login_until = 0
-
-    async def _step(self, attempt, phase):
-        while True:
-            self.last_headers = None
-            try:
-                return await attempt()
-            except (
-                discord.HTTPException,
-                discord.RateLimited,
-                asyncio.TimeoutError,
-                aiohttp.ClientError,
-            ) as exc:
-                status = getattr(exc, "status", None)
-                if isinstance(exc, discord.RateLimited) or status == 429:
-                    delay, source = await retry_delay(
-                        exc,
-                        self.login_failures,
-                        headers=self.last_headers
-                        if isinstance(exc, discord.RateLimited)
-                        else None,
-                    )
-                    reason = "HTTP 429 · " + source
-                elif status in (500, 502, 503, 504) or isinstance(
-                    exc, (TimeoutError, aiohttp.ClientConnectionError)
-                ):
-                    delay = min(180, 10 * 2 ** min(5, self.login_failures))
-                    reason = "일시적 통신 오류 · " + type(exc).__name__
-                else:
-                    raise
-                self.retrying = True
-                self.login_failures += 1
-                self.basis = f"{phase} · {reason}"
-                self.login_until = time.monotonic() + delay
-                log.warning("Discord %s · 연속 %d회", self.basis, self.login_failures)
-                await self._record()
-            await self._acquire()
-
-    async def _acquire(self):
-        await self.wait_login()
-        while not await self._claim():
-            await self.wait_login()
-
-    async def login(self, attempt):
-        async with self.start_lock:
-            self.logging_in = True
-            try:
-                await self._acquire()
-                await self._step(attempt, "로그인")
-                if self.retrying:
-                    log.info("Discord 로그인 성공 · 게이트웨이 연결 중")
-                self.gateway_pending = True
-                self.login_failures = 0
-                self.login_until = 0
-                self.basis = ""
-            finally:
-                self.logging_in = self.retrying = False
-                if self.reserved:
-                    await self._record(success=True)
-
-    async def application(self, attempt):
-        # 인증된 세션은 그대로 유지하고 실패한 앱 정보만 다시 읽는다.
-        if self.logging_in:
-            return await self._step(attempt, "앱 정보")
-        return await attempt()
-
     def ready(self, bot):
         self.gateway_pending = False
         # 같은 프로세스에서 게이트웨이만 재연결한 경우에는 다시 등록하지 않는다.
@@ -410,27 +221,14 @@ class DiscordTraffic:
             await asyncio.gather(self.sync_task, return_exceptions=True)
 
     async def _background_sync(self, bot):
-        failures = 0
-        while True:
-            try:
-                await self.sync(bot)
-                return
-            except Exception as exc:
-                # 이미 연결됐으므로 명령 등록만 다시 한다. 로그인과 이벤트는 계속 유지한다.
-                if isinstance(exc, discord.RateLimited) or (
-                    isinstance(exc, discord.HTTPException) and exc.status == 429
-                ):
-                    delay, reason = await retry_delay(exc, failures)
-                else:
-                    log.error(
-                        "Discord 명령어 동기화 실패 · %s · HTTP %s",
-                        type(exc).__name__,
-                        getattr(exc, "status", "-"),
-                    )
-                    return
-            failures += 1
-            log.warning("Discord 명령 등록 429 · %s · %d초 뒤 재시도", reason, delay)
-            await asyncio.sleep(delay)
+        try:
+            await self.sync(bot)
+        except Exception as exc:
+            log.error(
+                "Discord 명령어 동기화 실패 · %s · HTTP %s · 기존 명령과 연결은 유지",
+                type(exc).__name__,
+                getattr(exc, "status", "-"),
+            )
 
     async def sync(self, bot):
         tree, guild = bot.tree, bot.server

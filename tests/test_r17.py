@@ -1,7 +1,6 @@
-"""로그인 대기, 재배포, 게이트웨이 신호를 모의 HTTP와 격리된 DB로 검증한다."""
+"""R17 트래픽 최적화와 R18 단일 로그인, 게이트웨이 신호를 모의 HTTP와 격리된 DB로 검증한다."""
 
 import asyncio
-import time
 from types import SimpleNamespace as NS
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
@@ -9,8 +8,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-from bot import make_web
-from discord_traffic import DiscordTraffic, retry_delay, retry_seconds
+from bot import make_web, run_discord
+from discord_traffic import DiscordTraffic, retry_seconds
 from test_events import EventCase, items
 import test_event_live as live
 
@@ -51,19 +50,13 @@ class HeaderAndHealth(IsolatedAsyncioTestCase):
             4,
         )
         self.assertEqual(retry_seconds(limit({"Retry-After": "nan"})), 0)
-        self.assertEqual(
-            (await retry_delay(limit({}, "Cloudflare Error 1015"), 0))[0], 300
-        )
-        self.assertEqual((await retry_delay(limit({}), 40))[0], 1800)
-        self.assertEqual((await retry_delay(discord.RateLimited(41301), 0))[0], 41302)
 
     async def test_status_probes_never_call_discord(self):
         t = DiscordTraffic(None, 1)
         b = NS(
             connected=False, is_ready=lambda: False, is_closed=lambda: False, traffic=t
         )
-        t.retrying = True
-        t.login_until = time.monotonic() + 41301
+        t.login_limited = True
         async with TestClient(TestServer(make_web(b))) as client:
             responses = await asyncio.gather(
                 *(client.get("/healthz") for _ in range(25))
@@ -73,32 +66,26 @@ class HeaderAndHealth(IsolatedAsyncioTestCase):
                 await r.read()
             req = await client.get("/readyz")
             self.assertEqual(req.status, 503)
-            self.assertGreater(int(req.headers["X-Discord-Retry-In"]), 41200)
-            t.retrying = False
+            self.assertEqual(await req.text(), "discord-limited")
+            self.assertNotIn("X-Discord-Retry-In", req.headers)
+            t.login_limited = False
             t.gateway_pending = True
             self.assertEqual((await client.head("/healthz")).status, 200)
             self.assertEqual((await client.head("/readyz")).status, 503)
             self.assertEqual(t.calls, 0)
 
-    async def test_application_retry_keeps_session(self):
+    async def test_sync_failure_is_not_rescheduled(self):
         t = DiscordTraffic(None, 1)
-        app = AsyncMock(side_effect=[limit({"Retry-After": "2"}), "OK"])
-        calls = []
-
-        async def login():
-            calls.append(1)
-            self.assertEqual(await t.application(app), "OK")
-
-        with patch("discord_traffic.asyncio.sleep", new_callable=AsyncMock) as delay:
-            await t.login(login)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(app.await_count, 2)
-        delay.assert_awaited_once()
-        self.assertGreater(delay.await_args.args[0], 2)
-        bad = AsyncMock(side_effect=discord.LoginFailure("bad"))
-        with self.assertRaises(discord.LoginFailure):
-            await t.login(bad)
-        bad.assert_awaited_once()
+        with patch.object(
+            t,
+            "sync",
+            new_callable=AsyncMock,
+            side_effect=limit({"Retry-After": "39769"}),
+        ) as sync:
+            t.ready(None)
+            await asyncio.wait_for(t.sync_task, 2)
+            t.ready(None)
+            sync.assert_awaited_once()
 
 
 class MigrationAndTraffic(EventCase):
@@ -119,109 +106,131 @@ class MigrationAndTraffic(EventCase):
         self.g.text_channels = [self.news]
         self.g.owner_id = 501
 
-    async def test_old_deadline_migrates_once_and_new_deadline_survives(self):
-        await self.pool.execute(
-            "INSERT INTO academy_private.discord_login_retry(guild,retry_at,failures) VALUES($1,clock_timestamp()+interval '41301 seconds',3)",
+    async def test_old_table_ignored_and_login_immediate(self):
+        # R15와 R16의 세 열만 있고 차단 시간이 남은 상태로 시작한다.
+        await self.pool.execute("""CREATE TABLE IF NOT EXISTS academy_private.discord_login_retry(
+            guild bigint PRIMARY KEY,retry_at timestamptz NOT NULL,failures integer NOT NULL)""")
+        old = await self.pool.fetchrow(
+            """INSERT INTO academy_private.discord_login_retry(guild,retry_at,failures)
+            VALUES($1,clock_timestamp()+interval '40895 seconds',3) RETURNING *""",
             self.g.id,
         )
-        self.assertFalse(await self.tg._claim())
-        self.assertTrue(298 <= self.tg.remaining() <= 300)
-        checkpoint = await self.pool.fetchval(
-            "SELECT retry_at FROM academy_private.discord_login_retry WHERE guild=$1",
+        self.addAsyncCleanup(
+            self.pool.execute,
+            "DELETE FROM academy_private.discord_login_retry WHERE guild=$1",
             self.g.id,
         )
-        nextbot = DiscordTraffic(self.store, self.g.id)
-        self.assertFalse(await nextbot._claim())
+        with (
+            patch.object(self.store, "tx", side_effect=AssertionError("no login DB")),
+            patch.object(discord.Client, "login", new_callable=AsyncMock) as login,
+        ):
+            await asyncio.wait_for(self.bot.login("local-only"), 2)
+            login.assert_awaited_once_with("local-only")
+            self.assertTrue(self.tg.gateway_pending)
         self.assertEqual(
-            checkpoint,
-            await self.pool.fetchval(
-                "SELECT retry_at FROM academy_private.discord_login_retry WHERE guild=$1",
+            old,
+            await self.pool.fetchrow(
+                "SELECT * FROM academy_private.discord_login_retry WHERE guild=$1",
                 self.g.id,
             ),
         )
-        await self.pool.execute(
-            "UPDATE academy_private.discord_login_retry SET retry_at=now()-interval '1 second' WHERE guild=$1",
-            self.g.id,
-        )
-        a, b = (
-            DiscordTraffic(self.store, self.g.id),
-            DiscordTraffic(self.store, self.g.id),
-        )
-        wins = await asyncio.gather(a._claim(), b._claim())
-        self.assertEqual(sum(wins), 1)
-        owner = a if wins[0] else b
-        owner.basis = "HTTP 429 · Retry-After"
-        owner.login_until = time.monotonic() + 41301
-        await owner._record()
-        later = DiscordTraffic(self.store, self.g.id)
-        self.assertFalse(await later._claim())
-        self.assertGreater(later.remaining(), 41298)
-        await self.pool.execute(
-            "UPDATE academy_private.discord_login_retry SET retry_at=now()-interval '1 second' WHERE guild=$1",
-            self.g.id,
-        )
-        attempt = AsyncMock()
-        await DiscordTraffic(self.store, self.g.id).login(attempt)
-        attempt.assert_awaited_once()
-        self.assertFalse(
-            await self.pool.fetchval(
-                "SELECT 1 FROM academy_private.discord_login_retry WHERE guild=$1",
-                self.g.id,
-            )
-        )
 
-    async def test_real_library_login_429_only_one_normal_request(self):
-        calls = []
-
-        async def me(request):
-            calls.append(request.path)
-            return web.json_response(
-                {
-                    "message": "Too many requests",
-                    "retry_after": 41301.25,
-                    "global": False,
-                },
-                status=429,
-                headers={
-                    "Via": "mock",
-                    "Retry-After": "41302",
-                    "X-RateLimit-Reset-After": "84200",
-                },
-            )
-
+    async def local(self, handler):
         app = web.Application()
-        app.router.add_get("/users/@me", me)
+        app.router.add_get("/{path:.*}", handler)
         server = TestServer(app)
         await server.start_server()
         self.addAsyncCleanup(server.close)
-        # 정상 로그인 한 번 이후에는 시간을 앞당기지 않고 작업을 종료한다.
-        reached = asyncio.Event()
-
-        async def stop():
-            if self.tg.remaining():
-                reached.set()
-                await asyncio.Event().wait()
-
-        with (
-            patch.object(self.tg, "wait_login", side_effect=stop),
+        self.stack.enter_context(
             patch.object(
                 discord.http.Route, "BASE", str(server.make_url("")).rstrip("/")
-            ),
+            )
+        )
+
+    async def test_cloudflare_stops_login_without_restarting_web(self):
+        calls = []
+
+        async def cf(request):
+            calls.append(request.path)
+            return web.Response(
+                status=429,
+                text="Cloudflare Error 1015",
+                headers={"Retry-After": "39769", "CF-Ray": "test"},
+            )
+
+        await self.local(cf)
+        loop = asyncio.get_running_loop()
+        ended = asyncio.Event()
+
+        def capture(_signal, callback):
+            self.stop = callback
+
+        close = self.bot.http.close
+
+        async def notify():
+            await close()
+            ended.set()
+
+        with (
+            patch.object(loop, "add_signal_handler", side_effect=capture),
+            patch.object(loop, "remove_signal_handler"),
+            patch.object(self.bot.http, "close", side_effect=notify),
+            patch.object(self.bot, "connect", new_callable=AsyncMock) as connect,
+            self.assertLogs("academy", level="WARNING") as logs,
         ):
-            task = asyncio.create_task(self.bot.login("local-only"))
+            task = asyncio.create_task(run_discord(self.bot, "local-only"))
             try:
-                await asyncio.wait_for(asyncio.shield(reached.wait()), 4)
-                self.assertEqual(calls, ["/users/@me"])
-                self.assertTrue(41299 <= self.tg.remaining() <= 41303)
-                self.assertEqual(self.tg.counts["limits"], 1)
+                await asyncio.wait_for(ended.wait(), 3)
+                self.assertTrue(self.tg.login_limited)
+                self.assertFalse(self.tg.logging_in)
+                self.assertFalse(task.done())
+                self.stop()
+                await asyncio.wait_for(task, 2)
             finally:
                 task.cancel()
-                result = await asyncio.gather(task, return_exceptions=True)
-                if not isinstance(result[0], asyncio.CancelledError):
-                    raise result[0]
-        guard = DiscordTraffic(self.store, self.g.id)
-        self.assertFalse(await guard._claim())
-        self.assertGreater(guard.remaining(), 41290)
+                await asyncio.gather(task, return_exceptions=True)
+            connect.assert_not_awaited()
+            self.assertEqual(calls, ["/users/@me"])
+            self.assertEqual(self.tg.counts["limits"], 1)
+            self.assertIn("Cloudflare 1015", str(logs.output))
+            self.assertNotIn("자동 재시도", str(logs.output))
+
+    async def test_via_json_application_limit_has_no_second_attempt(self):
+        calls = []
+
+        async def app(request):
+            calls.append(request.path)
+            if request.path == "/users/@me":
+                return web.Response(
+                    body=b'{"id":"9","username":"bot","discriminator":"0","avatar":null,"global_name":null,"bot":true}',
+                    content_type="application/json",
+                )
+            return web.Response(
+                body=b'{"message":"slow","retry_after":0.05,"global":false}',
+                content_type="application/json",
+                status=429,
+                headers={"Via": "mock"},
+            )
+
+        await self.local(app)
+        with self.assertRaises(discord.HTTPException) as err:
+            await asyncio.wait_for(self.bot.login("local-only"), 3)
+        self.assertEqual(err.exception.status, 429)
+        self.assertEqual(calls, ["/users/@me", "/oauth2/applications/@me"])
+        self.assertTrue(self.tg.login_limited)
+
+    async def test_invalid_token_is_not_429(self):
+        with patch.object(
+            discord.Client,
+            "login",
+            new_callable=AsyncMock,
+            side_effect=discord.LoginFailure("invalid"),
+        ) as login:
+            with self.assertRaises(discord.LoginFailure):
+                await self.bot.login("local-only")
+        login.assert_awaited_once()
+        self.assertFalse(self.tg.login_limited)
+        self.assertFalse(self.tg.logging_in)
 
     async def test_scheduled_refresh_skips_unchanged_but_not_manual(self):
         self.o.cfg["sources"] = {

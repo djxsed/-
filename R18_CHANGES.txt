@@ -1,0 +1,15 @@
+﻿아카데미 R18 변경 파일 목록
+
+R17 전체본에 적용하는 파일입니다. 버전이 섞였으면 R18 전체본을 사용하세요.
+설치는 R18_GUIDE_KO.md를 확인하세요.
+
+R17_GUIDE_KO.md
+R18_GUIDE_KO.md
+README.md
+bot.py
+discord_traffic.py
+roleplay/events.py
+roleplay/schema.sql
+tests/test_dual.py
+tests/test_r17.py
+R18_CHANGES.txt

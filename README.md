@@ -1,6 +1,6 @@
-# 아카데미 디스코드 봇 R17
+# 아카데미 디스코드 봇 R18
 
-> **배포 전 [R17 로그인·트래픽 안내](R17_GUIDE_KO.md)를 먼저 확인하세요.** 구버전의 장기 대기를 처리하는 방식과 Discord 연결 확인 절차가 바뀌었습니다.
+> **[R18 로그인 및 배포 안내](R18_GUIDE_KO.md)**에서 적용 방법을 확인하세요. R18은 로그인 예약과 실패 후 자동 재시도를 제거했습니다. 이전 버전 안내의 로그인 대기 정책은 더 이상 적용되지 않습니다.
 
 > [R16 운영 안내](R16_GUIDE_KO.md)에서 설치, 서버 용어 검색과 미처리 알림을 확인하세요. 기존 자동화는 [R15 안내](R15_GUIDE_KO.md)에 정리했습니다.
 
@@ -475,7 +475,7 @@ pg_restore -W --exit-on-error --no-owner --single-transaction -d "host=TEST_HOST
 ```
 
 - GitHub에는 소스만 보관합니다. 백업 파일은 저장소 밖에 보관하세요. 새 배포 후 관리실 `/운영비`의 보호 상태, 기존 이용자의 `/캐시`와 원장 합계를 다시 확인합니다. **잠금 오류가 나면 보호 코드를 지워서 새로 만들지 마세요.** 원래 프로젝트 주소와 서버 ID부터 확인합니다.
-- [UptimeRobot](https://uptimerobot.com/)에서 HTTP(S) 모니터를 추가해 Render 서비스의 전체 주소 뒤에 `/healthz`를 붙입니다. 예시 `https://my-bot.onrender.com/healthz`. 로그인·제한 대기와 자동 재연결 중에도 `/healthz`는 200입니다. Discord 연결 완료 여부가 필요하면 `/readyz`를 확인하세요. 준비 중이면 503, 연결이 끝나면 200입니다. `/livez`는 웹 프로세스만 확인합니다. 이 경로들은 잔액이나 AI 키를 조회하지 않습니다. [Render 무료 서비스](https://render.com/docs/free)는 15분 동안 수신 트래픽이 없으면 잠들 수 있습니다. 모니터만으로 상시 실행이 보장되지 않습니다.
+- [UptimeRobot](https://uptimerobot.com/)에서 HTTP(S) 모니터를 추가해 Render 서비스의 전체 주소 뒤에 `/healthz`를 붙입니다. 예시 `https://my-bot.onrender.com/healthz`. 로그인 중이거나 인증 제한으로 접속이 중단됐을 때, 게이트웨이 재연결 중에도 `/healthz`는 200입니다. Discord 연결 완료 여부가 필요하면 `/readyz`를 확인하세요. 준비 중이면 503, 연결이 끝나면 200입니다. `/livez`는 웹 프로세스만 확인합니다. 이 경로들은 잔액이나 AI 키를 조회하지 않습니다. [Render 무료 서비스](https://render.com/docs/free)는 15분 동안 수신 트래픽이 없으면 잠들 수 있습니다. 모니터만으로 상시 실행이 보장되지 않습니다.
 
 | 증상 | 확인할 곳 |
 | --- | --- |
