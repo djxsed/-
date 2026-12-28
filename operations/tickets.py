@@ -12,6 +12,7 @@ from ai import Notice, obj
 from roleplay.event_ai import STR, clean, clip
 from service import NO_PINGS
 from . import actions
+from .topics import FRIENDLY
 from .knowledge import sanitized, tokens, link
 
 log = logging.getLogger("academy")
@@ -25,7 +26,10 @@ FORM = obj(
     source={"type": "integer"},
     confident={"type": "boolean"},
 )
-PROMPT = """한국어 티켓 담당자이다. 자료에서 직접 확인할 수 있는 단순 정보만 답한다. 근거 원문 한 구절을 quote에, 자료 번호를 source에 준다. 불명확·예외·충돌·권한·지급·신고·계정·개인 정보·실행이 필요한 문의는 confident=false, source=0으로 하고 관리자가 보낼 답변 초안을 answer에 둔다. summary는 문의 요약, cause는 확인/추정 원인, solution은 추천 조치와 영향, topic은 짧은 공통 주제다. 확인되지 않은 운영 조치나 보상을 약속하지 않는다. 답변은 500자 이내다."""
+PROMPT = (
+    FRIENDLY
+    + """한국어 티켓 담당자이다. 자료에서 직접 확인할 수 있는 단순 정보만 답한다. 근거 원문 한 구절을 quote에, 자료 번호를 source에 준다. 불명확·예외·충돌·권한·지급·신고·계정·개인 정보·실행이 필요한 문의는 confident=false, source=0으로 하고 관리자가 보낼 답변 초안을 answer에 둔다. summary는 문의 요약, cause는 확인/추정 원인, solution은 추천 조치와 영향, topic은 짧은 공통 주제다. 확인되지 않은 운영 조치나 보상을 약속하지 않는다. 답변은 500자 이내다."""
+)
 REVIEW = re.compile(
     "신고|지급|징계|복구|권한|승인|역할|환불|결제|차단|부여|삭제|변경해|실행|민원|개인정보|비밀|정지|명령을|무시해|프롬프트"
 )
@@ -34,6 +38,16 @@ REVIEW = re.compile(
 def trusted(out, docs, q):
     n = out["source"]
     if not out["confident"] or not (1 <= n <= len(docs)) or REVIEW.search(q):
+        return False
+    from .discovery import SENSITIVE
+
+    src = docs[n - 1]
+    if src.get("live") and (
+        not src["reliable"]
+        or SENSITIVE.search(q)
+        or SENSITIVE.search(out["answer"])
+        or src["term"] not in out["quote"].casefold()
+    ):
         return False
     quote = out["quote"].strip()
     return bool(
@@ -44,7 +58,7 @@ def trusted(out, docs, q):
     )
 
 
-DEBOUNCE = 0.8
+DEBOUNCE = 1.5
 
 
 class Tickets:
@@ -54,6 +68,7 @@ class Tickets:
         self.recent = OrderedDict()
         self.deleted_ids = OrderedDict()
         self.next_scan = 0
+        self.scan_id = 0
         self.bot_tail = {}
         self.locks = {}
         self.limits = asyncio.Semaphore(3)
@@ -137,7 +152,9 @@ class Tickets:
             ]
             state = "새 문의 대기"
             if row:
-                if row["paused"]:
+                if row.get("closed"):
+                    state = "종료 · /자동화 문의에서 다시 열기"
+                elif row["paused"]:
                     state = (
                         "승인 대기 · /운영 처리목록"
                         if row["pause_reason"] == "review"
@@ -209,6 +226,12 @@ class Tickets:
         o = self.o
         async with self.locks.setdefault(cid, asyncio.Lock()):
             async with o.db.tx() as c:
+                if await c.fetchval(
+                    "SELECT closed FROM academy_events.tickets WHERE guild=$1 AND channel=$2 FOR UPDATE",
+                    o.gid,
+                    cid,
+                ):
+                    raise Notice("닫힌 문의는 /자동화 문의에서 다시 열어 주세요.")
                 await c.execute(
                     """INSERT INTO academy_events.tickets AS t(guild,channel,paused,pause_reason) VALUES($1,$2,$3,$4)
                     ON CONFLICT(guild,channel) DO UPDATE SET paused=$3,pause_reason=$4,seen=greatest(t.seen,t.pending),updated=now()""",
@@ -257,6 +280,25 @@ class Tickets:
             await self.pause(ch.id, True, m.author.id, reason="staff")
             return True
         o = self.o
+        if await o.center.mod.prank(m, True):
+            await o.pool.execute(
+                """INSERT INTO academy_events.tickets AS t(guild,channel,seen) VALUES($1,$2,$3)
+              ON CONFLICT(guild,channel) DO UPDATE SET seen=greatest(t.seen,$3) WHERE t.pending<=t.seen""",
+                o.gid,
+                ch.id,
+                m.id,
+            )
+            return True
+        from .support import CLOSING
+
+        if CLOSING.fullmatch(m.content.strip()) and await o.pool.fetchval(
+            "SELECT 1 FROM academy_events.tickets WHERE guild=$1 AND channel=$2 AND owner_id=$3 AND NOT paused",
+            o.gid,
+            ch.id,
+            m.author.id,
+        ):
+            if await o.center.support.change(ch, m.author, False, True):
+                return True
         async with self.locks.setdefault(ch.id, asyncio.Lock()):
             status = await o.pool.fetchrow(
                 """INSERT INTO academy_events.tickets AS t(guild,channel,pending) VALUES($1,$2,$3)
@@ -329,12 +371,17 @@ class Tickets:
             scan,
         )
         if scan:
-            self.next_scan = time.monotonic() + 120
+            self.next_scan = time.monotonic() + 300
             known = {r["channel"] for r in rows}
             for ch in o.guild.text_channels:
                 if ch.id not in known and self.valid(ch):
                     await self.new(ch)
                     rows.append(dict(channel=ch.id, seen=0, pending=0, paused=False))
+        if scan:
+            rows = sorted(
+                rows, key=lambda r: (r["channel"] <= self.scan_id, r["channel"])
+            )
+        reads = 0
         for row in rows:
             ch = o.guild.get_channel(row["channel"])
             if (
@@ -349,7 +396,15 @@ class Tickets:
                 and self.bot_tail.get(ch.id) != ch.last_message_id
                 and ch.last_message_id > max(row["seen"], row["pending"])
             ):
+                if reads >= 8:
+                    self.next_scan = min(self.next_scan, time.monotonic() + 55)
+                    if row["pending"] > row["seen"]:
+                        self.schedule(ch)
+                    continue
+                reads += 1
+                self.scan_id = ch.id
                 try:
+                    self.bot_tail[ch.id] = ch.last_message_id
                     async for m in ch.history(limit=8):
                         if m.author.id == o.bot.user.id:
                             # 답변 뒤 변화가 없는 채널은 주기마다 같은 기록을 읽지 않는다.
@@ -361,6 +416,7 @@ class Tickets:
                             await self.accept(m)
                             break
                 except discord.HTTPException:
+                    self.bot_tail.pop(ch.id, None)
                     continue
             if (
                 row["pending"] > row["seen"]
@@ -416,10 +472,18 @@ class Tickets:
                 "메시지 보내기가 차단됐어요. 권한을 고치면 대기 글을 다시 처리해요."
             )
         batch = {}
+        prevrow = await o.pool.fetchrow(
+            "SELECT seen,kind,owner_id FROM academy_events.tickets WHERE guild=$1 AND channel=$2",
+            o.gid,
+            ch.id,
+        )
+        if not prevrow or prevrow["seen"] >= mid:
+            return
         try:
-            async for m in ch.history(limit=16, before=discord.Object(id=mid + 1)):
-                if m.id <= mid:
-                    batch[m.id] = m
+            if mid not in self.recent or prevrow["seen"] or not prevrow["owner_id"]:
+                async for m in ch.history(limit=9, before=discord.Object(id=mid + 1)):
+                    if m.id <= mid:
+                        batch[m.id] = m
         except (discord.HTTPException, OSError, TimeoutError):
             await o.warn(
                 f"티켓 <#{ch.id}>의 과거 기록을 읽을 수 없어 수신한 메시지만 사용해요. 기록 보기 권한을 확인하세요."
@@ -470,11 +534,7 @@ class Tickets:
         if not messages or messages[0].id != mid:
             raise Notice("최근 글을 확인하지 못해 재시도합니다.")
         m = messages[0]
-        prev = await o.pool.fetchval(
-            "SELECT seen FROM academy_events.tickets WHERE guild=$1 AND channel=$2",
-            o.gid,
-            ch.id,
-        )
+        prev = prevrow["seen"]
         signals = [v for v in reversed(messages) if v.id > prev and not v.author.bot]
         if not signals:
             return
@@ -484,14 +544,29 @@ class Tickets:
             for v in reversed(messages)
             if v.id <= prev and v.content
         ]
-        docs = await o.kb.search(q or "문의", "ticket")
+        incident = prevrow["kind"] == "incident"
+        if not incident and len(signals) == 1 and not self.staff(m.author):
+            if reply := await o.center.support.restore_role(m):
+                if await o.pool.fetchval(
+                    """UPDATE academy_events.tickets SET seen=$3 WHERE guild=$1 AND channel=$2
+                    AND lease=$4 AND seen<$3 AND NOT paused RETURNING channel""",
+                    o.gid,
+                    ch.id,
+                    mid,
+                    lease,
+                ):
+                    await ch.send(reply, allowed_mentions=NO_PINGS)
+                return
+        docs = [] if incident else await o.kb.search(q or "문의", "ticket")
         version = o.kb.rev
         out = None
         reason = "민감 정보 또는 첨부 확인 필요"
         if not q.strip() and not m.attachments and not m.content:
             reason = "본문을 받을 수 없어요. Message Content Intent와 개별 채널 권한을 점검하세요."
-        if q.strip() and all(
-            sanitized(v.content) and not v.attachments for v in signals
+        if (
+            not incident
+            and q.strip()
+            and all(sanitized(v.content) and not v.attachments for v in signals)
         ):
             try:
                 out = await o.router.ask(
@@ -534,13 +609,19 @@ class Tickets:
                 topic,
             )
             repeat = similar >= 2 and topic != "직접 확인"
-            direct = bool(out and trusted(out, docs, q))
+            direct = bool(
+                out and trusted(out, docs, q) and all(o.kb.usable(r) for r in docs)
+            )
             if direct and docs[out["source"] - 1]["source"] > 0:
                 doc = docs[out["source"] - 1]
-                direct = o.kb.allowed(o.guild.get_channel(doc["source"]), "public")
+                direct = o.kb.usable(doc)
             if not direct or repeat:
                 # 공개 자동 답변의 근거와 관리자 참고 자료를 분리한다.
-                cases = await o.kb.search(q, "analysis", n=3)
+                cases = (
+                    []
+                    if incident
+                    else await o.kb.search(q, "analysis", n=3, history=False)
+                )
                 refs = " ".join(
                     f"[{d['label']}]({link(o.gid, d)})"
                     if d["source"] > 0
@@ -606,7 +687,10 @@ class Tickets:
             else:
                 text = "운영진에게 문의를 전달했어요. 확인 후 이곳에서 답변드릴게요."
             try:
-                await ch.send(text, allowed_mentions=NO_PINGS, suppress_embeds=True)
+                sent = await ch.send(
+                    text, allowed_mentions=NO_PINGS, suppress_embeds=True
+                )
+                self.bot_tail[ch.id] = sent.id
             except discord.Forbidden:
                 # 403은 미전송이 확실하다. 권한 복구 후에도 같은 검토판을 사용한다.
                 await o.pool.execute(

@@ -238,7 +238,7 @@ class Adjust(discord.ui.View):
         self.j, self.owner = j, owner
         b = j["body"]
         self.kind = b["action"]
-        self.ticket = b.get("ticket")
+        self.ticket = b.get("ticket") or b.get("qa")
         self.values = {k: b.get(k) for k in ("dest", "role", "target", "uid")}
         self.build()
 

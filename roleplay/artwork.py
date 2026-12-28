@@ -68,6 +68,19 @@ EFFECT_CUES = (
 )
 
 
+def impact(messages):
+    """파편이 흩어지는 환경 묘사와 실제 무기 충돌을 구분한다."""
+    strike = strongest(messages)
+    if strike and strike.kind == "파편" and not strike.slash:
+        body = messages[strike.index][1]
+        if not re.search(
+            "공격|일격|휘두|발사|던지|부딪|파괴|박살|산산|폭발|붕괴|충돌|검|총|주먹|방어|위력|파고|관통|쏘",
+            body,
+        ):
+            return None
+    return strike
+
+
 def scene_tags(body, suggested):
     # 장소 추천보다 실제로 드러난 효과를 우선한다. 원문은 검색 제공처에 보내지 않는다.
     body = "\n".join(
@@ -201,6 +214,8 @@ class Openverse:
 
 def picture_option(value, photos, *, event=False):
     value = str(value).strip()
+    if event and value in ("혼합", "허가"):
+        return value
     if event and value.casefold().replace(" ", "") in (
         "pillow",
         "pillow만",
@@ -638,11 +653,13 @@ class Pictures:
         # 장면 선택과 실제 첨부가 같은 컷을 사용한다. 지정한 등록 번호와 끄기는 우선한다.
         if e.scene_art == "Pillow":
             return scene_effect(messages, ambient=True)
+        if e.scene_art == "혼합":
+            return scene_effect(messages, ambient=bool(pending.get("combat_visual")))
         if self.cfg["mode"] == "자동검색":
             if e.scene_art == "자동":
-                return scene_effect(
-                    messages, ambient=bool(pending.get("combat_visual"))
-                )
+                if pending.get("combat_visual"):
+                    return scene_effect(messages, ambient=True)
+                return impact(messages)
             if e.scene_art in EFFECTS or e.scene_art == "눈":
                 return scene_effect(messages, forced=e.scene_art)
         return None
@@ -694,7 +711,7 @@ class Pictures:
                 strike,
                 seed,
                 getattr(e, "image_history", None),
-                local=e.scene_art == "Pillow",
+                local=e.scene_art in ("Pillow", "혼합"),
             ):
                 return effect
         if e.scene_art == "Pillow":
@@ -702,12 +719,28 @@ class Pictures:
                 self.last_failure if strike else "효과를 붙일 배역 지문이 없어요."
             )
             return {}
-        # 미검수 검색 결과와 구버전의 자동 검색 캐시는 이벤트 본문에 사용하지 않는다.
+        # 실제 타격 효과는 검색을 소비하지 않는다. 일반 장면은 범위와 일일 예산, 승인 정책을 따른다.
         choices = [strike.kind] if strike else self.event_tags(e, r, pending)
+        hint = pending.get("picture")
+        if hint in PHOTOS and hint not in EFFECTS and not strike:
+            explicit = any(hint in text for _, text in pending["messages"])
+            if (not choices and explicit) or (
+                self.cfg["mode"] == "승인만"
+                and e.scene_art == "자동"
+                and choices
+                and not pending.get("combat_visual")
+                and not impact(pending["messages"])
+            ):
+                choices = list(dict.fromkeys([*choices, hint]))
         if not choices:
             self.last = "장면 전환이나 효과가 없어 이번 사진은 생략했어요."
             return {}
         selection = []
+        registered = (
+            bool(strike) or e.scene_art in ("혼합", "허가") or not self.cfg["daily"]
+        )
+        if not registered:
+            self.pool(e, choices)
         art = await self.pick(
             ch,
             choices,
@@ -715,8 +748,26 @@ class Pictures:
             r.turns + 1,
             history=getattr(e, "image_history", None),
             selection=selection,
-            registered_only=True,
+            registered_only=registered,
         )
+        if not registered:
+            self.pool(e, choices, save=True)
+        if (
+            not art
+            and e.scene_art == "자동"
+            and self.cfg["mode"] == "자동검색"
+            and not strike
+        ):
+            transient = scene_effect(pending["messages"])
+            if transient:
+                art = await self.effect(
+                    ch,
+                    transient,
+                    digest(
+                        "auto", str(r.thread), str(r.turns), str(pending["messages"])
+                    ),
+                    getattr(e, "image_history", None),
+                )
         if not art:
             log.info(
                 "이벤트 #%s · %s턴 · 사진 생략 · %s",
@@ -889,14 +940,24 @@ class Pictures:
                 for line in v.get("act", [])
                 if isinstance(line, str)
             )
-            strike = strongest([("NPC", body)])
+            strike = impact([("NPC", body)])
             if strike:
                 seed = digest("npc", str(s.channel.id), str(s.turns + 1), body)
                 if effect := await self.effect(s.channel, strike, seed):
                     return effect
             return await self.pick(
                 s.channel,
-                [strike.kind] if strike else scene_tags(body, data.get("picture")),
+                [strike.kind]
+                if strike
+                else (
+                    scene_tags(body, data.get("picture"))
+                    or (
+                        [data["picture"]]
+                        if data.get("picture") in PHOTOS
+                        and data.get("picture") not in EFFECTS
+                        else []
+                    )
+                ),
                 "일반역극",
                 s.turns + 1,
                 registered_only=bool(strike),

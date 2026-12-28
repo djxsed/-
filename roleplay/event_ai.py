@@ -606,7 +606,7 @@ class Director:
             )
         async with self.slots, asyncio.timeout(98):
             if ops:
-                if task in ("turn", "plan", "bulletin"):
+                if task in ("turn", "plan", "beat", "bulletin", "summary"):
                     payload = await ops.kb.enrich(
                         payload, "public" if feature == "meeting" else feature
                     )
@@ -1029,6 +1029,10 @@ class Director:
             )
             if r.story:
                 data["진행_요약"] = recall(r, query, names=allowed)
+            if not r.story and not original and r.public_log:
+                prior = r.public_log.removesuffix(r.recent).strip()
+                if prior and prior not in r.recent:
+                    data["공개_기억"] = history(prior[-320:])
             data.update(continuity.context(allowed))
             data.update(response.context)
         if directed and len(allowed) > 1 and beat:

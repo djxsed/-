@@ -77,10 +77,57 @@ CREATE TABLE IF NOT EXISTS academy_events.idea_sets (
 ALTER TABLE academy_events.idea_sets ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON academy_events.idea_sets FROM PUBLIC;
 
+ALTER TABLE academy_events.applications ADD COLUMN IF NOT EXISTS applicant bigint;
+CREATE INDEX IF NOT EXISTS app_recent ON academy_events.applications(guild,applicant,updated DESC);
+CREATE TABLE IF NOT EXISTS academy_events.ticket_slots (
+ guild bigint NOT NULL, uid bigint NOT NULL, kind text NOT NULL, nonce bigint NOT NULL,
+ started timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (guild,uid,kind)
+);
+-- R15. 기존에 티켓을 명시적으로 끈 서버(category=0)의 선택은 유지한다.
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS owner_id bigint;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS kind text;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS header bigint;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS archive_message bigint;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS closed timestamptz;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS summary text;
+CREATE UNIQUE INDEX IF NOT EXISTS native_open ON academy_events.tickets(guild,owner_id,kind)
+ WHERE owner_id IS NOT NULL AND closed IS NULL;
+CREATE TABLE IF NOT EXISTS academy_events.mod_cases (
+ guild bigint NOT NULL, id bigserial PRIMARY KEY, uid bigint NOT NULL, origin text NOT NULL,
+ rule text NOT NULL, reason text NOT NULL, link text NOT NULL, state text NOT NULL, rev int NOT NULL DEFAULT 1,
+ appeal text NOT NULL DEFAULT '', due timestamptz NOT NULL DEFAULT now(), created timestamptz NOT NULL DEFAULT now(),
+ updated timestamptz NOT NULL DEFAULT now(), outcome text NOT NULL DEFAULT '', level int,
+ until_at timestamptz, message bigint, UNIQUE(guild,origin)
+);
+CREATE INDEX IF NOT EXISTS mod_open ON academy_events.mod_cases(guild,state,due);
+CREATE INDEX IF NOT EXISTS mod_person ON academy_events.mod_cases(guild,uid,created DESC);
+CREATE TABLE IF NOT EXISTS academy_events.strikes (
+ guild bigint NOT NULL, uid bigint NOT NULL, score int NOT NULL DEFAULT 0 CHECK(score BETWEEN 0 AND 5),
+ decay timestamptz, PRIMARY KEY(guild,uid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.auto_days (
+ guild bigint NOT NULL, day date NOT NULL, report text NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}',
+ stage text NOT NULL DEFAULT 'started', created timestamptz DEFAULT now(), PRIMARY KEY(guild,day)
+);
+CREATE TABLE IF NOT EXISTS academy_events.daily_counts (
+ guild bigint NOT NULL, day date NOT NULL, channel bigint NOT NULL, kind text NOT NULL,
+ n bigint NOT NULL, PRIMARY KEY(guild,day,channel,kind)
+);
+CREATE TABLE IF NOT EXISTS academy_events.posts (
+ guild bigint NOT NULL, channel bigint NOT NULL, mid bigint NOT NULL, kind text NOT NULL, created timestamptz DEFAULT now(),
+ PRIMARY KEY(guild,channel,mid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.auto_plans (
+ guild bigint NOT NULL, id bigserial PRIMARY KEY, origin text NOT NULL, body jsonb NOT NULL,
+ state text NOT NULL DEFAULT 'pending', rev int NOT NULL DEFAULT 1, message bigint, outcome text DEFAULT '',
+ updated timestamptz NOT NULL DEFAULT now(), UNIQUE(guild,origin)
+);
+CREATE INDEX IF NOT EXISTS auto_open ON academy_events.auto_plans(guild,state,updated);
+
 DO $lock$
 DECLARE t text;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['ops','jobs','audit','tickets','docs','metrics','record_flags','trash','scenes','tasks','drafts','activity','applications']
+  FOREACH t IN ARRAY ARRAY['ops','jobs','audit','tickets','docs','metrics','record_flags','trash','scenes','tasks','drafts','activity','applications','ticket_slots','mod_cases','strikes','auto_days','daily_counts','posts','auto_plans']
   LOOP
     EXECUTE format('ALTER TABLE academy_events.%I ENABLE ROW LEVEL SECURITY', t);
   END LOOP;

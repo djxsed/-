@@ -45,6 +45,9 @@ class Operations(Commands):
         self.warnings = {}
         self.next_sync = 0
         self.install()
+        from .center import Center
+
+        self.center = Center(self)
         bot.rp.ops = self
         bot.rp.engine.ops = self
 
@@ -110,7 +113,16 @@ class Operations(Commands):
             self.worker = asyncio.create_task(self.run())
 
     async def close(self):
-        tasks = [t for t in [self.worker, *self.tickets.work.values(), *self.source_batches.values()] if t]
+        tasks = [
+            t
+            for t in [
+                self.worker,
+                *self.center.tasks,
+                *self.tickets.work.values(),
+                *self.source_batches.values(),
+            ]
+            if t
+        ]
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -171,20 +183,20 @@ class Operations(Commands):
                 )
             self.cfg = result
             if "category" in patch and patch["category"]:
-                for ch in self.guild.text_channels:
-                    if self.tickets.valid(ch):
-                        await self.tickets.new(ch, baseline=True)
+                await self.baseline()
             self.kb.invalidate()
-            self.next_sync = 0
+            if "refresh" in patch:
+                self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
 
-    async def application(self, tid, status):
+    async def application(self, tid, status, applicant=None):
         if self.pool:
             await self.pool.execute(
-                """INSERT INTO academy_events.applications(guild,tid,status) VALUES($1,$2,$3)
-               ON CONFLICT(guild,tid) DO UPDATE SET status=$3,updated=now()""",
+                """INSERT INTO academy_events.applications AS a(guild,tid,status,applicant) VALUES($1,$2,$3,$4)
+               ON CONFLICT(guild,tid) DO UPDATE SET status=$3,applicant=coalesce($4,a.applicant),updated=now()""",
                 self.gid,
                 tid,
                 status,
+                applicant,
             )
 
     async def school(self, i, *, tier=None, question=None):
@@ -204,6 +216,7 @@ class Operations(Commands):
                 await self.application(
                     i.channel_id,
                     "passed" if i.channel_id in self.bot.service.passed else "pending",
+                    i.user.id,
                 )
             else:
                 text = await self.bot.service.ask(i, question, publish=True, ai=client)
@@ -236,6 +249,10 @@ class Operations(Commands):
     async def message(self, m):
         if not self.pool:
             return False
+        self.kb.discovery.observe(m)
+        if await self.center.observe(m):
+            self.hits[m.channel.id] += 1
+            return True
         if await self.tickets.accept(m):
             return True
         if m.author.bot or m.webhook_id:
@@ -255,6 +272,8 @@ class Operations(Commands):
 
     async def changed(self, cid):
         if self.pool and str(cid) in self.cfg.get("sources", {}):
+            if cid in self.pending_sources:
+                return
             await self.pool.execute(
                 "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current",
                 self.gid,
@@ -277,6 +296,7 @@ class Operations(Commands):
             self.source_batches.pop(cid, None)
 
     async def flush(self):
+        await self.center.flush()
         data = self.hits
         self.hits = Counter()
         if data:
@@ -427,6 +447,22 @@ class Operations(Commands):
             except Exception as exc:
                 await self.warn(f"역극 {r['tid']} 복원 보류 · {type(exc).__name__}")
 
+    async def baseline(self):
+        channels = [
+            (
+                self.gid,
+                ch.id,
+                ch.last_message_id if type(ch.last_message_id) is int else 0,
+            )
+            for ch in self.guild.text_channels
+            if self.tickets.valid(ch)
+        ]
+        if channels:
+            await self.pool.executemany(
+                "INSERT INTO academy_events.tickets(guild,channel,seen) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+                channels,
+            )
+
     async def startup(self):
         await self.recover_scenes()
         for e in await self.bot.events.db.active():
@@ -447,6 +483,10 @@ class Operations(Commands):
             await self.kb.refresh()
             self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
 
+        if self.cfg.get("category") and not self.cfg.get("ticket_bootstrapped"):
+            # 신규 설치 시 과거 메시지 재응답 금지. 기존 추적 중인 티켓은 미처리분만 복구한다.
+            await self.baseline()
+            await self.configure(self.bot.user.id, {"ticket_bootstrapped": True})
         await self.tickets.recover(scan=True)
         self.bot.traffic.report("초기 동기화 완료")
 
@@ -469,6 +509,7 @@ class Operations(Commands):
                     else:
                         await self.tickets.recover()
                     await self.flush()
+                    self.center.tick()
                     await self.bump()
                     await self.auto_review()
                     mins = self.cfg.get("refresh")

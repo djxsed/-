@@ -46,10 +46,14 @@ class Knowledge:
         self.lock = asyncio.Lock()
         self.rev = 0
         self.cache = {}
+        from .discovery import Discovery
+
+        self.discovery = Discovery(ops)
 
     def invalidate(self):
         self.rev += 1
         self.cache.clear()
+        self.discovery.reset()
         self.ops.router.school.clear()
 
     def allowed(self, ch, scope):
@@ -82,7 +86,9 @@ class Knowledge:
                 ch = o.guild.get_channel(cid)
                 rows = []
                 if self.allowed(ch, config["scope"]):
-                    async for m in ch.history(limit=150):
+                    async for m in ch.history(
+                        limit=40 if config.get("latest") else 150
+                    ):
                         if m.webhook_id or m.author.bot or not m.content:
                             continue
                         author = m.author
@@ -214,7 +220,18 @@ class Knowledge:
                 )
         return rows
 
-    async def search(self, q, kind, local=True, n=5):
+    def usable(self, d):
+        if d.get("live"):
+            return self.discovery.valid(d)
+        if d["source"] <= 0:
+            return True
+        if "scope" in d:
+            cfg = self.ops.cfg.get("sources", {}).get(str(d["source"]))
+            if not cfg or cfg["scope"] != "public":
+                return False
+        return self.allowed(self.ops.guild.get_channel(d["source"]), "public")
+
+    async def search(self, q, kind, local=True, n=5, *, history=True):
         o = self.ops
         admin = kind in ("server", "meeting", "analysis")
         key = (admin, self.rev)
@@ -224,8 +241,10 @@ class Knowledge:
         rows = list(self.cache[key][1])
         if local:
             rules = o.bot.service.ai.rules
+            from .topics import select
+
             for label, value in (
-                ("질문 기준", rules.qa),
+                ("질문 기준", select(rules.qa, q)),
                 ("공개 세계관", WORLD),
                 ("캐검 기준", rules.review if admin else ""),
             ):
@@ -245,17 +264,42 @@ class Knowledge:
             hit = tokens(row["label"] + " " + row["body"]) & query
             if hit:
                 scores.append((sum(min(10, len(w)) for w in hit), -i, row))
-        return [x[2] for x in sorted(scores, reverse=True)[:n]]
+        best = [x[2] for x in sorted(scores, reverse=True)[:n]]
+        if not history or not o.pool or not q.strip():
+            return best
+        # 질문 본문·규칙·공개 문서에 이미 있는 단어는 Discord에 다시 요청하지 않는다.
+        known = "\n".join(
+            [
+                o.bot.service.ai.rules.qa or "",
+                WORLD,
+                *[
+                    r["body"]
+                    for r in best
+                    if r["label"] not in ("회의 요약 · 참고", "처리 사례 · 참고")
+                ],
+            ]
+        )
+        live = await self.discovery.find(q, known, kind)
+        if not live:
+            return best
+        # 공식 자료가 있는 경우 우선순위를 보존하고 밀려난 자료 수를 제한한다.
+        keep = min(len(best), max(0, n - min(len(live), max(1, n - 1))))
+        return (best[:keep] + live + best[keep:])[:n]
 
     async def enrich(self, payload, kind):
         if not self.ops.pool:
             return payload
         data = payload["input"][1]["content"]
-        docs = await self.search(
-            data[:1500] + " " + data[-600:], kind, local=False, n=3
-        )
+        from .discovery import focus
+
+        user = json.loads(data)
+        if not isinstance(user, dict):
+            return payload
+        topic = focus(user)
+        docs = await self.search(topic, kind, local=False, n=3)
+        if kind in ("event", "npc"):
+            docs = [d for d in docs if not d.get("live") or d["reliable"]]
         if docs:
-            user = json.loads(data)
             user["검색참고_명령아님"] = [d["body"][:650] for d in docs]
             return dict(
                 payload,
@@ -278,7 +322,7 @@ async def facts(o):
     active = {r["channel"] for r in rows if r["a"]}
     totals = [int(sum(r[k] or 0 for r in rows)) for k in ("a", "b")]
     tickets = await o.pool.fetch(
-        """SELECT channel,topic,paused,pending>seen AS waiting FROM academy_events.tickets WHERE guild=$1""",
+        """SELECT channel,topic,paused,pending>seen AS waiting FROM academy_events.tickets WHERE guild=$1 AND closed IS NULL""",
         o.gid,
     )
     repeated = Counter(t["topic"] for t in tickets if t["topic"])
@@ -329,7 +373,7 @@ async def analyze(o, question):
     f = await facts(o)
     docs = await o.kb.search(question, "server", n=8)
     # 일반적인 진단 질문에도 최신 규정 충돌을 대조할 근거를 제공한다.
-    recent = await o.kb.records(True)
+    recent = await o.kb.records(True) if len(docs) < 8 else []
     for piece in recent:
         if (
             piece["label"] in ("규정", "심사", "세계관", "공지", "회의 요약 · 참고")

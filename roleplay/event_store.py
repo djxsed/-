@@ -303,7 +303,9 @@ class Archive:
                 ).read_text(encoding="utf8")
             )
             await c.execute(
-                "INSERT INTO academy_events.ops(guild) VALUES($1) ON CONFLICT DO NOTHING",
+                """INSERT INTO academy_events.ops AS o(guild,config) VALUES($1,'{"category":1366194804802715728}')
+                   ON CONFLICT(guild) DO UPDATE SET config='{"category":1366194804802715728}'::jsonb || o.config
+                   WHERE NOT o.config ? 'category'""",
                 self.guild,
             )
             await c.execute(

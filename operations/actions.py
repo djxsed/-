@@ -147,6 +147,8 @@ def buttons(j):
 def card(j):
     b = j["body"]
     kind = "티켓" if j["kind"] == "ticket" else "회의"
+    if b.get("qa"):
+        kind = "질의응답"
     if b.get("number"):
         kind = f"제안 {b['number']}번"
     emb = discord.Embed(
@@ -459,7 +461,7 @@ async def apply(o, b, undo=False):
         raise Notice("자동 실행 범위를 벗어났어요.")
     old = b["value" if undo else "before"]
     new = b["before" if undo else "value"]
-    if await current(o, b) != old:
+    if a not in ("역할지급", "역할회수") and await current(o, b) != old:
         raise Notice("미리보기 이후 값이 바뀌어 중단했어요.")
     if a in ("역할지급", "역할회수"):
         member, role = await subject(o, b)
@@ -510,12 +512,29 @@ async def send_text(o, b, key):
     if not b.get(key):
         raise Notice("전송 내용이 비어 있어요.")
     ch = channel(o, b["dest"])
+    if b.get("qa"):
+        if ch.id != o.bot.service.cfg.qa:
+            raise Notice("질의응답방에서만 답할 수 있어요.")
+        msg = await ch.send(
+            clip(b[key], 1600),
+            reference=ch.get_partial_message(b["reply_id"]).to_reference(
+                fail_if_not_exists=False
+            ),
+            allowed_mentions=NO_PINGS,
+            suppress_embeds=True,
+        )
+        return msg.id
     if b.get("ticket"):
         if not o.tickets.valid(ch) or ch.id != b["ticket"]:
             raise Notice("티켓 범위가 변경됐어요.")
-    msg = await ch.send(
-        clip(b[key], 1650), allowed_mentions=NO_PINGS, suppress_embeds=True
-    )
+    if not b.get("ticket") and ch.id == o.cfg.get("announce") and hasattr(o, "center"):
+        from .publishing import post
+
+        msg = await post(o, "공지", ch, clip(b[key], 1650), o.bot.user.id)
+    else:
+        msg = await ch.send(
+            clip(b[key], 1650), allowed_mentions=NO_PINGS, suppress_embeds=True
+        )
     return msg.id
 
 
@@ -546,7 +565,7 @@ async def execute(o, j, user, op):
             b["manual"] = True
         result = await change(o, j, user.id, state, BUTTONS[op])
         if j["kind"] == "ticket" and op in ("direct", "resume", "complete", "reject"):
-            if b["action"] == "답변" or b.get("combined"):
+            if b.get("ticket") and (b["action"] == "답변" or b.get("combined")):
                 await o.tickets.pause(b["ticket"], op == "direct", user.id)
         return result
     if op == "plan":
@@ -609,7 +628,7 @@ async def execute(o, j, user, op):
                 state = "approved"
             elif op == "update":
                 b["update_id"] = await send_text(o, b, "text")
-                if j["kind"] == "ticket":
+                if b.get("ticket"):
                     await o.tickets.pause(b["ticket"], False, user.id)
             elif op == "undo":
                 await apply(o, b, True)
@@ -632,7 +651,7 @@ async def execute(o, j, user, op):
                     sending = True
                     b["update_id"] = await send_text(o, b, "text")
                     sending = False
-                    if j["kind"] == "ticket":
+                    if b.get("ticket"):
                         await o.tickets.pause(b["ticket"], False, user.id)
             else:
                 raise Notice("작업을 확인하세요.")

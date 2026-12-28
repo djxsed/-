@@ -167,6 +167,7 @@ def actions(e):
             ("edit", "내용 수정"),
             ("fields", "항목 편집"),
             *((k, val[0]) for k, val in SETTINGS.items()),
+            ("dates", "종료 시각"),
             ("detail", "상세 보기"),
         ]
     if e.state == "draft":
@@ -189,6 +190,8 @@ def actions(e):
     if e.retry or e.deferred or any(r.failures for r in e.rooms):
         items.append(("retry", "재시도"))
     if e.state == "live":
+        if not e.closing:
+            items.append(("dates", "종료 시각"))
         items.append(("detail", "상세 보기"))
     return items
 
@@ -268,7 +271,9 @@ def controls(e):
             style = discord.ButtonStyle.primary
         btn = discord.ui.Button(
             row=(
-                0
+                3
+                if action in ("venue", "delivery")
+                else 0
                 if action in ("edit", "fields", "timing", "style", "layout")
                 else 1
                 if action in ("dates", "entry", "detail", "retry", "write")
@@ -283,6 +288,23 @@ def controls(e):
 
 
 SETTINGS = {
+    "venue": (
+        "장소·모델",
+        [
+            ("장소", "place", "장소명 · 포럼 동시 변경 시 이동"),
+            ("포럼", "forum", "대표 포럼 ID 또는 채널 멘션"),
+            ("사진", "picture", "모집 배경 · 자동 / 없음 / 장소 종류"),
+            ("모델", "model", "서버 기본 / 무료 / 모델 ID 또는 등급"),
+        ],
+    ),
+    "delivery": (
+        "모집·알림",
+        [
+            ("모집채널", "news", "모집 채널 ID · 게시 전에만 변경"),
+            ("알림역할", "notify", "알림 역할 ID · 기존 공지에 재멘션 안 함"),
+            ("진행분", "duration", "일정 미지정 시 승인 후 진행 시간(분)"),
+        ],
+    ),
     "timing": (
         "진행 설정",
         [
@@ -302,7 +324,7 @@ SETTINGS = {
             (
                 "지문사진",
                 "scene_art",
-                "지문 사진 · 자동 / Pillow / 없음 / 종류 / 승인 번호·주소",
+                "지문 사진 · 자동 / Pillow / 혼합 / 허가 / 없음 / 번호",
             ),
             ("선작성", "prewrite", "30초 전 선작성 · 켜기 / 끄기 (재작성 비용 주의)"),
         ],
@@ -435,6 +457,8 @@ class SettingsEditor(discord.ui.Modal):
         self.keep = set()
         for key, attr, label in self.fields:
             value = getattr(e, attr)
+            if key == "모델" and not e.model_locked:
+                value = "서버 기본"
             if key == "출력토큰" and value == -1:
                 value = "최대"
             if isinstance(value, bool):
@@ -470,7 +494,26 @@ class SettingsEditor(discord.ui.Modal):
                 not value and (key in self.keep or key == "지문분량")
             ):
                 continue
-            if key == "출력토큰" and value in ("최대", "모델최대"):
+            if key in ("포럼", "모집채널", "알림역할"):
+                val = value.strip("<#@&!>")
+                if not val.isdecimal() or len(val) > 20:
+                    raise Notice("채널 또는 역할 ID를 숫자로 넣어 주세요.")
+                value = int(val)
+                if key == "포럼":
+                    value = i.guild.get_channel(value)
+                    if not isinstance(value, discord.ForumChannel):
+                        raise Notice("이 서버의 포럼을 지정해 주세요.")
+            elif key == "진행분":
+                value = line_limit(value)
+                if not 1 <= value <= 10080:
+                    raise Notice("진행 시간은 1분에서 7일 사이로 지정해 주세요.")
+            elif key == "사진" and value not in ("자동", "없음", *PLACES):
+                raise Notice(
+                    "모집 배경은 자동, 없음 또는 "
+                    + ", ".join(PLACES)
+                    + " 중에서 선택해 주세요."
+                )
+            elif key == "출력토큰" and value in ("최대", "모델최대"):
                 value = -1
             elif key in (
                 "대사줄",
@@ -507,7 +550,9 @@ class Editor(discord.ui.Modal):
 
             from .event_ai import KST
 
-            for label, t in [("시작", e.start), ("종료", e.end)]:
+            self.date_keys = ["종료"] if e.state == "live" else ["시작", "종료"]
+            for label in self.date_keys:
+                t = e.start if label == "시작" else e.end
                 value = (
                     datetime.fromtimestamp(t, KST).strftime("%Y-%m-%d %H:%M")
                     if t
@@ -559,7 +604,7 @@ class Editor(discord.ui.Modal):
         await i.response.defer(thinking=True, ephemeral=True)
         await engine.guard(i)
         keys = (
-            ["시작", "종료"]
+            self.date_keys
             if self.dater
             else ["제목", "소개", "등장인물", "스토리", "기타"]
         )
@@ -784,7 +829,9 @@ class Events(Engine):
         try:
             async with asyncio.timeout(2):
                 await self.guard(i)
-                options = [(v, v) for v in ("자동", "Pillow", "없음", *PHOTOS)]
+                options = [
+                    (v, v) for v in ("자동", "Pillow", "혼합", "허가", "없음", *PHOTOS)
+                ]
                 options.extend(
                     (f"{p['tag']} · #{k}", k)
                     for k, p in reversed(list(self.api.photos.items()))
@@ -1456,7 +1503,7 @@ class Events(Engine):
         묶음수="혼합 방식에서 마감 전 진행할 유효 댓글 수 · 기본 3개",
         대사줄="메시지 하나의 대사 줄 수 · 0은 자동, 초과분은 이어서 전송",
         행동줄="메시지 하나의 행동 줄 수 · 0은 자동, 초과분은 이어서 전송",
-        지문사진="자동, Pillow(직접 그린 효과만), 없음, 종류 또는 승인 사진 번호·주소 · 이미지 설정 간격 적용",
+        지문사진="자동, Pillow, 혼합, 허가, 없음, 종류 또는 승인 사진 번호·주소 · 이미지 설정 간격 적용",
         선작성="시간·혼합에서 마감 30초 전 초안 작성 · 새 지문이 오면 재작성 비용이 추가될 수 있어요",
         지문분량="장면별 분량이나 서술 방식 · 예시 행동은 자세히, 대사는 짧게",
         출력토큰="모델에 요청할 한 턴의 최대 토큰 수 · 생략하면 기본값, 유료 모델은 비용 주의",
@@ -1726,13 +1773,57 @@ class Events(Engine):
         )
 
     async def click(self, i, eid, rev, action):
-        if action not in ("edit", "fields", "dates", "write", *SETTINGS):
+        popup = action in ("edit", "fields", "dates", *SETTINGS)
+        if not popup:
             await i.response.defer(thinking=True, ephemeral=True)
-        await self.guard(i)
-        e = await self.db.get(eid)
+            await self.guard(i)
+            e = await self.db.get(eid)
+        else:
+            if not self.db or not in_management(i, self.api.cfg):
+                await self.guard(i)
+
+            # 모달은 지연 응답 후 직접 열 수 없으므로 느린 DB에서는 준비된 전용 버튼을 건넨다.
+            async def load():
+                await self.guard(i, admin=False)
+                return await self.db.get(eid)
+
+            request = asyncio.create_task(load())
+            try:
+                ready, _ = await asyncio.wait([request], timeout=1.65)
+                if not ready:
+                    await i.response.defer(thinking=True, ephemeral=True)
+                e = await request
+            finally:
+                if not request.done():
+                    request.cancel()
+            if not ready:
+                if action not in dict(actions(e)):
+                    raise UpdatedPanel(e)
+                view = discord.ui.View(timeout=180)
+                button = discord.ui.Button(
+                    label=dict(actions(e))[action] + " 열기",
+                    style=discord.ButtonStyle.primary,
+                )
+
+                async def launch(interaction):
+                    if interaction.user.id != i.user.id:
+                        return
+                    if action == "fields":
+                        await open_text(interaction, e)
+                    else:
+                        await interaction.response.send_modal(
+                            SettingsEditor(e, action)
+                            if action in SETTINGS
+                            else Editor(e, action == "dates")
+                        )
+
+                button.callback = launch
+                view.add_item(button)
+                return await i.edit_original_response(
+                    content="최신 설정을 불러왔어요. 여기서 열어 주세요.", view=view
+                )
         if action == "write" and e.kind == STANDARD and e.state == "draft":
             await self.guard(i, admin=True)
-            await i.response.defer(thinking=True, ephemeral=True)
             return await show_writer(i, e)
         # 조회와 편집은 언제나 방금 읽은 데이터로 연다. 실행 버튼만 버전을 검사한다.
         if action not in dict(actions(e)):
@@ -1741,8 +1832,12 @@ class Events(Engine):
             return await self.show(e, i.channel, detail=i)
         if e.version != rev and action not in ("edit", "fields", "dates", *SETTINGS):
             raise UpdatedPanel(e)
-        if e.kind == STANDARD and action in ("accept", "next", "dates"):
-            await self.guard(i, admin=True)
+        if (
+            e.kind == STANDARD
+            and action in ("accept", "next", "dates")
+            and not i.user.guild_permissions.administrator
+        ):
+            raise Notice("스탠다드 일정은 관리자 권한이 필요해요.")
         if action == "fields":
             return await open_text(i, e)
         if action in SETTINGS:
@@ -1932,7 +2027,7 @@ class Events(Engine):
         묶음수="혼합 방식에서 마감 전 진행할 유효 댓글 수 · 기본 3개",
         대사줄="메시지 하나의 대사 줄 수 · 0은 자동, 초과분은 이어서 전송",
         행동줄="메시지 하나의 행동 줄 수 · 0은 자동, 초과분은 이어서 전송",
-        지문사진="자동, Pillow(직접 그린 효과만), 없음, 종류 또는 승인 사진 번호·주소 · 이미지 설정 간격 적용",
+        지문사진="자동, Pillow, 혼합, 허가, 없음, 종류 또는 승인 사진 번호·주소 · 이미지 설정 간격 적용",
         선작성="시간·혼합에서 마감 30초 전 초안 작성 · 새 지문이 오면 재작성 비용이 추가될 수 있어요",
         지문분량="지문 분량이나 서술 방식 · - 입력 시 초기화",
         지문양식="기본 극본체, 장면에 맞춰 자동 또는 지문분량에 적은 직접 양식",
@@ -2003,7 +2098,7 @@ class Events(Engine):
             return await self.ok(
                 i,
                 summary
-                + "\n**내용 수정**으로 한꺼번에, **항목 편집**으로 긴 원문이나 인물별 설정을 고쳐요.",
+                + "\n**항목 편집**은 긴 원문과 인물 설정, **장소·모델**은 포럼과 모델을 바꿔요. 게시한 대사는 /이벤트 지문수정에서 고칠 수 있어요.",
                 panel=e,
             )
         await self.edit(i, 번호, None, opts)
@@ -2111,6 +2206,23 @@ class Events(Engine):
                 or ("장소" in opts and not e.rooms and e.kind == STANDARD)
             ):
                 await self.guard(i, admin=True)
+            if {"모집채널", "알림역할", "진행분"} & set(opts):
+                await self.guard(i, admin=True)
+                if "모집채널" in opts:
+                    if e.recruitment or e.state not in ("draft", "scheduled", "missed"):
+                        raise Notice(
+                            "이미 게시한 모집 글은 기존 신청과 연결되어 있어요. 게시 전 채널만 바꿀 수 있어요."
+                        )
+                    e.news = opts["모집채널"]
+                if "알림역할" in opts:
+                    e.notify = opts["알림역할"]
+                if "진행분" in opts:
+                    if e.start or e.state != "draft":
+                        raise Notice(
+                            "예약 또는 진행 중인 회차는 일정 버튼에서 종료 시각을 바꿔 주세요."
+                        )
+                    e.duration = opts["진행분"]
+                self.api.targets(e)
             if timing:
                 if e.closing and e.state == "live":
                     raise Notice("이미 회차 마감 요청이 접수됐어요.")
@@ -2825,7 +2937,7 @@ class Events(Engine):
             "기존 이벤트는 /이벤트 업데이트에서 번호를 선택해요. 진행·정지 중에는 **항목 편집**에서 긴 원문과 인물 설정을 고쳐요. **표현 양식**에서 기본·자동·직접, 들여쓰기와 출력 토큰을 바꿔요. 직접 양식은 지문 설정의 문체와 분량 칸에 적어요. 시간·지문·혼합 중 선택. 0초는 지문 도착 시 진행, 줄 수 0은 자동이에요. 마감 전 댓글이 바뀌면 선작성 비용이 추가될 수 있어요.\n"
             "게시된 주연 지문은 관리자가 메시지 링크를 복사해 /이벤트 지문수정 → 원문 편집으로 고쳐요.\n"
             "**5 · 마감**  정시 또는 `지금 회차 마감` 후 자동 요약돼요. 다음 화를 열거나 `완결 확정`을 눌러요.\n"
-            "**자동화**  `/이미지 설정`에서 장면 사진 범위와 간격을 정해요. 지문사진에 자동·Pillow·없음·종류·승인 번호·등록 주소를 쓸 수 있어요. Pillow는 검색 없이 매 지정 턴에 효과나 분위기 컷만 그려요. `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
+            "**자동화**  `/이미지 설정`에서 장면 사진 범위와 간격을 정해요. 지문사진에 자동·Pillow·혼합·허가·없음·종류·승인 번호·등록 주소를 쓸 수 있어요. Pillow는 검색 없이 매 지정 턴에 효과나 분위기 컷만 그려요. `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "
             "참여자는 `/역극조회`로 게시된 기록을 검색해요. `/이벤트 삭제`는 종료 건을 휴지통에 넣어요. /운영 공고수정으로 기존 공고를 갱신해요.",
             ephemeral=True,

@@ -438,7 +438,7 @@ class Engine:
                     due = set()
                     if self.scan_at <= t:
                         due.update(await self.db.due())
-                        self.scan_at = t + 5
+                        self.scan_at = t + (8 if self.wakes else 30)
                     for eid, (alarm, tids) in self.wakes.items():
                         if alarm <= t or any(
                             self.signals.get(tid, t + 1) <= t for tid in tids
