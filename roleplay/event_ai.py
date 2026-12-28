@@ -606,7 +606,7 @@ class Director:
             )
         async with self.slots, asyncio.timeout(98):
             if ops:
-                if task in ("turn", "plan", "bulletin"):
+                if task in ("turn", "plan", "beat", "bulletin", "summary"):
                     payload = await ops.kb.enrich(
                         payload, "public" if feature == "meeting" else feature
                     )

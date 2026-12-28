@@ -217,6 +217,38 @@ class Daily:
                 o.gid,
             )
 
+    async def pending_report(self, hours):
+        # 담당자가 해결하지 못한 건만 정리한다. 소명 대기 중인 주의에는 재촉하지 않는다.
+        rows = await self.o.pool.fetch(
+            """
+            WITH work AS (
+            SELECT '문의' AS label,id,updated FROM academy_events.jobs WHERE guild=$1 AND kind='ticket'
+              AND state IN ('pending','approved','hold','failed','uncertain')
+            UNION ALL SELECT '경고·이의',id,updated FROM academy_events.mod_cases WHERE guild=$1
+              AND state IN ('review','appeal','blocked','failed')
+            UNION ALL SELECT '운영안',id,updated FROM academy_events.auto_plans WHERE guild=$1
+              AND state IN ('pending','failed')
+            UNION ALL SELECT '회의 제안',id,updated FROM academy_events.jobs WHERE guild=$1 AND kind='meeting'
+              AND state IN ('pending','approved','hold','failed','uncertain'))
+            SELECT label,count(*) AS total, (array_agg(id ORDER BY updated,id))[1:5] AS ids,min(updated) AS oldest
+            FROM work WHERE updated<=now()-make_interval(hours=>$2) GROUP BY label ORDER BY min(updated)
+            """,
+            self.o.gid,
+            hours,
+        )
+        if not rows:
+            return ""
+        entries = []
+        for row in rows:
+            nums = ", ".join(f"#{n}" for n in row["ids"])
+            entries.append(
+                f"{row['label']} {row['total']}건 · {nums} · 최장 <t:{int(row['oldest'].timestamp())}:R>"
+            )
+        return (
+            "\n".join(entries)
+            + "\n-# 문의·회의는 /운영 처리목록, 경고·운영안은 /자동화 검토에서 확인해 주세요."
+        )
+
     async def report(self, day):
         o = self.o
         data = await self.data(day)
@@ -244,7 +276,13 @@ class Daily:
         totals += f"\n전날 문의 종료 {results['closed']} · 경고 적용 {results['warnings']} · 해제·취소 {results['cleared']}"
         out = {}
         if count and o.cfg.get("daily", True):
-            refs = await o.kb.search("하람고 세계관 역극 활동 참여", "qa", n=3)
+            from .discovery import focus
+
+            topic = focus(data.get("최근표본", []))
+            refs = await o.kb.search(
+                topic or "하람고 세계관 역극 활동 참여", "qa", n=4, history=bool(topic)
+            )
+            refs = [r for r in refs if not r.get("live") or r["reliable"]]
             try:
                 out = await o.router.ask(
                     "meeting",
@@ -274,8 +312,11 @@ class Daily:
                 await o.warn(
                     f"일일 분석을 집계로 대체했어요. 모델 확인 · {type(exc).__name__}"
                 )
-            if out:
+            if out and all(o.kb.usable(d) for d in refs):
                 await self.outputs(day, out, refs)
+            elif out:
+                out = {}
+                await o.warn("일일 분석 도중 자료가 바뀌어 게시를 보류했어요.")
         summary = (
             totals
             + "\n"
@@ -289,8 +330,11 @@ class Daily:
             dump(count),
         )
         if o.cfg.get("daily", True):
+            hours = o.cfg.get("queue_hours", 24)
+            late = await self.pending_report(hours) if hours else ""
+            notice = (f"\n**{hours}시간 이상 대기**\n" + late) if late else ""
             await o.staff_channel().send(
-                f"**{day} 운영 요약** · 한국 시간\n" + summary,
+                f"**{day} 운영 요약** · 한국 시간\n" + summary + notice,
                 allowed_mentions=NO_PINGS,
             )
         return summary
@@ -315,7 +359,7 @@ class Daily:
                 if o.cfg.get("media") == "허가" and not o.cfg.get("photo"):
                     auto = False
             elif name == "FAQ":
-                if not any(v in x["body"] for x in refs):
+                if not any(not x.get("live") and v in x["body"] for x in refs):
                     continue
                 b["label"] = "FAQ · 활동 안내"
             elif name == "프롬프트":

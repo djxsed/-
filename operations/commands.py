@@ -68,7 +68,11 @@ class Commands:
             ("자료", "규정·FAQ·공지 등 수집 또는 제외 채널 지정", self.source),
             ("갱신", "지정 채널에서 최신 운영진 문서 수집", self.sync),
             ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
-            ("채팅요약", "채널·포스트의 지정 구간을 무료 모델로 요약 · 본인에게만 표시", self.chat_summary),
+            (
+                "채팅요약",
+                "채널·포스트의 지정 구간을 무료 모델로 요약 · 본인에게만 표시",
+                self.chat_summary,
+            ),
             ("티켓", "티켓 응답 상태와 채널 권한 점검 · 중지 또는 재개", self.ticket),
             (
                 "제안",
@@ -311,7 +315,14 @@ class Commands:
             if 유형 in ("사례", "회의") and scope == "public":
                 raise Notice("사례와 회의는 관리실 범위로만 등록하세요.")
             d[key] = {"scope": scope, "label": 유형, "latest": 최신한건}
-        await self.configure(i.user.id, {"sources": d})
+        removed = set(self.cfg.get("source_removed", []))
+        if 유형 == "제외":
+            removed.add(채널.id)
+        else:
+            removed.discard(채널.id)
+        await self.configure(
+            i.user.id, {"sources": d, "source_removed": sorted(removed)}
+        )
         if 유형 == "제외":
             await self.pool.execute(
                 "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2",

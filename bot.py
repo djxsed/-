@@ -172,6 +172,7 @@ class AcademyBot(discord.Client):
         await self.traffic.login(attempt)
 
     async def on_thread_delete(self, thread):
+        self.ops.kb.discovery.reset()
         if (
             thread.parent_id == self.service.cfg.forum
             and thread.guild.id == self.server.id
@@ -204,7 +205,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R15 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R16 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -301,6 +302,7 @@ class AcademyBot(discord.Client):
             await self.check_post_change(thread)
 
     async def on_guild_channel_delete(self, channel):
+        self.ops.kb.discovery.reset()
         if self.ops.tickets.valid(channel):
             await self.ops.center.support.removed(channel.id)
 
@@ -308,6 +310,7 @@ class AcademyBot(discord.Client):
         await self.ops.tickets.new(channel)
 
     async def on_guild_channel_update(self, before, after):
+        self.ops.kb.discovery.reset()
         if self.ops.tickets.valid(after):
             await self.ops.tickets.new(after)
             if (
@@ -354,6 +357,7 @@ class AcademyBot(discord.Client):
 
     async def on_raw_message_edit(self, payload):
         if payload.guild_id == self.server.id and "content" in payload.data:
+            self.ops.kb.discovery.discard({payload.message_id})
             await self.ops.changed(payload.channel_id)
         if "content" not in payload.data:
             return
@@ -375,6 +379,7 @@ class AcademyBot(discord.Client):
         if payload.guild_id != self.service.cfg.guild:
             return
         await self.ops.changed(payload.channel_id)
+        self.ops.kb.discovery.discard(deleted)
         self.ops.tickets.deleted(deleted)
         self.ops.center.deleted.update(deleted)
         self.rp.engine.deleted(payload.channel_id, deleted)

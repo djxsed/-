@@ -138,7 +138,9 @@ class Moderation:
             return
         try:
             async with self.slots:
-                refs = await o.kb.search(rule + " 금지 규칙", "qa", local=False, n=2)
+                refs = await o.kb.search(
+                    rule + " 금지 규칙", "qa", local=False, n=2, history=False
+                )
                 out = await o.router.ask(
                     "server",
                     "운영 규칙 위반만 분류한다. 신고·인용·비판·일반 농담·일회성 욕·역극·창작 대사는 제외한다. 수위방에서는 심각한 실제 피해만 본다. 모호하면 definite=false. quote는 원문, reason은 위반 근거다.",
