@@ -10,7 +10,7 @@ from .event_acting import can_speak
 from .event_continuity import snapshot
 from .event_performance import _key, _overlap, battle_context, past_actions
 from .event_scene import safe_fragment, staged
-from .event_style import MARKER, QUOTED, action_only, sound_only, take_order
+from .event_style import MARKER, QUOTED, action_only, outcomes, sound_only, take_order
 
 MEMORY_RULE = """화자_구분은 현재 접수의 원문 행 번호 기준이다. 이번_지문은 참가자들이 쓴 글이다. 각 행의 나·내·나는 그 행의 화자이고, roles 안의 나는 그 roles.name이다. 지문 속 인용·효과음·다른 참가자에게 건넨 말은 내 대사가 아니다. 직전 장면, 과거 주연의 대사나 설정 예문을 방금 들은 말로 오인해 대답하지 않는다.
 확정_제약은 마지막 공개 상태다. 자세·물건·부상에 변화가 있으면 그 원인과 과정부터 쓴다. 처리한 공격을 다시 판정하지 않는다. 시야가 가려지면 소리와 마지막 위치로 대응한다. 발소리만으로 주인이나 의도를 단정하지 않는다.
@@ -39,7 +39,7 @@ _CHANGES = (
     ("퇴장·이동", r"퇴장|떠난|사라[지진]|이동한|들어선|도착|빠져나"),
     ("준비", r"준비\s*운동|자세를\s*(?:잡|고쳐)|준비한|준비를"),
     ("연대·협상", r"동맹|동료|휴전|화합|협력|협상|결별|배신"),
-    ("회복·처치", r"치료|회복|지혈|수리|응급처치"),
+    ("회복·처치", r"치료(?!법)|회복(?!력)|지혈|수리|응급처치"),
     ("인계·소유", r"건네|건넨|건넸|넘겨|빼앗|가져간|맡긴|돌려준"),
     (
         "이전 충돌의 여파",
@@ -148,6 +148,15 @@ def intake(lines, profile):
             for c in clauses
         ):
             actions.append("추정·시도·불발(미확정)")
+        actions.extend(outcomes(text))
+        if (
+            "퇴장·이동" in actions
+            and re.search(
+                r"(?:옆|뒤|측면|앞|배후|사각)(?:으?로|을|를|까지)?\s*이동", certain
+            )
+            and not re.search(r"퇴장|떠난|빠져나", certain)
+        ):
+            actions[actions.index("퇴장·이동")] = "위치 변경"
         targets = [n for n in people if n != who and n in visible]
         for target in targets:
             obj = re.escape(target) + r"[을를]\s*"
@@ -165,7 +174,7 @@ def intake(lines, profile):
         topics = list(
             dict.fromkeys(
                 re.findall(
-                    r"열쇠|유물|단서|목걸이|반지|증거|봉인|암호|계약|휴전|동료|협력|약속|배신|목표|거래|회복|부상|참사|사망",
+                    r"열쇠|유물|단서|목걸이|반지|증거|봉인|암호|계약|휴전|동료|협력|약속|배신|목표|거래|회복(?!력)|부상|참사|사망",
                     text,
                 )
             )
@@ -269,6 +278,24 @@ def remember_turn(e, r, p):
     story = r.story
     if story.get("last") == key:
         return
+    # 새로 만든 연기만 최근 몇 턴 동안 메시지 ID에 연결한다. 참가자 원문은 보관하지 않는다.
+    if p.get("posted"):
+        posts = story.setdefault("posts", [])
+        posts.append(
+            {
+                "turn": key,
+                "before": snapshot(e, r),
+                "rows": [
+                    [p["posted"].get(str(j), 0), name, body]
+                    for j, (name, body) in enumerate(p["messages"])
+                ],
+            }
+        )
+        while len(posts) > 1 and (
+            len(posts) > 8
+            or sum(len(body) for item in posts for _, _, body in item["rows"]) > 20000
+        ):
+            posts.pop(0)
     story["physical"] = snapshot(e, r, p["messages"])
     said = story.setdefault("said", [])
     said.append(
@@ -582,7 +609,12 @@ def combat_history(e, r, names, profile, data):
         # 공격이 끝난 턴에도 기술 사용·소모는 보존하고, 방어 표지를 다음 동작으로 오인하지 않게 한다.
         moves = records.get("최근기술", [])
         if not fresh:
-            moves = [_MARKS.sub("", x).strip() for x in moves]
+            # 지난 타격의 대상과 궤도를 현재 공격처럼 다시 제시하지 않는다.
+            moves = [
+                _MARKS.sub("", x).strip()
+                for x in moves
+                if re.search("재사용|소모|쿨타임|일회용|사용 불가", x)
+            ]
         if not r.turns and not r.after and e.episode > 1:
             # 새 회차는 기술의 소모만 보존한다. 직전 타격의 애니메이션은 재입력하지 않는다.
             moves = [
@@ -655,6 +687,19 @@ def _actor_history(e, r):
         for line in re.split(r"(?<=[.?!。])\s+", action):
             if len(_key(line)) >= 14:
                 actions.setdefault(speaker, []).append(_key(line))
+    # 최근 몇 턴에 걸쳐 같은 동작을 한 줄씩 끌어와 재조립하는 경우도 잡는다.
+    for turn in r.story.get("timeline", [])[-4:]:
+        for row in turn.get("결과", []):
+            name, _, body = row.partition(" · ")
+            if name in e.cast:
+                for fragment in body.split(" / "):
+                    if (
+                        not fragment.startswith(
+                            ("주연 본인 발언", "발언 요지", "미확정")
+                        )
+                        and len(_key(fragment)) >= 14
+                    ):
+                        actions.setdefault(name, []).append(_key(fragment))
     return said, actions
 
 
@@ -730,7 +775,9 @@ def review_replay(e, r, out, profile, changes, *, apply=False):
                 repeat = True
                 continue
             for bit in re.split(r"(?<=[.?!。])\s+", line):
-                if not incoming and _same_action(bit, previous):
+                if _same_action(bit, previous) and (
+                    not incoming or (len(_key(bit)) >= 18 and not MARKER.search(bit))
+                ):
                     repeat = True
                     continue
                 kept.append(bit)

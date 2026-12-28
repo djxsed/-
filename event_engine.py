@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import random
 import re
 import secrets
-import time
+from contextlib import asynccontextmanager
+from copy import deepcopy
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -21,6 +21,7 @@ from service import NO_PINGS, plain
 
 from .artwork import Pictures
 from .bulletin import Bulletins
+from .event_acting import actor_script
 from .event_ai import (
     SCENE_REV,
     Director,
@@ -45,11 +46,13 @@ from .event_discord import (
     link,
     report_text,
 )
+from .event_memory import remember_turn
+from .event_performance import battle_page, remember_battle
 from .event_recovery import PAUSED, ensure_location, queue_relocation
 from .event_routes import auto_forum_name, key
-from .event_scene import staged
+from .event_scene import major_beat, performance_profiles, staged
 from .event_store import Archive, Event, now
-from .event_style import format_parts, labeled_move, stage_line
+from .event_style import format_parts, has_sound, take_order
 from .event_timing import (
     PREPARE_SECONDS,
     RESCAN,
@@ -125,7 +128,7 @@ def new_event(
         plot=draft_field(plot),
         composing=composing,
         panel=not composing,
-        cast=cast,
+        cast=deepcopy(cast),
         place=draft_field(place).replace("\n", " "),
         forum=forum or cfg["forum"],
         category=cfg.get("category") or 0,
@@ -153,6 +156,7 @@ def restart(e):
     e.guests.clear()
     e.public_text = ""
     for r in e.rooms:
+        r.last_twist = -10
         r.after = r.turns = r.retry = r.failures = r.idle = r.slow = r.deadline = 0
         # 전원 이동이 끝난 이전 장소에 다음 화를 다시 열지 않는다.
         r.done = bool(not r.leads and any(x.leads for x in e.rooms if x.linked))
@@ -173,51 +177,61 @@ def restart(e):
 def event_dialogue(e, r, out, final):
     """지문과 전송 진행 상태를 묶어 먼저 저장한다. 웹훅 이름은 운영진의 명단에서만 고른다."""
     messages = []
-    intro = "\n".join(
-        stage_line(line, mode=e.style_mode, indent=e.indent)
-        for line in clean(out["narration"]).splitlines()
-    )
     from .recruitment import public_place
 
-    place = e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
-    header = (
-        f"## {plain(public_place(place), 65)} · {e.episode}화" if not r.after else ""
+    if not r.after:
+        place = (
+            e.place_label if e.rooms and r is e.rooms[0] and e.place_label else r.place
+        )
+        messages.append(["", f"## {plain(public_place(place), 65)} · {e.episode}화"])
+    slow = 0 if out["progress"] else r.slow + 1
+    clue = clean(take_order(out["clue"])[1], 260)
+    hint = (
+        clue
+        if not staged(e)
+        and not final
+        and not out["finished"]
+        and (slow >= 2 or (r.turns + 1) % 5 == 0)
+        else ""
     )
-    if intro or header:
-        messages.append(["", "\n".join(filter(None, (header, intro)))])
-    sound = "효과음" not in intro and not any(
-        "효과음" in part["action"] for part in out["roles"]
+    roles = actor_script(e, r, out, hint)
+    sound = not any(has_sound(p["action"] + "\n" + p["speech"]) for p in roles)
+    profiles = performance_profiles(
+        e.cast, {p["name"] for p in roles if p["name"] in e.cast}
     )
     previous = r.recent
-    for part in out["roles"]:
+    for part in roles:
         name = part["name"]
         if name not in r.leads or name not in e.cast:
             continue
-        move = labeled_move(clean(part["action"]), e.cast[name].get("info", ""))
+        move = clean(part["action"])
         speech = clean(part["speech"])
-        for body in format_parts(e, move, speech, previous=previous, sound=sound):
-            if chr(96) in body:
+        for body in format_parts(
+            e,
+            move,
+            speech,
+            previous=previous,
+            sound=sound,
+            impact_sound=out.get("impact_sound", "")
+            if name == out.get("combat_actor")
+            else "",
+        ):
+            if has_sound(body):
                 sound = False
-            messages.append([name, body])
+            for page in pages(body, 1660):
+                rendered = battle_page(
+                    page,
+                    profiles.get(name, ""),
+                    part.get("kind", ""),
+                    out.get("combat_actor") == name,
+                    e.indent,
+                )
+                messages.append([name, rendered])
             previous = body
-    extras = []
-    for item in out["extras"]:
-        name = plain(item["name"], 32)
-        body = clean(item["body"])
-        if name and name not in e.cast and body:
-            extras.append(f"**[{name}]** {body}")
-    if extras:
-        messages.append(["", "\n".join(extras)])
-    slow = 0 if out["progress"] else r.slow + 1
-    clue = clean(out["clue"], 260)
-    if (
-        not staged(e)
-        and not final
-        and not out["finished"]
-        and clue
-        and (slow >= 2 or (r.turns + 1) % 5 == 0)
-    ):
-        messages.append(["", f"**단서** · {clue}"])
+    note = out["note"]
+    if not out["roles"] and roles:
+        # 해설에서 버린 문장·다른 인물의 행동이 다음 턴의 확정 사실로 살아나지 않게 한다.
+        note = " ".join(take_order(p["action"])[1] for p in roles).strip() or r.note
     interval = minutes(e.timers, out["pace"], out["minutes"])
     if out.get("short_window"):
         interval = min(interval, random.randint(3, 5))
@@ -231,7 +245,9 @@ def event_dialogue(e, r, out, final):
         "index": 0,
         "focus": next((name for name, _ in messages if name), ""),
         "clue": clue,
-        "note": clean(out["note"], 650),
+        "note": clean(note, 650),
+        "changes": out.get("changes", []),
+        "discard_note": out.get("discard_note", False),
         "pace": out["pace"],
         "minutes": interval,
         "slow": slow,
@@ -293,6 +309,7 @@ class Engine:
         self.db = None
         self.loop_task = None
         self.jobs = {}
+        self.generating = {}
         self.wakes = {}
         self.signals = {}
         self.cast_hooks = {}
@@ -330,7 +347,10 @@ class Engine:
     def track(self, e):
         ids = {r.thread for r in e.rooms}
         self.wakes.pop(e.eid, None)
-        if e.state == "live" and not e.suspended_at and not e.retry:
+        if e.state == "scheduled" and not e.retry:
+            # 예약 시각은 다음 DB 일괄 조회를 기다리지 않고 기존 시계에서 감지한다.
+            self.wakes[e.eid] = (e.start, set())
+        elif e.state == "live" and not e.suspended_at and not e.retry:
             self.wakes[e.eid] = (
                 e.alarm(),
                 {
@@ -411,7 +431,6 @@ class Engine:
         while not self.bot.is_closed():
             if self.bot.is_ready() and self.bot.connected:
                 try:
-                    await self.bot.traffic.wait()
                     self.jobs = {k: v for k, v in self.jobs.items() if not v.done()}
                     t = now()
                     due = set()
@@ -559,11 +578,41 @@ class Engine:
             and exc.status == 429
         ):
             return 0
-        traffic = getattr(self.bot, "traffic", None)
-        left = max(0, getattr(traffic, "until", 0) - time.monotonic())
-        delay = math.ceil(max(left, retry_seconds(exc)) or 60) + 1
-        log.warning("이벤트 Discord 429 · 전송 위치 보존 · %d초 뒤 재개", delay)
+        # 실제 전송이 제한된 대상만 Discord가 지정한 시각에 재개한다.
+        # 힌트가 없으면 기존 오류 처리 경로를 사용한다.
+        delay = retry_seconds(exc)
+        if not delay:
+            return 0
+        log.warning("이벤트 Discord 429 · 해당 전송만 %d초 뒤 재개", delay)
         return now() + delay
+
+    @asynccontextmanager
+    async def edit_claim(self, eid):
+        """작성 중에는 기존 DB 처리권 안에서 편집한다. 생성기는 별도 복사본만 읽는다."""
+        slot = self.generating.get(eid)
+        if slot:
+            current, persist, lock, tasks = slot
+            async with lock:
+                if self.generating.get(eid) is slot:
+                    edited = deepcopy(current)
+
+                    async def commit():
+                        before = vars(current).copy()
+                        vars(current).update(vars(edited))
+                        try:
+                            await persist()
+                        except BaseException:
+                            vars(current).update(before)
+                            raise
+                        # 저장이 성공한 뒤에만 작성을 중단한다. 전송 작업은 포함하지 않는다.
+                        for task in tasks:
+                            task.cancel()
+                        self.track(current)
+
+                    yield edited, commit
+                    return
+        async with self.db.claim(eid) as claim:
+            yield claim
 
     async def run(self, eid):
         try:
@@ -677,7 +726,8 @@ class Engine:
                 await self.api.refresh_windows(e, save)
             if e.retry_routes:
                 await self.retry_moves(e, save)
-            await self.rounds(e, save)
+            if await self.rounds(e, save) is False:
+                return
             if all(r.done for r in e.rooms if r.linked):
                 e.deferred.clear()
                 e.retry_routes = False
@@ -731,6 +781,7 @@ class Engine:
         e.start = times[slot]
         e.end = e.start + duration
         e.closing = False
+        e.suspended_at = 0
         e.change("waiting")
         await save(summary=True)
         if e.recruitment:
@@ -751,6 +802,17 @@ class Engine:
                     SCENE_REV,
                     e.episode,
                     e.version,
+                    e.cast,
+                    e.plot,
+                    e.extra,
+                    e.world,
+                    e.writing,
+                    e.battle,
+                    r.recent,
+                    r.public_log,
+                    r.story,
+                    r.last_twist,
+                    r.entry,
                     e.model,
                     e.model_locked,
                     e.freedom,
@@ -920,10 +982,29 @@ class Engine:
         todo = [r for r in due if not r.pending]
         # 같은 시점의 기억으로 각 장소를 독립 생성. 전송 순서와 주연 이동은 한 번만 확정한다.
         if todo:
-            results = await asyncio.gather(
-                *(self.prepare(e, r) for r in todo), return_exceptions=True
-            )
+            snapshot = deepcopy(e)
+            rooms = {room.thread: room for room in snapshot.rooms}
+            lock = asyncio.Lock()
+            tasks = [
+                asyncio.create_task(self.prepare(snapshot, rooms[r.thread]))
+                for r in todo
+            ]
+            self.generating[e.eid] = e, save, lock, tasks
+            try:
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                async with lock:
+                    self.generating.pop(e.eid, None)
+            if snapshot.version != e.version:
+                # 같은 마감·접수 경계로 즉시 다시 검사한다. 취소를 무시한 늦은 응답도 버린다.
+                return False
             for r, out in zip(todo, results):
+                prepared = rooms[r.thread]
+                r.preview, r.cue, r.check_at = (
+                    prepared.preview,
+                    prepared.cue,
+                    prepared.check_at,
+                )
                 if out is None:
                     r.retry = 0
                     continue
@@ -1147,7 +1228,6 @@ class Engine:
             )
             # 첫 연장에만 한 줄 남긴다. 연속 무응답이면 시계만 갱신한다.
             if r.idle == 1:
-                hint = f"{r.clue}\n" if r.clue and not staged(e) else ""
                 cadence = (
                     "지문이 오면 진행"
                     if not length
@@ -1161,7 +1241,7 @@ class Engine:
                     notice,
                     ch,
                     "idle-next",
-                    f"{hint}-# 지문 접수 중 · {cadence} · <t:{e.end}:T>까지",
+                    f"-# 지문 접수 중 · {cadence} · <t:{e.end}:T>까지",
                     save,
                     allowed_mentions=NO_PINGS,
                 )
@@ -1198,6 +1278,13 @@ class Engine:
                         found = True
                         break
                 if found:
+                    if name:
+                        self.api.remember_post(r, m)
+                    # 웹훅은 성공했으나 응답 직전에 재시작된 경우에도 실제 첨부만 사용 처리한다.
+                    if (image_id := p.pop("sending_image", None)) and (
+                        m.attachments or m.embeds
+                    ):
+                        e.image_history = (e.image_history + [image_id])[-256:]
                     p["index"] += 1
                     p.pop("sending", None)
                     await save()
@@ -1206,15 +1293,29 @@ class Engine:
             if "art_index" not in p:
                 p["art_index"] = self.pictures.message_index(e, r, p)
             if p["index"] == p["art_index"]:
+                history = list(e.image_history)
+                p.pop("sending_image", None)
                 art = await self.pictures.event(ch, e, r, p)
+                if art and e.image_history != history:
+                    p["sending_image"] = e.image_history[-1]
+                    e.image_history = history
             if name and name in e.cast:
-                await self.api.actor(e, r, ch, name, body, art, save=save)
+                attached = await self.api.actor(e, r, ch, name, body, art, save=save)
             else:
                 p.setdefault(
                     "sending", discord.utils.time_snowflake(discord.utils.utcnow())
                 )
                 await save()
-                await send_scene(ch, body, art)
+                sent = await send_scene(ch, body, art)
+                attached = not art or bool(sent.attachments or sent.embeds)
+            if art and attached is False:
+                self.pictures.last_failure = self.pictures.last = (
+                    "Discord에서 사진 첨부가 거절돼 본문만 게시했어요. 파일·링크 권한과 사진 크기를 확인하세요."
+                )
+                self.pictures.shown_places.pop(r.thread, None)
+                p.pop("sending_image", None)
+            elif image_id := p.pop("sending_image", None):
+                e.image_history = (e.image_history + [image_id])[-256:]
             p["index"] += 1
             p.pop("sending", None)
             await save()
@@ -1234,6 +1335,8 @@ class Engine:
             p["branches"].pop(0)
             await save()
         e.guests = list(dict.fromkeys([*e.guests, *p.get("guests", [])]))
+        if major_beat(e, r, p["messages"]):
+            r.last_twist = r.turns + 1
         e.performed = list(
             dict.fromkeys([*e.performed, *(n for n, _ in p["messages"] if n)])
         )
@@ -1267,9 +1370,12 @@ class Engine:
             r.cursor = p.get("cursor", 0)
             if r.cursor and reactive(e, r):
                 r.check_at = now() + 3
+        remember_turn(e, r, p)
+        remember_battle(e, p["messages"])
         r.note = p["note"]
-        r.recent = recent_dialogue(p["messages"])
-        r.public_log = (r.public_log + "\n" + r.recent).strip()[-5500:]
+        if p["messages"]:
+            r.recent = recent_dialogue(p["messages"])
+            r.public_log = (r.public_log + "\n" + r.recent).strip()[-5500:]
         r.focus = p.get("focus") or r.focus
         r.entry = ""
         r.slow, r.clue = p["slow"], p["clue"]

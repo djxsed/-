@@ -56,10 +56,75 @@ def action_only(text):
     return _DIALOGUE.sub("", text)
 
 
+# 접수 한 건 안에서도 이미 쏜 공격과 그 뒤 실패한 시도를 따로 판단한다.
+_WINDUP = re.compile(
+    r"(?:휘두르|베|찌르|쏘|치|던지|발사하|공격하|날리|내리찍|반격하|내지르)려\s*(?:하[나였]|했으나|했지만|다[가]?|는 순간|하지만|는데|던)|(?:참격|공격|반격|일격|시전).{0,14}(?:직전|하려[고다]|시도했으나)"
+)
+_STOPPED = re.compile(
+    r"무릎.{0,6}(?:꿇|꺾|접)|주저앉|쓰러|멈[춰춘췄]|기절|실패|불발|중단|포기|못하|못했|놓치|거둬|거두|힘이 풀|의식을 잃|휘두르지 못|막혔|시전을 취소|취소[했한하]|저지[돼되됐]|중지|멈추|빗나가기도 전"
+)
+_HIT = re.compile(
+    r"피\s*(?:한\s*웅큼|한\s*움큼|를\s*(?:토|뱉|쏟)|가.{0,6}(?:흐르|흘러|터))|(?:맞|피격|충격|공격에|얻어맞|벽을 뚫).{0,30}(?:밀려|날아|튕겨|처박|쓰러|내동댕)|나가떨어|벽에.{0,7}(?:부딪|처박)"
+)
+_DOWN = re.compile(
+    r"무릎.{0,6}(?:꿇[는었고은으]|꺾[인여였])|주저앉[는았고]|쓰러[진져졌]|기절[했한]|의식을 잃[는었]"
+)
+_FADES = re.compile(
+    r"(?:변신|폼|갑주|보호막|기운|능력|화염|불꽃|마력|전신의\s*[\w]+).{0,14}(?:풀[리렸린]|꺼[지졌진]|해제[된됐]|사라[진졌])"
+)
+_FAILED = re.compile(r"(?:않|못|실패|척|것처럼|수도|만약|다면|기 직전|려다|가정)")
+_RELEASED = re.compile(
+    r"날아[가간오온]|쏘아|발사[됐된했한]|내리꽂[힌혔]|방출[했된한]|강타[했한]|휘둘렀|휘두른다"
+)
+
+
+def _aborted(text):
+    for match in _WINDUP.finditer(text):
+        end = min(len(text), match.end() + 200)
+        stop = next(
+            (
+                m
+                for m in _STOPPED.finditer(text, match.end(), end)
+                if not re.match(r"지\s*않|는 척|을 듯", text[m.end() :])
+            ),
+            None,
+        )
+        if stop and not _RELEASED.search(text, match.end(), stop.start()):
+            yield match.span()
+
+
+def outcomes(text):
+    """지문 작성자의 진술만 색인하고, 행동의 성공이나 사망을 대신 판정하지 않는다."""
+    raw = action_only(text)
+    facts = []
+    if any(_aborted(raw)):
+        facts.append("공격 시도 중단")
+    for tag, pattern in (
+        ("피격 여파", _HIT),
+        ("힘·변신 해제", _FADES),
+        ("무릎 꿇음·쓰러짐", _DOWN),
+    ):
+        if any(
+            not _FAILED.search(raw[m.start() : m.end() + 6].split("\n")[0])
+            for m in pattern.finditer(raw)
+        ):
+            facts.append(tag)
+    return facts
+
+
+# ‘화살이 날아온다’와 ‘화살에 맞아 내가 날아간다’를 구분한다.
+_KNOCKED = re.compile(
+    r"(?:주먹|검기|일격|칼|참격|화살|충격파|광선|발차기|공격|타격)(?:에|을|를)\s*(?:(?:정통으로|그대로|세게)\s*)?(?:얻어)?(?:맞|당|밀려|튕겨).{0,25}?날아[가간갔]"
+)
+
+
 def is_attack(text):
+    raw = _KNOCKED.sub("", action_only(text))
+    for start, end in reversed(list(_aborted(raw))):
+        raw = raw[:start] + "\n" + raw[end:]
     return any(
         ATTACK.search(s) and not PREP.search(s) and not _PAST_ATTACK.search(s)
-        for s in re.split(r"[\n.!?。]", action_only(text))
+        for s in re.split(r"[\n.!?。]", raw)
     )
 
 

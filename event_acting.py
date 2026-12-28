@@ -8,12 +8,14 @@ from .event_performance import distinct_scene
 from .event_scene import available_now, performance_profiles, safe_fragment
 from .event_style import DISABLED, MARKER, PAUSE, has_sound, sound_only, take_order
 
+SCENE_REV = "RP-R12"
+
 ACTOR_RULE = """중심 인물의 입으로 말하고 그 몸으로 움직여라. 한 턴을 관찰자 시점으로 요약하지 않는다.
 지금 상대가 내게 말을 걸었으면 speech에 자기 입장을 쓴다. 말 없이 공격했다면 그 순간 주연이 직접 내뱉을 말을 쓴다. 일상에서는 취향과 이해관계가 묻어나는 짧은 이야기를 건넨다. action에는 그 말과 어긋나거나 그것을 증명하는 구체적인 행동을 쓴다. 통증은 '경련이 심해진다'를 반복하는 대신 쥐던 것을 떨어뜨리거나 싸우는 손을 바꾸는 등 다음 수를 바꾼다.
 말투는 최신 설정이 먼저다. 극도로 냉정하거나 과묵하다는 설정이 없으면 감정을 논평으로 정리하지 마라. 허세를 부리다 말이 꼬이거나, 아파서 욕을 삼키거나, 기뻐 자기 말에 웃는 등 상대의 구체적 한 수에 목소리와 다음 선택이 함께 달라져야 한다. 신념이나 세계관을 매번 설교하지 않는다.
 격한 순간엔 행동에 물체가 내는 소리, speech에 피격의 신음·튀어나온 외침을 구별해 쓴다. 비명은 맞은 순간에, 기술명은 발동 순간에 놓는다. 같은 효과음과 감탄사를 연속으로 복제하지 않는다.
 기본 양식에서는 평상시 제목 없이 대화한다. 결정적인 외침·기술 선언 한 줄만 # 또는 ## 로 강조할 수 있다. 소리가 나는 행동에는 〔효과음: 짧은 의성어〕를 독립 행으로 넣는다. 상황 보고와 화자별 요약을 앞뒤에 붙이지 않는다.
-예시 대사는 인물의 말투만 참고하고 예시 안의 행동·무기·부상을 실제 장면에 끌어오지 않는다.
+상대의 마지막 동작이 실패하거나 중단되면 그게 내 다음 판단을 어떻게 바꿨는지 쓴다. 남의 부상·자세를 내 것으로 옮기지 않는다. 설정 속 예문은 말투만 참고한다.
 싸움·변신·도주·고백의 박자를 똑같이 맞추지 않는다. 참가자가 시도한 것만 받아 주고, 그 사람의 다음 대사·피해·행동을 창작하지 않는다."""
 
 _SILENT = re.compile(
@@ -409,8 +411,12 @@ def actor_script(e, r, out, clue=""):
         battle = bool(
             out.get("combat_actor") or out.get("impact_sound") or _BLADES.search(body)
         )
-        if can_speak(e, focus, body) and (
-            battle or rescue or len(body) > 72 or _DRAMA.search(body)
+        # 상대가 쓰러진 뒤 무기만 언급했다면 피격 비명·전투 도발을 임의로 추가하지 않는다.
+        aftermath = out.get("aftermath") and not out.get("combat_actor")
+        if (
+            not aftermath
+            and can_speak(e, focus, body)
+            and (battle or rescue or len(body) > 72 or _DRAMA.search(body))
         ):
             info = performance_profiles(e.cast, [focus]).get(focus, "")
             main["speech"] = _reaction(info, body, r.recent, r.turns, battle)

@@ -8,6 +8,16 @@ from .event_acting import can_speak
 from .event_performance import _key
 from .event_style import DISABLED, MARKER, action_only, sound_only, take_order
 
+SCENE_REV = "RP-R12"
+
+# 관찰한 대상에게 붙은 수식어를 제외하고 주연 본인의 동작만 상태로 환산한다.
+_OTHER_KNEE = re.compile(
+    r"무릎(?:을|이)?\s*(?:꿇은|꿇는|꺾인|꿇고 있는)\s+"
+    r"(?!(?:자리|상태|자세|순간|채|것|뒤|다음|탓|바닥|곳|틈|쪽|이유|모습|나머지|바람에))"
+    r"(?P<who>[가-힣a-zA-Z0-9]+(?: [가-힣a-zA-Z0-9]+)??)"
+    r"(?:에게|을|를|한테|쪽|의|가|이)(?=\s|[,.!?]|$)"
+)
+
 _PINNED = re.compile(
     r"(?:칼날|검날|검끝|검(?=[이가을과에\s]|은\s*(?:검|칼|[0-9]))|칼).{0,24}(?:바닥|땅|지면|벽|돌틈).{0,12}(?:박[혀힌혔히]|꽂[혀힌혔히]|끼었|끼어)|"
     r"(?:바닥|땅|지면|벽|돌틈).{0,10}(?:박힌|꽂힌|끼인)\s*(?:검|칼|날)|"
@@ -144,6 +154,7 @@ def _record(states, name, text, names):
             for other in names
         ):
             continue
+        sentence = _OTHER_KNEE.sub(lambda m: m[0] if m["who"] == name else "", sentence)
         _reduce(states.setdefault(name, {}), sentence)
 
 

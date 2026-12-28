@@ -13,7 +13,6 @@ from unittest import IsolatedAsyncioTestCase, skipUnless
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import discord
-from test_dual import CONFIG, rp_for
 
 from ai import Notice
 from bot import AcademyBot
@@ -26,6 +25,7 @@ from roleplay.event_writing import Part, Writer, manuscript, missing
 from roleplay.events import Editor, actions, controls
 from roleplay.providers import FREE_MODEL, chat_request
 from roleplay.storage import Store
+from test_dual import CONFIG, rp_for
 
 START = clock("2027-01-01 19:00")
 CFG = {
@@ -171,10 +171,10 @@ class Unit(IsolatedAsyncioTestCase):
         rp = rp_for()
         async with AcademyBot(rp.service, rp) as bot:
             group = bot.tree.get_command("이벤트", guild=bot.server).to_dict(bot.tree)
-            self.assertEqual(len(group["options"]), 23)
+            self.assertEqual(len(group["options"]), 24)
             commands = {c["name"]: c for c in group["options"]}
             self.assertTrue(
-                {"도움말", "찾기", "삭제", "장문", "재개", "일시정지", "모델변경"}
+                {"지문수정", "도움말", "찾기", "삭제", "장문", "재개", "일시정지", "모델변경"}
                 <= commands.keys()
             )
             self.assertTrue(commands["현황"]["options"][0]["autocomplete"])
@@ -218,7 +218,8 @@ class Unit(IsolatedAsyncioTestCase):
             m = event_dialogue(e, r, out, False)["messages"]
             self.assertEqual([name for name, txt in m if name], ["가람"])
             self.assertIn("단서", m[-1][1])
-            self.assertIn("[행인]", m[-2][1])
+            self.assertEqual(len(m), 1)
+            self.assertIn("[행인]", m[0][1])
             rp.free._request = AsyncMock(return_value=result({"other": False}))
             with self.assertRaises(Notice):
                 await bot.events.ai.turn(e, r, [], False, 20)

@@ -280,7 +280,60 @@ def openverse_photo(item, tag):
     }
 
 
-async def search_photos(client, tag, query=""):
+_OFF_TOPIC = re.compile(
+    r"\b(?:smokers?|smoking|cigarettes?|tobacco|vaping|vape|cigars?|selfie|hair|headphones|fashion|ladies|lady|models|faces|couple|marlboro|nicotine|ashtray|earphones|lipstick|lips|makeup)\b|흡연|담배|인물사진",
+    re.IGNORECASE,
+)
+_SUBJECTS = {
+    "번개": "lightning|thunderbolt",
+    "화염": "fire|flames?|embers?|sparks?|bonfire|blaze",
+    "연기": "smoke|fog|mist|dust|haze",
+    "물보라": "splash|spray|waves?|water",
+    "파편": "broken|shattered|shards?|debris|fragments?",
+    "폭발": "explosion|blast|fireball",
+    "방어": "shield|barrier|light",
+    "충돌": "sparks?|collision|impact",
+    "붕괴": "rubble|demolition|collapse|ruins?",
+    "회상": "bokeh",
+    "섬광": "light|flash|flare",
+    "학교": "school|campus|corridor",
+    "교실": "classroom",
+    "도시": "city|urban|street|skyline|cityscape",
+    "밤거리": "night|nightscape",
+    "폐허": "abandoned|ruins?|derelict",
+    "숲": "woods?|forest|trees?|woodland",
+    "연구소": "lab|laboratory",
+    "옥상": "roof|rooftop|skyline",
+    "해변": "beach|shore|coast",
+    "눈": "snow|snowy|winter",
+    "하늘": "sky|clouds?|cloudy",
+}
+
+
+def matches_subject(item, tag):
+    caption = " ".join(
+        [
+            str(item.get("title") or ""),
+            *(
+                str(t.get("name", ""))
+                for t in item.get("tags") or []
+                if isinstance(t, dict)
+            ),
+        ]
+    )
+    caption = re.sub(r"[_-]", " ", caption)
+    return (
+        not PEOPLE.search(caption)
+        and not _OFF_TOPIC.search(caption)
+        and bool(
+            re.search(
+                r"\b(?:" + _SUBJECTS.get(tag, "(?!)") + r")\b", caption, re.IGNORECASE
+            )
+        )
+    )
+
+
+async def search_photos(client, tag, query="", *, page=0):
     if tag not in PHOTOS:
         raise Notice("목록에서 사진 종류를 선택해 주세요.")
     data = await client.fetch(
@@ -290,14 +343,20 @@ async def search_photos(client, tag, query=""):
             "license": "cc0,pdm",
             "mature": "false",
             "page_size": 20,
+            **({"page": page} if page else {}),
         },
     )
     if not isinstance(data.get("results"), list):
         raise Notice("사진 목록을 읽지 못했어요. 잠시 후 다시 시도해 주세요.")
     found = {}
     for item in data["results"]:
-        if row := openverse_photo(item, tag):
+        if (row := openverse_photo(item, tag)) and (
+            not page or matches_subject(item, tag)
+        ):
             found[row["url"]] = row
+    # 관리실 카드는 네 장만, 자동 연출은 안전 필터를 통과한 한 페이지 전체를 보관한다.
+    if page:
+        return list(found.values())
     return random.sample(list(found.values()), min(4, len(found)))
 
 
@@ -865,6 +924,12 @@ class Forum(Routing):
         e.window_update = False
         await save()
 
+    @staticmethod
+    def remember_post(r, sent):
+        mid = getattr(sent, "id", None)
+        if isinstance(mid, int) and "index" in r.pending:
+            r.pending.setdefault("posted", {})[str(r.pending["index"])] = mid
+
     async def actor(self, e, r, ch, name, body, art=None, *, save=None):
         f = self.forum(r.forum or e.forum)
         if ch.parent_id != f.id:
@@ -901,7 +966,7 @@ class Forum(Routing):
                 saving = False
             opts = {"avatar_url": e.cast[name]["url"]} if e.cast[name]["url"] else {}
             try:
-                await hook.send(
+                sent = await hook.send(
                     body,
                     thread=ch,
                     username=name,
@@ -910,10 +975,15 @@ class Forum(Routing):
                     **opts,
                     **(art or {}),
                 )
+                self.remember_post(r, sent)
+                return not art or sent is None or bool(sent.attachments or sent.embeds)
             except discord.HTTPException as exc:
                 if not art or exc.status not in (400, 403):
                     raise
-                await hook.send(
+                log.warning(
+                    "이벤트 #%s · 사진 전송 HTTP %s · 본문만 게시", e.eid, exc.status
+                )
+                sent = await hook.send(
                     body,
                     thread=ch,
                     username=name,
@@ -921,6 +991,8 @@ class Forum(Routing):
                     wait=True,
                     **opts,
                 )
+                self.remember_post(r, sent)
+                return False
         except (discord.HTTPException, Notice, ValueError) as exc:
             if saving:
                 raise
@@ -939,4 +1011,6 @@ class Forum(Routing):
                     f"**이벤트 {e.eid} · <#{f.id}>** 웹훅을 쓸 수 없어 봇 메시지로 주연을 구분해요. 권한 변경은 하지 않아요."
                 )
                 r.warned_hook = True
-            await send_scene(ch, f"### {plain(name, 100)}\n" + body, art or {})
+            sent = await send_scene(ch, f"### {plain(name, 100)}\n" + body, art or {})
+            self.remember_post(r, sent)
+            return not art or bool(sent.attachments or sent.embeds)
