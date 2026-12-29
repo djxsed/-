@@ -12,6 +12,8 @@ from roleplay.event_ai import clip
 from service import NO_PINGS, review_roles
 from . import actions, photos, appearance as look
 from .knowledge import sanitized
+from .audience import Audience
+from .visibility import sensitive
 from .tickets import FORM, PROMPT, trusted, REVIEW
 
 CATEGORY = 1366194804802715728
@@ -612,6 +614,11 @@ class Support:
         ):
             return await m.reply(reply, mention_author=False, allowed_mentions=NO_PINGS)
         upload = photos.requested(o.cfg, msgs, q)
+        if sensitive(*(x.content for x in msgs)):
+            return await m.reply(
+                "개인정보가 있다면 원문을 지우고 `/질문`에서 공개를 끄거나 티켓으로 문의해 주세요.",
+                mention_author=False, allowed_mentions=NO_PINGS,
+            )
         if q and (
             upload or all(sanitized(x.content) and not x.attachments for x in msgs)
         ):
@@ -619,7 +626,8 @@ class Support:
                 with o.bot.service.quota.use(uid, "qa"):
                     async with self.limit:
                         image = await photos.prepare(upload) if upload else None
-                        docs = await o.kb.search(q, "qa")
+                        audience = Audience(m.author, m.channel)
+                        docs = await o.kb.search(q, "qa", audience=audience)
                         version = o.kb.rev
                         if m.id in self.h.deleted:
                             return
@@ -650,13 +658,13 @@ class Support:
                             )
                         if m.id in self.h.deleted:
                             return
-                if o.kb.rev != version or not all(o.kb.usable(d) for d in docs):
+                if o.kb.rev != version or not all(o.kb.usable(d, audience=audience) for d in docs):
                     out = None
                 if not o.cfg.get("qa_chat", True):
                     return
-                if out and not o.cfg.get("qa_approve") and trusted(out, docs, q):
+                if out and not sensitive(out.get("answer")) and not o.cfg.get("qa_approve") and trusted(out, docs, q):
                     ref = docs[out["source"] - 1]
-                    if all(o.kb.usable(d) for d in docs):
+                    if all(o.kb.usable(d, audience=audience) for d in docs):
                         if not upload and expires <= time.monotonic():
                             self.answers[key] = (time.monotonic() + 180, out)
                             if len(self.answers) > 96:

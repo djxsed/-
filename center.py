@@ -89,7 +89,7 @@ class Button(
                 raise Notice("서버와 운영 DB 연결을 확인해 주세요.")
             a = self.action
             if a != "edit":
-                await i.response.defer(ephemeral=True, thinking=True)
+                await i.response.defer(ephemeral=self.kind != "plan", thinking=True)
             if self.kind == "panel":
                 text = await h.support.open(i, a)
             elif self.kind == "ticket":
@@ -197,7 +197,7 @@ class Center(Daily):
         )(self.appeal)
         o.bot.tree.command(
             name="도움말",
-            description="처음 이용하기·사진 질문·문의·역극 방법을 나만 보는 안내에서 찾아요",
+            description="처음 이용하기·사진 질문·문의·역극 방법을 채널에서 함께 봐요",
             guild=o.bot.server,
         )(self.help)
         o.bot.add_dynamic_items(Button)
@@ -215,7 +215,7 @@ class Center(Daily):
         page = next((n for n, (name, _) in enumerate(PUBLIC) if name == 주제), 0)
         view = Pages(self.o, i.user, page=page)
         await i.response.send_message(
-            embed=view.embed(), view=view, ephemeral=True, allowed_mentions=NO_PINGS
+            embed=view.embed(), view=view, ephemeral=False, allowed_mentions=NO_PINGS
         )
 
     @ac.describe(
@@ -771,7 +771,7 @@ class Center(Daily):
         안내="버튼 위 안내문",
         사진="버튼 위 배너 · 8MiB 이하 PNG, JPG, WebP",
         사진삭제="기존 배너를 제거해요",
-        미리보기="나만 보고 게시 또는 취소를 선택해요",
+        미리보기="관리 채널에서 함께 확인하고 작성자가 게시 또는 취소를 선택해요",
         새로게시="기존 버튼을 비활성화하고 새 메시지를 게시해요",
     )
     async def panel(
@@ -876,7 +876,7 @@ class Center(Daily):
         채널: discord.TextChannel,
         처리: Literal["열기", "닫기"],
     ):
-        await self.o.begin(i)
+        await self.o.begin(i, shared=False)
         await answer(i, await self.support.change(채널, i.user, 처리 == "열기"))
 
     @ac.describe(
@@ -979,7 +979,7 @@ class Center(Daily):
         검토번호: ac.Range[int, 1, 9007199254740991] | None = None,
     ):
         o = self.o
-        await o.begin(i)
+        await o.begin(i, shared=False)
         if 검토번호:
             r = await self.fetch("case", 검토번호)
             if (
@@ -1043,7 +1043,7 @@ class Center(Daily):
         번호: ac.Range[int, 1, None] | None = None,
     ):
         o = self.o
-        await o.begin(i)
+        await o.begin(i, shared=종류 != "경고")
         kind = "case" if 종류 == "경고" else "plan"
         if 번호:
             r = await self.fetch(kind, 번호)

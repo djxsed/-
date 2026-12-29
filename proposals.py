@@ -220,7 +220,7 @@ class IdeaButton(
         return cls(item, match["batch"], int(match["num"]))
 
     async def callback(self, i):
-        await i.response.defer(ephemeral=True, thinking=True)
+        await i.response.defer(ephemeral=False, thinking=True)
         try:
             text = await open_idea(i, self.batch, self.num)
         except Notice as exc:

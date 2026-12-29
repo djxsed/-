@@ -7,6 +7,7 @@ import re
 import time
 from collections import OrderedDict
 from .access import MANAGEMENT_CATEGORY
+from .audience import Audience
 import discord
 from . import photos
 from ai import Notice, obj
@@ -43,6 +44,9 @@ def trusted(out, docs, q):
     from .discovery import SENSITIVE
 
     src = docs[n - 1]
+    from .community import KINDS
+    if src.get("label") in KINDS and (SENSITIVE.search(q) or SENSITIVE.search(out["answer"])):
+        return False
     if src.get("live") and (
         not src["reliable"]
         or SENSITIVE.search(q)
@@ -585,7 +589,8 @@ class Tickets:
                 ):
                     await ch.send(reply, allowed_mentions=NO_PINGS)
                 return
-        docs = [] if incident else await o.kb.search(q or "문의", "ticket")
+        audience = Audience(m.author, ch)
+        docs = [] if incident else await o.kb.search(q or "문의", "ticket", audience=audience)
         version = o.kb.rev
         out = None
         reason = "민감 정보 또는 첨부 확인 필요"
@@ -657,11 +662,11 @@ class Tickets:
                 not o.cfg.get("ticket_approve")
                 and out
                 and trusted(out, docs, q)
-                and all(o.kb.usable(r) for r in docs)
+                and all(o.kb.usable(r, audience=audience) for r in docs)
             )
             if direct and docs[out["source"] - 1]["source"] > 0:
                 doc = docs[out["source"] - 1]
-                direct = o.kb.usable(doc)
+                direct = o.kb.usable(doc, audience=audience)
             if not direct or repeat:
                 # 공개 자동 답변의 근거와 관리자 참고 자료를 분리한다.
                 cases = (

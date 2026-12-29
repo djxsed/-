@@ -1,4 +1,4 @@
-"""개인용 길잡이와 관리자 설정 탭. 페이지 이동은 Discord 기록이나 AI를 조회하지 않는다."""
+"""채널용 길잡이와 관리자 설정 탭. 페이지 이동은 Discord 기록이나 AI를 조회하지 않는다."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def card(o, page, admin):
     title, emoji = pages[page]
     e = discord.Embed(title=f"{emoji}  {title}", color=theme["color"])
     e.set_footer(
-        text=f"{theme['mark']}  {'자동화 설정' if admin else '아카데미 안내'}   ·   {page + 1} / {len(pages)}   ·   나만 보기"
+        text=f"{theme['mark']}  {'자동화 설정' if admin else '아카데미 안내'}   ·   {page + 1} / {len(pages)}   ·   채널 공유"
     )
 
     def flag(k, default=True):
@@ -78,7 +78,7 @@ def card(o, page, admin):
             )
             row(
                 "누가 볼 수 있나요?",
-                "사진 질문은 기본적으로 나만 봐요. 질의응답방에서 **공개**를 켜면 사진도 함께 올라가요. 글만 묻는 경우 질의응답방에서는 기본 공개예요.",
+                "글 질문과 답변은 현재 채널에 올라가요. 혼자 보려면 **공개**를 꺼 주세요. 사진은 **공개**를 직접 켜야 공유해요. 티켓에서는 그 방 안에서만 공유해요. 민감한 내용이 감지되면 본인에게만 보여요.",
             )
             if cfg.get("chat_photos"):
                 row(

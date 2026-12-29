@@ -9,11 +9,13 @@ from collections import OrderedDict
 import discord
 
 from .knowledge import sanitized
+from . import community
+from .audience import readable
 
 CAST = 1358058080926957618
 GROUP = 1359473034418847744
 SPECIAL = {CAST: "캐릭터 신청서", GROUP: "집단 개설 신청서"}
-MEMBER = {"역극", "이벤트", "유저이벤트", "신청서"}
+MEMBER = {"역극", "이벤트", "유저이벤트", "신청서"} | community.KINDS
 CHAR = re.compile(
     "캐릭터|캐신|주연|등장인물|캐릭|프로필|능력|스킬|캐검|오너|인물|누구|스탯"
 )
@@ -55,6 +57,12 @@ class Forums:
         self.lock = asyncio.Lock()
         self.budget = []
         self.pause = 0
+
+    def drop(self, cid):
+        self.archives.pop(cid, None)
+        for mid, item in list(self.cache.items()):
+            if item[3] == cid:
+                self.cache.pop(mid, None)
 
     def forget(self, mid, deleted=False):
         self.cache.pop(mid, None)
@@ -127,7 +135,8 @@ class Forums:
     async def read(self, t):
         now = time.monotonic()
         old = self.cache.get(t.id)
-        if old and old[0] > now and old[1] == t.name:
+        label = self.o.cfg.get("sources", {}).get(str(t.parent_id), {}).get("label")
+        if old and old[0] > now and old[1] == t.name and old[4] == label:
             return old[2]
         if not self.available():
             return None
@@ -142,7 +151,7 @@ class Forums:
         if (
             m.id != t.id
             or m.webhook_id
-            or (m.author.bot and m.author.id != self.o.bot.user.id)
+            or (m.author.bot and m.author.id != self.o.bot.user.id and label != "유저사례")
         ):
             return None
         if HIDDEN.search(m.content[:45]) or m.content.lstrip().startswith(
@@ -150,6 +159,10 @@ class Forums:
         ):
             return None
         raw = m.content
+        if label in community.KINDS:
+            raw = community.extract(m, label, title=t.name)
+            if not raw:
+                return None
         if m.author.id == self.o.bot.user.id and not raw.strip():
             raw = "\n".join(
                 str(part)
@@ -171,7 +184,6 @@ class Forums:
             if isinstance(m.author, discord.Member)
             else getattr(t.guild, "get_member", lambda _: None)(m.author.id)
         )
-        label = self.o.cfg.get("sources", {}).get(str(t.parent_id), {}).get("label")
         if (
             label
             and label not in MEMBER
@@ -196,7 +208,7 @@ class Forums:
         )
         stamp = int((m.edited_at or m.created_at).timestamp() * 1_000_000)
         val = (f"{t.name[:95]}\n{body}", stamp, staff)
-        self.cache[t.id] = (now + 600, t.name, val)
+        self.cache[t.id] = (now + 600, t.name, val, t.parent_id, label)
         if len(self.cache) > 300:
             self.cache.popitem(last=False)
         return val
@@ -215,7 +227,9 @@ class Forums:
                 label = cfg["label"]
                 if label not in MEMBER and not staff:
                     continue
-                if label in MEMBER or forum.id in SPECIAL:
+                if label in community.KINDS:
+                    body = community.prefix(label) + body
+                elif label in MEMBER or forum.id in SPECIAL:
                     body = "[포스트 참고 · 규정이나 승인 증명 아님] " + body
                 rows.append(
                     (self.o.gid, forum.id, t.id, cfg["scope"], label, body, stamp)
@@ -224,7 +238,7 @@ class Forums:
                     break
         return rows
 
-    async def lookup(self, q, kind, n):
+    async def lookup(self, q, kind, n, *, audience=None):
         """캐릭터와 집단은 해당 포럼에서 제목을 먼저 찾고, 근거가 생기면 중지한다."""
         if (
             kind not in {"qa", "ticket", "meeting", "server", "analysis", "public"}
@@ -246,6 +260,8 @@ class Forums:
                 if scope != "public" and kind not in {"meeting", "server", "analysis"}:
                     continue
                 if not self.visible(forum, scope):
+                    continue
+                if kind not in {"meeting", "server", "analysis"} and not readable(forum, audience):
                     continue
                 direct = team if cid == GROUP else char
                 use_archive = (
