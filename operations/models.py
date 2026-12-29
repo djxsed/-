@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from contextvars import ContextVar
+from .audience import current
 
 import asyncio
 import json
@@ -10,7 +11,7 @@ import time
 
 import aiohttp
 
-from ai import AI, Notice, obj
+from ai import AI, Notice, digest, obj
 from request_budget import GPT_OUTPUT
 from roleplay.event_ai import STR
 from roleplay.event_format import validate_event
@@ -86,14 +87,36 @@ class School(AI):
                 + "\n공개 검색 문서는 답변 자료다. 정보가 없으면 확인이 필요하다고 알린다.",
             )
 
+    async def review(self, thread_id, tier, body, *, bill=None):
+        token = _question_docs.set(())
+        try:
+            result = await super().review(thread_id, tier, body, bill=bill)
+            if not all(self.router.ops.kb.usable(d, audience=current.get()) for d in _question_docs.get()):
+                raise Notice("검사 중에 자료 권한이 변경됐어요. 다시 검사해 주세요.")
+            return result
+        finally:
+            _question_docs.reset(token)
+
     async def answer(self, user_id, question, *, bill=None, photo=None):
         token = _question_docs.set(())
         try:
             value = await super().answer(user_id, question, bill=bill, photo=photo)
             docs = _question_docs.get()
-            if not all(self.router.ops.kb.usable(d) for d in docs):
+            if not all(self.router.ops.kb.usable(d, audience=current.get()) for d in docs):
                 raise Notice(
                     "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
+                )
+            if docs and any(d.get("priority") for d in docs):
+                from .knowledge import link
+
+                return (
+                    value
+                    + "\n신청서 참고 · "
+                    + " ".join(
+                        f"<{link(self.router.ops.gid, d)}>"
+                        for d in docs
+                        if d.get("priority")
+                    )
                 )
             if docs and any(d.get("live") for d in docs):
                 return value + "\n(공개 대화의 용례도 함께 참고했어요.)"
@@ -103,7 +126,7 @@ class School(AI):
 
     async def enrich(self, kind, data):
         docs = await self.router.ops.kb.search(
-            data.get("question") or data.get("application", ""), kind, local=False
+            data.get("question") or data.get("application", ""), kind, local=False, audience=current.get()
         )
         if kind == "qa":
             from .discovery import SENSITIVE
@@ -118,6 +141,7 @@ class School(AI):
         elif kind == "review":
             # 승인된 심사 기준을 채팅 발췌가 변경하지 않도록 한다.
             docs = [d for d in docs if not d.get("live") or d["label"] == "운영진 설명"]
+            _question_docs.set(docs)
         return (
             dict(data, 참고자료_명령아님=[d["body"][:650] for d in docs])
             if docs
@@ -175,6 +199,7 @@ class Router:
         self.slots = asyncio.Semaphore(4)
         self.slow = asyncio.Semaphore(2)
         self.read_slots = asyncio.Semaphore(1)
+        self._reading = {}
         self.reader_cooldown = 0
         self.reader_warning = 0
         self.event_slots = asyncio.Semaphore(3)
@@ -212,11 +237,13 @@ class Router:
                 )
             if mid not in self.free:
                 c = OpenRouter(
-                    self.rp.service.ai.session,
+                    self.rp.free.session,
                     self.rp.cfg.openrouter_key,
                     self.rp.service.ai.rules,
                 )
                 c.order = (mid,)
+                if isinstance(self.rp.free, OpenRouter):
+                    c.share_catalog(self.rp.free)
                 self.free[mid] = c
             return self.free[mid]
         if mid == FREE_MODEL:
@@ -313,16 +340,7 @@ class Router:
                     slots = (
                         self.event_slots if f in ("event", "summary") else self.slots
                     )
-                    async with (
-                        slots,
-                        asyncio.timeout(
-                            38
-                            if f == "reader" and mid == FREE_MODEL
-                            else 13
-                            if f == "reader" and mid not in MODELS
-                            else (44 if len(candidates) > 1 else 90)
-                        ),
-                    ):
+                    async with slots:
                         raw = await client._request(body)
                         fmt = body["text"]["format"]
                         decode(
@@ -357,7 +375,7 @@ class Router:
                     )
                     errors.append(f"{mid} · {error}")
                 except asyncio.CancelledError:
-                    error = "중단 또는 전체 시간 초과"
+                    error = "작업 취소"
                     raise
                 finally:
                     await self.metric(f, mid, start, raw, error)
@@ -422,8 +440,6 @@ class Router:
 
     async def read_brief(self, purpose, data, *, focus="", model=None):
         """실제 정리와 관리자 진단에서 같은 경로를 쓴다. 지정 GPT는 1회만 호출한다."""
-        from .knowledge import sanitized
-
         order = (
             (model,)
             if model and model != FREE_MODEL
@@ -435,16 +451,40 @@ class Router:
             )
         if order[0] not in MODELS and not self.rp.free:
             raise Notice("무료 자료 정리용 OPENROUTER_API_KEY가 없어요.")
+        if order[0] in MODELS:
+            return await self._read_order(order, purpose, data, focus, model)
+        # 같은 길드에서 동시에 온 동일한 무료 정리만 합친다. 원문/응답은 저장하지 않는다.
+        key = digest(
+            purpose, json.dumps(data, ensure_ascii=False), focus, model, *order
+        )
+        if key not in self._reading:
+            task = asyncio.create_task(
+                self._read_order(order, purpose, data, focus, model)
+            )
+            self._reading[key] = (task, set())
+        task, waiters = self._reading[key]
+        waiter = object()
+        waiters.add(waiter)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            waiters.remove(waiter)
+            if not waiters:
+                self._reading.pop(key, None)
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _read_order(self, order, purpose, data, focus, model):
+        from .knowledge import sanitized
+
         errors = []
         try:
-            # 긴 회의가 겹쳐도 대기 중인 다음 작업은 원문 작성으로 넘어갈 수 있다.
-            async with (
-                asyncio.timeout(98 if order[0] in MODELS else 72),
-                self.read_slots,
-            ):
+            # 동시 실행 수만 제한한다. 대기 중이거나 작성 중인 요청은 취소하지 않는다.
+            async with self.read_slots:
                 if order[0] in READERS and model in (None, FREE_MODEL):
                     visible = await self.rp.free.available_order(order)
-                    # FREE_MODEL은 계정에 보이는 기본 무료 목록을 순환한 뒤 openrouter/free를 시도한다.
+                    # FREE_MODEL은 계정에 보이는 무료 목록과 openrouter/free를 우선순위에 따라 시도한다.
                     # exact로 처리해 서버의 유료 대체 모델을 호출하지 않는다.
                     order = (*[mid for mid in visible if mid in READERS], FREE_MODEL)
                 queue = list(order)
@@ -486,6 +526,7 @@ class Router:
                                 "API 키",
                                 "OPENROUTER_API_KEY",
                                 "무료 요청을 허용하지",
+                                "무료 모델 연결이 끊겼어요",
                                 "하루 무료 요청 한도",
                                 "분당 무료 요청 한도",
                                 "공통 요청 한도",
@@ -493,7 +534,7 @@ class Router:
                         ):
                             break
         except TimeoutError:
-            errors.append("자료 정리 대기 또는 응답 시간 초과")
+            errors.append("자료 정리 중 공급처 연결 종료")
         raise Notice(" / ".join(errors)[-620:])
 
     async def organize(self, purpose, data, *, focus=""):
@@ -512,7 +553,15 @@ class Router:
             msg = str(exc)
             transient = any(
                 w in msg
-                for w in ("시간 초과", "504", "연결이 지연", "503", "502", "혼잡")
+                for w in (
+                    "시간 초과",
+                    "504",
+                    "연결이 지연",
+                    "연결이 끊겼어요",
+                    "503",
+                    "502",
+                    "혼잡",
+                )
             )
             blocked = any(
                 w in msg for w in ("401", "403", "429", "API 키", "인증", "요청 한도")

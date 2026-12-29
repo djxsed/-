@@ -9,6 +9,7 @@ from collections import Counter
 import discord
 from ai import Notice
 from .access import MANAGEMENT_CATEGORY
+from .audience import readable
 from roleplay.bulletin import PRIVATE, redact
 from roleplay.play import WORLD
 from roleplay.event_ai import clean, clip
@@ -33,6 +34,8 @@ def sanitized(s, n=1200):
 
 
 def link(gid, d):
+    if d.get("forum"):
+        return f"https://discord.com/channels/{gid}/{d['mid']}/{d['mid']}"
     return (
         f"https://discord.com/channels/{gid}/{d['source']}/{d['mid']}"
         if d["source"] > 0
@@ -48,6 +51,9 @@ class Knowledge:
         self.checked = {}
         self.cache = {}
         from .discovery import Discovery
+        from .forums import Forums
+
+        self.forums = Forums(self)
 
         self.discovery = Discovery(ops)
 
@@ -59,7 +65,11 @@ class Knowledge:
 
     def allowed(self, ch, scope):
         o = self.ops
-        if not isinstance(ch, discord.TextChannel) or ch.guild.id != o.gid:
+        if (
+            not isinstance(ch, (discord.TextChannel, discord.ForumChannel))
+            or ch.guild.id != o.gid
+            or ch.category_id in (1480156101122199754, 1366194804802715728)
+        ):
             return False
         if scope != "admin" and ch.category_id == MANAGEMENT_CATEGORY:
             return False
@@ -68,11 +78,8 @@ class Knowledge:
         ):
             return False
         p = ch.permissions_for(ch.guild.me)
-        return bool(
-            p.view_channel
-            and p.read_message_history
-            and (scope == "admin" or public(ch))
-        )
+        # 등록·색인은 봇의 권한으로, 답변은 실제 열람자와 전달 위치로 판단한다.
+        return bool(p.view_channel and p.read_message_history)
 
     async def refresh(self, only=None, *, scheduled=False):
         o = self.ops
@@ -105,55 +112,60 @@ class Knowledge:
                     ):
                         count += previous[2]
                         continue
-                    async for m in ch.history(
-                        limit=40 if config.get("latest") else 150
-                    ):
-                        if m.webhook_id or m.author.bot or not m.content:
-                            continue
-                        author = m.author
-                        if not isinstance(author, discord.Member):
-                            uid = author.id
-                            if uid not in members:
-                                try:
-                                    members[uid] = await ch.guild.fetch_member(uid)
-                                except discord.HTTPException as exc:
-                                    if exc.status == 429:
-                                        raise
-                                    members[uid] = None
-                            author = members[uid]
-                            if author is None:
-                                continue
-                        if not (
-                            author.guild_permissions.administrator
-                            or author.guild_permissions.manage_guild
-                            or ch.permissions_for(author).manage_messages
+                    if isinstance(ch, discord.ForumChannel):
+                        rows = await self.forums.collect(ch, config)
+                    else:
+                        async for m in ch.history(
+                            limit=40 if config.get("latest") else 150
                         ):
-                            continue
-                        if m.content.lstrip().startswith(("[폐기]", "[구버전]")):
-                            if config.get("latest"):
-                                break
-                            continue
-                        if m.content.lstrip().startswith(("//", "!", "/")):
-                            continue
-                        text = sanitized(m.content, 1900)
-                        if not text:
-                            if config.get("latest"):
-                                break
-                            continue
-                        stamp = int((m.edited_at or m.created_at).timestamp() * 1000000)
-                        rows.append(
-                            (
-                                o.gid,
-                                cid,
-                                m.id,
-                                config["scope"],
-                                config["label"],
-                                text,
-                                stamp,
+                            if m.webhook_id or m.author.bot or not m.content:
+                                continue
+                            author = m.author
+                            if not isinstance(author, discord.Member):
+                                uid = author.id
+                                if uid not in members:
+                                    try:
+                                        members[uid] = await ch.guild.fetch_member(uid)
+                                    except discord.HTTPException as exc:
+                                        if exc.status == 429:
+                                            raise
+                                        members[uid] = None
+                                author = members[uid]
+                                if author is None:
+                                    continue
+                            if not (
+                                author.guild_permissions.administrator
+                                or author.guild_permissions.manage_guild
+                                or ch.permissions_for(author).manage_messages
+                            ):
+                                continue
+                            if m.content.lstrip().startswith(("[폐기]", "[구버전]")):
+                                if config.get("latest"):
+                                    break
+                                continue
+                            if m.content.lstrip().startswith(("//", "!", "/")):
+                                continue
+                            text = sanitized(m.content, 1900)
+                            if not text:
+                                if config.get("latest"):
+                                    break
+                                continue
+                            stamp = int(
+                                (m.edited_at or m.created_at).timestamp() * 1000000
                             )
-                        )
-                        if config.get("latest"):
-                            break
+                            rows.append(
+                                (
+                                    o.gid,
+                                    cid,
+                                    m.id,
+                                    config["scope"],
+                                    config["label"],
+                                    text,
+                                    stamp,
+                                )
+                            )
+                            if config.get("latest"):
+                                break
                 if config != o.cfg.get("sources", {}).get(k):
                     continue
                 async with o.db.tx() as c:
@@ -166,7 +178,7 @@ class Knowledge:
                         await c.executemany(
                             """INSERT INTO academy_events.docs(guild,source,mid,scope,label,body,stamp)
                            VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(guild,source,mid,stamp)
-                           DO UPDATE SET current=true,scope=excluded.scope,label=excluded.label""",
+                           DO UPDATE SET current=true,scope=excluded.scope,label=excluded.label,body=excluded.body""",
                             rows,
                         )
                 if self.allowed(ch, config["scope"]) and cid not in o.pending_sources:
@@ -178,6 +190,10 @@ class Knowledge:
             return count
 
     async def records(self, admin):
+        rows = await self._records(admin)
+        return rows if admin else [d for d in rows if self.usable(d)]
+
+    async def _records(self, admin):
         o = self.ops
         rows = []
         if not o.pool:
@@ -197,7 +213,12 @@ class Knowledge:
                     or not self.allowed(o.guild.get_channel(cid), row["scope"])
                 ):
                     continue
-            rows.append(dict(row))
+            doc = dict(row)
+            if cid > 0 and isinstance(o.guild.get_channel(cid), discord.ForumChannel):
+                doc["forum"] = True
+                if not self.forums.valid(doc, doc["scope"]):
+                    continue
+            rows.append(doc)
         for rec in await o.pool.fetch(
             """SELECT p.title,p.public_text,p.channel,p.message FROM academy_events.episodes p JOIN academy_events.record_flags f USING(guild,eid)
              WHERE p.guild=$1 AND f.world AND f.canon AND p.message<>0 ORDER BY p.saved_at DESC LIMIT 80""",
@@ -243,24 +264,36 @@ class Knowledge:
                 )
         return rows
 
-    def usable(self, d):
+    def usable(self, d, *, audience=None):
         if d.get("live"):
             return self.discovery.valid(d)
         if d["source"] <= 0:
             return True
+        ch = self.ops.guild.get_channel(d["source"])
+        if not readable(ch, audience, final=True):
+            return False
+        if d.get("forum"):
+            if not d.get("priority") and str(d["source"]) not in self.ops.cfg.get(
+                "sources", {}
+            ):
+                return False
+            return d["scope"] == "public" and self.forums.valid(d)
         if "scope" in d:
             cfg = self.ops.cfg.get("sources", {}).get(str(d["source"]))
             if not cfg or cfg["scope"] != "public":
                 return False
-        return self.allowed(self.ops.guild.get_channel(d["source"]), "public")
+        return self.allowed(ch, "public")
 
-    async def search(self, q, kind, local=True, n=5, *, history=True):
+    async def search(self, q, kind, local=True, n=5, *, history=True, audience=None):
         o = self.ops
         admin = kind in ("server", "meeting", "analysis")
+        priority = (
+            await self.forums.lookup(q, kind, n, audience=audience) if history and o.pool else []
+        )
         key = (admin, self.rev)
         # 외부 채널의 권한 변경은 캐시를 재사용하더라도 매 요청에 다시 검사한다.
         if key not in self.cache or time.monotonic() - self.cache[key][0] > 45:
-            self.cache[key] = (time.monotonic(), await self.records(admin))
+            self.cache[key] = (time.monotonic(), await self._records(admin))
         rows = list(self.cache[key][1])
         if local:
             rules = o.bot.service.ai.rules
@@ -277,17 +310,38 @@ class Knowledge:
                     )
         query = tokens(q)
         scores = []
+        access = {}
         for i, row in enumerate(rows):
             if row["source"] > 0:
                 ch = o.guild.get_channel(row["source"])
                 if not self.allowed(ch, row.get("scope", "public")):
                     continue
-                if "scope" in row and str(ch.id) not in o.cfg.get("sources", {}):
+                cfg = o.cfg.get("sources", {}).get(str(ch.id), {})
+                if "scope" in row and cfg.get("scope") != row["scope"]:
                     continue
+                if not admin:
+                    if cfg.get("scope") == "admin" or ch.id in o.cfg.get("source_removed", []):
+                        continue
+                    if ch.id not in access:
+                        access[ch.id] = readable(ch, audience)
+                    if not access[ch.id]:
+                        continue
+            if row.get("forum") and (
+                (kind == "review" and row["label"] not in ("규정", "심사", "FAQ"))
+                or not self.forums.valid(row, row["scope"])
+            ):
+                continue
+            if any(
+                p["mid"] == row["mid"] and p["source"] == row["source"]
+                for p in priority
+            ):
+                continue
             hit = tokens(row["label"] + " " + row["body"]) & query
             if hit:
                 scores.append((sum(min(10, len(w)) for w in hit), -i, row))
         best = [x[2] for x in sorted(scores, reverse=True)[:n]]
+        if priority:
+            return (priority + best)[:n]
         if not history or not o.pool or not q.strip():
             return best
         # 질문 본문·규칙·공개 문서에 이미 있는 단어는 Discord에 다시 요청하지 않는다.

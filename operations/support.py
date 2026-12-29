@@ -12,6 +12,7 @@ from roleplay.event_ai import clip
 from service import NO_PINGS, review_roles
 from . import actions, photos, appearance as look
 from .knowledge import sanitized
+from .audience import Audience
 from .tickets import FORM, PROMPT, trusted, REVIEW
 
 CATEGORY = 1366194804802715728
@@ -345,13 +346,12 @@ class Support:
                 )
                 if r["kind"] == "general" and len(excerpts) > 1:
                     try:
-                        async with asyncio.timeout(12):
-                            out = await o.router.ask(
-                                "ticket",
-                                "개인정보를 제외하고 문의 내용과 확인된 결과만 한 문장으로 요약해요.",
-                                {"문의": excerpts},
-                                tokens=260,
-                            )
+                        out = await o.router.ask(
+                            "ticket",
+                            "개인정보를 제외하고 문의 내용과 확인된 결과만 한 문장으로 요약해요.",
+                            {"문의": excerpts},
+                            tokens=260,
+                        )
                         summary = sanitized(out["answer"], 240) or summary
                     except (Notice, TimeoutError, OSError):
                         pass
@@ -478,11 +478,17 @@ class Support:
                         "종료된 일반 문의 정리",
                         {"채널": ch.id, "요약": r["summary"][:110]},
                     )
-                    await ch.delete(reason="설정한 문의 보관 기간 경과")
-                    await self.removed(ch.id)
+                    await self.h.bin.stage(ch, o.bot.user.id, ticket=True)
                 except Exception as exc:
+                    await o.pool.execute(
+                        """UPDATE academy_events.tickets SET pause_reason='closed'
+                       WHERE guild=$1 AND channel=$2 AND pause_reason='deleting' AND NOT EXISTS
+                       (SELECT 1 FROM academy_events.channel_bin WHERE guild=$1 AND channel=$2)""",
+                        o.gid,
+                        ch.id,
+                    )
                     await o.warn(
-                        f"문의 정리 확인 필요 · {ch.id} · {type(exc).__name__}"
+                        f"문의 정리 확인 필요 · {ch.id} · {str(exc) if isinstance(exc, Notice) else type(exc).__name__}"
                     )
 
     async def restore_role(self, m):
@@ -602,6 +608,7 @@ class Support:
         if (
             len(msgs) == 1
             and not m.attachments
+            and not o.cfg.get("qa_approve")
             and (reply := await self.restore_role(m))
         ):
             return await m.reply(reply, mention_author=False, allowed_mentions=NO_PINGS)
@@ -613,7 +620,8 @@ class Support:
                 with o.bot.service.quota.use(uid, "qa"):
                     async with self.limit:
                         image = await photos.prepare(upload) if upload else None
-                        docs = await o.kb.search(q, "qa")
+                        audience = Audience(m.author, m.channel)
+                        docs = await o.kb.search(q, "qa", audience=audience)
                         version = o.kb.rev
                         if m.id in self.h.deleted:
                             return
@@ -644,11 +652,13 @@ class Support:
                             )
                         if m.id in self.h.deleted:
                             return
-                if o.kb.rev != version or not all(o.kb.usable(d) for d in docs):
+                if o.kb.rev != version or not all(o.kb.usable(d, audience=audience) for d in docs):
                     out = None
-                if out and trusted(out, docs, q):
+                if not o.cfg.get("qa_chat", True):
+                    return
+                if out and not o.cfg.get("qa_approve") and trusted(out, docs, q):
                     ref = docs[out["source"] - 1]
-                    if all(o.kb.usable(d) for d in docs):
+                    if all(o.kb.usable(d, audience=audience) for d in docs):
                         if not upload and expires <= time.monotonic():
                             self.answers[key] = (time.monotonic() + 180, out)
                             if len(self.answers) > 96:
@@ -658,6 +668,8 @@ class Support:
                             + (
                                 f"\n-# 참고한 공개 대화 · <https://discord.com/channels/{o.gid}/{ref['source']}/{ref['mid']}>"
                                 if ref.get("live")
+                                else f"\n-# 포스트 참고 · <https://discord.com/channels/{o.gid}/{ref['mid']}/{ref['mid']}>"
+                                if ref.get("forum")
                                 else ""
                             ),
                             mention_author=False,
@@ -681,9 +693,13 @@ class Support:
                     if x.attachments
                 )
             )
+        if not o.cfg.get("qa_chat", True):
+            return
         await self.escalate(m, q, out)
         await m.reply(
-            "제가 확실히 안내하기 어려운 부분이라 운영진에게 확인을 부탁드렸어요. 개인 정보는 이곳에 남기지 말아 주세요.",
+            "운영진에게 답변 검토를 부탁드렸어요. 확인하는 동안 잠시 기다려 주세요."
+            if o.cfg.get("qa_approve")
+            else "제가 확실히 안내하기 어려운 부분이라 운영진에게 확인을 부탁드렸어요. 개인 정보는 이곳에 남기지 말아 주세요.",
             mention_author=False,
             allowed_mentions=NO_PINGS,
         )

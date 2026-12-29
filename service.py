@@ -16,6 +16,7 @@ import discord
 
 from ai import AI, Notice, Verdict, digest
 from rules import CHECK, TIERS
+from operations.audience import reading
 
 NO_PINGS = discord.AllowedMentions.none()
 log = logging.getLogger("academy")
@@ -466,12 +467,10 @@ class Service:
                     "글 내용과 봇의 Message Content Intent 설정을 확인해 주세요."
                 )
 
-            verdict = await (ai or self.ai).review(
-                thread.id,
-                tier,
-                parts,
-                bill=bill,
-            )
+            with reading(interaction.user, thread):
+                verdict = await (ai or self.ai).review(
+                    thread.id, tier, parts, bill=bill,
+                )
 
             # 모순된 판정은 불통과 처리하지 않는다.
             # 이 단계에서 오류가 발생하면 검사 횟수도 차감하지 않는다.
@@ -645,10 +644,11 @@ class Service:
                 from operations.photos import prepare
                 image = await prepare(attachment)
             try:
-                answer = await (ai or self.ai).answer(
-                    interaction.user.id, question, bill=bill,
-                    **({"photo":image} if image else {}),
-                )
+                with reading(interaction.user, getattr(interaction, "channel", None), personal=True) as audience:
+                    answer = await (ai or self.ai).answer(
+                        interaction.user.id, question, bill=bill,
+                        **({"photo":image} if image else {}),
+                    )
             except Notice as exc:
                 if image:
                     raise Notice("사진을 확인하지 못했어요. 이미지 지원 설정을 확인하거나 보이는 문구를 글로 알려 주세요. 사진은 다시 게시하지 않았어요.") from exc
@@ -659,6 +659,9 @@ class Service:
             )
             if not publish or interaction.channel_id != self.cfg.qa:
                 return result
+
+            if audience.private_reply:
+                return result + "\n\n-# 원본 채널의 열람 범위에 맞춰 이 답변은 본인에게만 보여요."
 
             async def announce():
                 if image:

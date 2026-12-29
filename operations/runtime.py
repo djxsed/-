@@ -287,16 +287,17 @@ class Operations(Commands):
                 if not self.pool:
                     raise Notice("운영 DB에 연결되지 않았어요. 시작 로그를 확인해 주세요.")
                 parts = m.content.split()
-                if len(parts) < 4 or parts[-1] not in ("공개", "관리실"):
+                scope = parts.pop() if parts[-1] in ("자동", "공개", "관리실") else "자동"
+                if len(parts) < 3:
                     raise Notice(
-                        "사용법 · `!자료등록 채널ID 유형 공개` 또는 `!자료등록 채널ID 유형 관리실`\n"
+                        "사용법 · `!자료등록 채널ID 유형` 또는 `!자료등록 채널ID 유형 관리실`\n"
                         "채널ID 자리에 채널 링크도 가능해요. 유형 예시 · 이벤트, 유저이벤트, 역극, 공지, 신청서"
                     )
-                label = "".join(parts[2:-1])
+                label = "".join(parts[2:])
                 if label == "제외":
                     raise Notice("자료 제외는 /운영 자료에서 처리해 주세요.")
                 text = await self._save_source(
-                    m.author, parts[1], label, parts[-1], None, direct=True
+                    m.author, parts[1], label, scope, None, direct=True
                 )
             except Notice as exc:
                 text = str(exc)

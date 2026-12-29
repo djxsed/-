@@ -14,6 +14,7 @@ from roleplay import recruitment
 from service import NO_PINGS
 from . import actions, records, knowledge, ui
 from .models import FEATURES
+from .access import MANAGEMENT_CATEGORY
 
 F = [ac.Choice(name=v, value=k) for k, v in FEATURES.items()]
 M = (
@@ -394,6 +395,7 @@ class Commands:
 
     @ac.describe(
         검색어="포럼·채팅 이름 검색 또는 채널 ID·링크 입력 · 포럼만 보려면 ‘포럼’ 입력",
+        범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
         최신한건="포럼은 기본 여러 게시글의 첫 글. 켜면 최신 한 게시글만 수집",
     )
     async def source(
@@ -401,7 +403,7 @@ class Commands:
         i: discord.Interaction,
         검색어: str,
         유형: SourceKind,
-        범위: Literal["공개", "관리실"] = "관리실",
+        범위: Literal["자동", "공개", "관리실"] = "자동",
         최신한건: bool | None = None,
     ):
         await self.begin(i, shared=True)
@@ -410,6 +412,7 @@ class Commands:
 
     @ac.describe(
         채널id="상위 포럼이나 채팅 채널의 숫자 ID 또는 채널 링크를 붙여 넣으세요",
+        범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
         최신한건="포럼은 기본 여러 게시글, 채팅은 기본 최신 한 건",
     )
     async def source_id(
@@ -417,14 +420,14 @@ class Commands:
         i: discord.Interaction,
         채널id: str,
         유형: SourceKind,
-        범위: Literal["공개", "관리실"] = "관리실",
+        범위: Literal["자동", "공개", "관리실"] = "자동",
         최신한건: bool | None = None,
     ):
         await self.begin(i)
         await reply(i, await self._save_source(i.user, 채널id, 유형, 범위, 최신한건, direct=True))
 
     async def _save_source(self, user, 채널, 유형, 범위, 최신한건, *, direct=False):
-        if 유형 not in get_args(SourceKind) or 범위 not in ("공개", "관리실"):
+        if 유형 not in get_args(SourceKind) or 범위 not in ("자동", "공개", "관리실"):
             raise Notice("자료 유형과 공개 범위를 확인해 주세요.")
         if isinstance(채널, str):
             matches = self._source_matches(user, 채널, direct=direct)
@@ -463,20 +466,31 @@ class Commands:
             raise Notice(
                 "수위 포럼이나 검색 제외 포럼은 수집하지 않아요. /자동화 검색의 제외 설정을 확인하세요."
             )
+        if 범위 == "자동":
+            private = (
+                d.get(key, {}).get("scope") == "admin"
+                or 유형 in ("사례", "회의")
+                or 채널.category_id == MANAGEMENT_CATEGORY
+            )
+            범위 = "관리실" if private else "공개"
         scope = "public" if 범위 == "공개" else "admin"
         if 유형 == "제외":
             d.pop(key, None)
         else:
             if not self.kb.allowed(채널, scope):
-                raise Notice(
-                    "이 채널은 관리실·로그 또는 티켓 범위예요. 별도 규정이나 FAQ 채널을 고르세요."
-                    if 채널.id in (self.staff, self.cfg.get("logs"))
-                    or (
-                        self.cfg.get("category")
-                        and 채널.category_id == self.cfg.get("category")
-                    )
-                    else "봇의 채널 보기·기록 보기 권한을 확인하세요. 비공개 채널은 범위를 관리실로 지정하세요."
-                )
+                if 채널.id in (self.staff, self.cfg.get("logs")) or 채널.category_id in (
+                    1480156101122199754, 1366194804802715728, self.cfg.get("category") or -1
+                ):
+                    raise Notice("관리실·로그·티켓·삭제 대기 채널은 운영 자료로 등록할 수 없어요.")
+                if 채널.category_id == MANAGEMENT_CATEGORY and scope != "admin":
+                    raise Notice("관리 카테고리의 자료는 범위를 관리실로 지정해 주세요.")
+                perms = 채널.permissions_for(채널.guild.me)
+                missing = [name for name, ok in (
+                    ("채널 보기", perms.view_channel), ("메시지 기록 보기", perms.read_message_history)
+                ) if not ok]
+                if missing:
+                    raise Notice(f"<#{채널.id}>에서 봇에 {' · '.join(missing)} 권한이 필요해요.")
+                raise Notice("현재 서버의 채팅 채널이나 포럼을 선택해 주세요.")
             if 유형 in ("사례", "회의") and scope == "public":
                 raise Notice("사례와 회의는 관리실 범위로만 등록하세요.")
             d[key] = {"scope": scope, "label": 유형, "latest": 최신한건}
@@ -504,7 +518,10 @@ class Commands:
             else f"이번에 등록한 자료 {count}건"
             + (" · 포스트 첫 글 기준" if isinstance(채널, discord.ForumChannel) else "")
         )
-        return f"<#{채널.id}> · {유형} · {범위} · {info}" if 유형 != "제외" else info
+        if 유형 == "제외":
+            return info
+        display = "관리실 전용" if scope == "admin" else "원본 채널 열람자"
+        return f"<#{채널.id}> · {유형} · {display} · {info}"
 
     async def sync(self, i: discord.Interaction):
         await self.begin(i, shared=True)

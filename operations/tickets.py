@@ -7,6 +7,7 @@ import re
 import time
 from collections import OrderedDict
 from .access import MANAGEMENT_CATEGORY
+from .audience import Audience
 import discord
 from . import photos
 from ai import Notice, obj
@@ -277,6 +278,15 @@ class Tickets:
             or m.type not in (discord.MessageType.default, discord.MessageType.reply)
         ):
             return True
+        if not self.o.cfg.get("ticket_chat", True):
+            await self.o.pool.execute(
+                """INSERT INTO academy_events.tickets AS t(guild,channel,seen) VALUES($1,$2,$3)
+               ON CONFLICT(guild,channel) DO UPDATE SET seen=greatest(t.seen,$3)""",
+                self.o.gid,
+                ch.id,
+                m.id,
+            )
+            return True
         if self.staff(m.author) and self.o.cfg.get("pause_staff"):
             await self.pause(ch.id, True, m.author.id, reason="staff")
             return True
@@ -356,12 +366,14 @@ class Tickets:
             await actions.display(o, result)
 
     def schedule(self, ch):
+        if not self.o.cfg.get("ticket_chat", True):
+            return
         if ch.id not in self.work or self.work[ch.id].done():
             self.work[ch.id] = asyncio.create_task(self.run(ch))
 
     async def recover(self, scan=False, *, only=None):
         o = self.o
-        if not o.cfg.get("category"):
+        if not o.cfg.get("category") or not o.cfg.get("ticket_chat", True):
             return
         if only is not None:
             self.bot_tail.pop(only, None)
@@ -438,7 +450,7 @@ class Tickets:
     async def run(self, ch):
         o = self.o
         try:
-            while self.valid(ch):
+            while self.valid(ch) and o.cfg.get("ticket_chat", True):
                 await asyncio.sleep(DEBOUNCE)
                 async with self.limits:
                     until = int(time.time()) + 180
@@ -558,6 +570,7 @@ class Tickets:
         incident = prevrow["kind"] == "incident"
         if (
             not incident
+            and not o.cfg.get("ticket_approve")
             and len(signals) == 1
             and not m.attachments
             and not self.staff(m.author)
@@ -573,7 +586,8 @@ class Tickets:
                 ):
                     await ch.send(reply, allowed_mentions=NO_PINGS)
                 return
-        docs = [] if incident else await o.kb.search(q or "문의", "ticket")
+        audience = Audience(m.author, ch)
+        docs = [] if incident else await o.kb.search(q or "문의", "ticket", audience=audience)
         version = o.kb.rev
         out = None
         reason = "민감 정보 또는 첨부 확인 필요"
@@ -612,7 +626,11 @@ class Tickets:
             except (TimeoutError, OSError):
                 reason = "AI 응답 지연 · 관리자 확인 필요"
         async with self.locks.setdefault(ch.id, asyncio.Lock()):
-            if not self.valid(ch) or mid in self.deleted_ids:
+            if (
+                not self.valid(ch)
+                or mid in self.deleted_ids
+                or not o.cfg.get("ticket_chat", True)
+            ):
                 return
             row = await o.pool.fetchrow(
                 "SELECT * FROM academy_events.tickets WHERE guild=$1 AND channel=$2",
@@ -638,11 +656,14 @@ class Tickets:
             )
             repeat = similar >= 2 and topic != "직접 확인"
             direct = bool(
-                out and trusted(out, docs, q) and all(o.kb.usable(r) for r in docs)
+                not o.cfg.get("ticket_approve")
+                and out
+                and trusted(out, docs, q)
+                and all(o.kb.usable(r, audience=audience) for r in docs)
             )
             if direct and docs[out["source"] - 1]["source"] > 0:
                 doc = docs[out["source"] - 1]
-                direct = o.kb.usable(doc)
+                direct = o.kb.usable(doc, audience=audience)
             if not direct or repeat:
                 # 공개 자동 답변의 근거와 관리자 참고 자료를 분리한다.
                 cases = (
