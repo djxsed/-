@@ -628,7 +628,7 @@ class Service:
         )
 
     async def ask(
-        self, interaction, question: str, *, ai=None, bill=None, publish=False
+        self, interaction, question: str, *, ai=None, bill=None, publish=False, attachment=None
     ) -> str:
         if interaction.guild_id != self.cfg.guild:
             raise Notice("서버 안에서 질문해 주세요.")
@@ -640,11 +640,19 @@ class Service:
             interaction.user.id,
             "qa",
         ):
-            answer = await (ai or self.ai).answer(
-                interaction.user.id,
-                question,
-                bill=bill,
-            )
+            image = None
+            if attachment:
+                from operations.photos import prepare
+                image = await prepare(attachment)
+            try:
+                answer = await (ai or self.ai).answer(
+                    interaction.user.id, question, bill=bill,
+                    **({"photo":image} if image else {}),
+                )
+            except Notice as exc:
+                if image:
+                    raise Notice("사진을 확인하지 못했어요. 이미지 지원 설정을 확인하거나 보이는 문구를 글로 알려 주세요. 사진은 다시 게시하지 않았어요.") from exc
+                raise
 
             result = (
                 f"**질문**  {plain(question, 405)}\n\n**답변**  {plain(answer, 1050)}"
@@ -653,9 +661,13 @@ class Service:
                 return result
 
             async def announce():
-                await interaction.channel.send(
-                    result, allowed_mentions=NO_PINGS, suppress_embeds=True
-                )
+                if image:
+                    from operations.photos import file
+                    await interaction.channel.send(result, file=file(image,"academy-question.jpg"),allowed_mentions=NO_PINGS)
+                else:
+                    await interaction.channel.send(
+                        result, allowed_mentions=NO_PINGS, suppress_embeds=True
+                    )
 
             if bill is not None:
                 await bill.deliver(announce)

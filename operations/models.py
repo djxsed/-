@@ -86,10 +86,10 @@ class School(AI):
                 + "\n공개 검색 문서는 답변 자료다. 정보가 없으면 확인이 필요하다고 알린다.",
             )
 
-    async def answer(self, user_id, question, *, bill=None):
+    async def answer(self, user_id, question, *, bill=None, photo=None):
         token = _question_docs.set(())
         try:
-            value = await super().answer(user_id, question, bill=bill)
+            value = await super().answer(user_id, question, bill=bill, photo=photo)
             docs = _question_docs.get()
             if not all(self.router.ops.kb.usable(d) for d in docs):
                 raise Notice(
@@ -268,7 +268,12 @@ class Router:
             log.warning("사용량 집계 지연 %s", type(exc).__name__)
 
     async def request(self, f, payload, *, original=None, exact=None, personal=False):
-        if "[공개 대화 ·" in str(payload.get("input", ())):
+        parts = payload.get("input", ())
+        content = parts[1]["content"] if len(parts) > 1 else ""
+        has_photo = isinstance(content, list) and any(
+            isinstance(v, dict) and v.get("type") == "input_image" for v in content
+        )
+        if "[공개 대화 ·" in (content[0]["text"] if has_photo else str(parts)):
             from .discovery import POLICY as discovery_policy
 
             prompt = dict(payload["input"][0])
@@ -283,7 +288,7 @@ class Router:
             )
             payload = dict(payload, input=[prompt, *payload["input"][1:]])
         first = exact or self.default(f, original)
-        backup = None if exact else self.config(f).get("backup")
+        backup = None if (exact or has_photo) else self.config(f).get("backup")
         candidates = list(dict.fromkeys([x for x in (first, backup) if x]))
 
         async def call():
@@ -363,7 +368,9 @@ class Router:
                 return await call()
         return await call()
 
-    async def ask(self, f, instruction, data, schema=None, *, tokens=1800, exact=None):
+    async def ask(
+        self, f, instruction, data, schema=None, *, tokens=1800, exact=None, photo=None
+    ):
         from .topics import FRIENDLY
 
         if (
@@ -397,6 +404,10 @@ class Router:
             },
             "max_output_tokens": tokens,
         }
+        if photo:
+            from .photos import multimodal
+
+            payload = multimodal(payload, photo)
         return decode(await self.request(f, payload, exact=exact), schema)
 
     def readers(self):

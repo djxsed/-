@@ -140,6 +140,15 @@ def chat_request(payload, model=FREE_MODELS[0]):
         else 0.1,
         "reasoning": {"enabled": False},
     }
+    if isinstance(payload["input"][1]["content"], list):
+        if fmt["name"] not in ("academy_qa","ops_qa","ops_ticket"):
+            raise Notice("사진 입력을 사용할 수 없는 요청이에요.")
+        text, image = payload["input"][1]["content"]
+        body["messages"][1]["content"] = [
+            {"type":"text","text":text["text"]},
+            {"type":"image_url","image_url":{"url":image["image_url"]}},
+        ]
+        body["provider"]["max_price"]["image"]=0
     if model in READERS or fmt["name"] == "ops_reader" or model == FREE_ROUTER:
         # 공급처마다 선택 인자 지원이 다르다. 본문 스키마와 응답 검증은 유지한다.
         body.pop("temperature")
@@ -603,6 +612,11 @@ class OpenRouter(AI):
         npc = fmt["name"] == "npc_scene"
         reader = fmt["name"] == "ops_reader"
         order = getattr(self, "order", FREE_MODELS)
+        if isinstance(payload["input"][1]["content"], list):
+            # 사진을 여러 후보로 순환 전송하지 않는다. 관리자가 고정한 모델은 바꾸지 않는다.
+            order = tuple(m for m in order if ("-vl:" in m or "/gemma-4-" in m or "-omni-" in m) and self._retry_at.get(m,0)<=self.clock())[:1]
+            if not order:
+                raise Notice("현재 선택한 무료 모델로 사진을 볼 수 없어요. 글로 설명하거나 운영진에게 문의해 주세요.")
         invalid = []
         request = json.loads(payload["input"][1]["content"]) if event else None
         if not isinstance(request, dict):

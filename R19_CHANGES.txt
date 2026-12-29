@@ -1,0 +1,26 @@
+﻿아카데미 R19 변경 파일 목록
+
+R18 전체본에서 변경한 파일입니다. 적용 방법과 명령어 이동표는 R19_GUIDE_KO.md에서 확인하세요.
+
+[추가]
+R19_GUIDE_KO.md
+operations/appearance.py
+operations/handbook.py
+operations/photos.py
+tests/test_r19.py
+R19_CHANGES.txt
+
+[변경]
+README.md
+ai.py
+bot.py
+operations/center.py
+operations/models.py
+operations/runtime.py
+operations/support.py
+operations/tickets.py
+prompts/qa.txt
+roleplay/providers.py
+service.py
+
+삭제할 파일이나 추가 환경 변수는 없습니다.

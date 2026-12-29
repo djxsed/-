@@ -861,7 +861,7 @@ class AI:
         user_id: int,
         question: str,
         *,
-        bill=None,
+        bill=None, photo=None,
     ) -> str:
 
         if not self.rules.qa:
@@ -871,7 +871,7 @@ class AI:
             "qa",
             str(user_id),
             {"question": question.strip()},
-            bill=bill,
+            bill=bill, photo=photo,
         )
 
     async def _run(
@@ -881,7 +881,7 @@ class AI:
         data: dict[str, str],
         *,
         tier: str | None = None,
-        bill=None,
+        bill=None, photo=None,
     ) -> Verdict | str:
 
         prefix = self.rules.instructions(kind)
@@ -930,7 +930,7 @@ class AI:
 
         # 유효한 동일 요청 캐시 확인
 
-        if key in self.cache:
+        if not photo and key in self.cache:
             log.info(
                 "%s · 동일 요청 메모리 캐시 사용 (API 호출 없음)",
                 kind,
@@ -975,6 +975,9 @@ class AI:
             "max_output_tokens": (3500 if numeric_tier else 1600),
         }
 
+        if photo:
+            from operations.photos import multimodal
+            payload = multimodal(payload, photo)
         self.pending += 1
 
         try:
@@ -1033,7 +1036,7 @@ class AI:
         # 동일한 신청서를 수정하지 않고 재검사할 수 있다.
         # OpenAI API 프롬프트 캐싱은 별도로 유지한다.
 
-        if kind == "qa" or (isinstance(result, Verdict) and result.passed):
+        if (kind == "qa" and not photo) or (isinstance(result, Verdict) and result.passed):
 
             def save():
                 self.cache[key] = (self.clock() + 3600, result)

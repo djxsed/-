@@ -206,7 +206,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R18 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R19 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -430,21 +430,40 @@ class AcademyBot(discord.Client):
         )
 
     @app_commands.rename(question="내용")
-    @app_commands.describe(question="질문을 입력해 주세요. 서버 지정 AI로 바로 답해요")
+    @app_commands.describe(
+        question="궁금한 점을 적어 주세요. 사진이 있다면 볼 부분도 알려 주세요.",
+        사진="AI가 확인할 사진 1장 · 기본 비공개 · 개인정보는 가려 주세요 (8MiB 이하)",
+        공개="질의응답방에서만 공개 가능 · 사진이 있으면 사진과 답변을 함께 공개해요",
+    )
     async def ask(
         self,
         interaction: discord.Interaction,
         question: app_commands.Range[str, 1, 1000],
+        사진: discord.Attachment | None = None,
+        공개: bool | None = None,
     ):
         if interaction.guild_id != self.server.id:
             return await respond(interaction, "서버 안에서 질문해 주세요.")
         if not question.strip():
-            return await respond(interaction, "질문 내용을 입력해 주세요.")
+            return await respond(
+                interaction, "질문 내용을 입력해 주세요.", personal=True
+            )
         try:
             self.service.quota.check(interaction.user.id, "qa")
         except Notice as exc:
-            return await respond(interaction, str(exc))
-        await self.ops.school(interaction, question=question)
+            return await respond(interaction, str(exc), personal=True)
+        if 공개 and interaction.channel_id != self.service.cfg.qa:
+            return await respond(
+                interaction,
+                "다른 채널에선 본인만 답변을 볼 수 있어요. 공개를 끄거나 질의응답방에서 질문해 주세요.",
+                personal=True,
+            )
+        await self.ops.school(
+            interaction,
+            question=question,
+            attachment=사진,
+            publish=공개 if 공개 is not None else 사진 is None,
+        )
 
     async def report_error(self, interaction, error):
         cause = getattr(error, "original", error)
@@ -578,7 +597,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R18 · 로그인 시작 · 예약 없이 1회")
+                log.info("Discord R19 · 로그인 시작 · 예약 없이 1회")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()

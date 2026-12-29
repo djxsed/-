@@ -199,7 +199,9 @@ class Operations(Commands):
                 applicant,
             )
 
-    async def school(self, i, *, tier=None, question=None):
+    async def school(
+        self, i, *, tier=None, question=None, attachment=None, publish=True
+    ):
         f = "review" if tier else "qa"
         if tier:
             await i.response.edit_message(
@@ -219,7 +221,30 @@ class Operations(Commands):
                     i.user.id,
                 )
             else:
-                text = await self.bot.service.ask(i, question, publish=True, ai=client)
+                if attachment and (
+                    self.tickets.valid(i.channel)
+                    or getattr(i.channel, "category_id", None)
+                    == (self.cfg.get("category") or 1366194804802715728)
+                ):
+                    if (
+                        not self.pool
+                        or await self.pool.fetchval(
+                            "SELECT kind FROM academy_events.tickets WHERE guild=$1 AND channel=$2",
+                            self.gid,
+                            i.channel_id,
+                        )
+                        != "general"
+                    ):
+                        raise Notice(
+                            "사건·외부 문의방에서는 증거 사진을 AI에 보내지 않아요. 메시지에 첨부하면 운영진이 확인할게요."
+                        )
+                text = await self.bot.service.ask(
+                    i,
+                    question,
+                    publish=publish,
+                    ai=client,
+                    **({"attachment": attachment} if attachment else {}),
+                )
         except Notice as exc:
             if any(
                 k in str(exc)
