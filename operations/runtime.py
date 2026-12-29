@@ -155,7 +155,7 @@ class Operations(Commands):
     async def configure(self, actor, patch):
         if not patch:
             return
-        if patch.get("category") == MANAGEMENT_CATEGORY:
+        if patch.get("category") in (MANAGEMENT_CATEGORY, 1480156101122199754):
             raise Notice("관리 카테고리와 티켓 전용 카테고리를 구분하세요.")
         async with self.config_lock:
             async with self.db.tx() as c:
@@ -272,6 +272,39 @@ class Operations(Commands):
         )
 
     async def message(self, m):
+        if (
+            m.channel.id == self.staff
+            and m.guild and m.guild.id == self.gid
+            and not m.author.bot and not m.webhook_id
+            and m.content.startswith("!자료등록")
+            and m.content.split(maxsplit=1)[0] == "!자료등록"
+            and isinstance(m.author, discord.Member)
+            and m.author.guild_permissions.administrator
+        ):
+            # Discord에 이전 명령이 남아 있어도 지정 관리실의 관리자만 직접 등록할 수 있다.
+            try:
+                self.staff_channel()
+                if not self.pool:
+                    raise Notice("운영 DB에 연결되지 않았어요. 시작 로그를 확인해 주세요.")
+                parts = m.content.split()
+                if len(parts) < 4 or parts[-1] not in ("공개", "관리실"):
+                    raise Notice(
+                        "사용법 · `!자료등록 채널ID 유형 공개` 또는 `!자료등록 채널ID 유형 관리실`\n"
+                        "채널ID 자리에 채널 링크도 가능해요. 유형 예시 · 이벤트, 유저이벤트, 역극, 공지, 신청서"
+                    )
+                label = "".join(parts[2:-1])
+                if label == "제외":
+                    raise Notice("자료 제외는 /운영 자료에서 처리해 주세요.")
+                text = await self._save_source(
+                    m.author, parts[1], label, parts[-1], None, direct=True
+                )
+            except Notice as exc:
+                text = str(exc)
+            except Exception as exc:
+                log.warning("자료 등록 처리 확인 필요 · %s", type(exc).__name__)
+                text = "자료 등록 상태를 확인하지 못했어요. 시작 로그와 운영 자료 목록을 확인해 주세요."
+            await m.channel.send(text, allowed_mentions=NO_PINGS)
+            return True
         if not self.pool:
             return False
         self.kb.discovery.observe(m)
@@ -291,8 +324,12 @@ class Operations(Commands):
             m.channel.id == m.id
             and getattr(m.channel, "parent_id", None) == self.bot.service.cfg.forum
         ):
-            await self.application(m.id, "pending")
-        await self.changed(m.channel.id)
+            await self.application(m.id, "pending", m.author.id)
+            await self.center.mod.application(m)
+        if isinstance(m.channel, discord.Thread) and m.channel.id == m.id:
+            await self.changed(m.channel.parent_id)
+        else:
+            await self.changed(m.channel.id)
         return False
 
     async def changed(self, cid):

@@ -1,7 +1,9 @@
 """기능별 설정과 상태를 서버별 /운영 메뉴 하나로 제공한다."""
 
 from __future__ import annotations
-from typing import Literal
+import re
+import unicodedata
+from typing import Literal, get_args
 import discord
 from discord import app_commands as ac
 from ai import Notice
@@ -19,6 +21,20 @@ M = (
     + [ac.Choice(name=f"{label} · {mid}", value=mid) for mid, label in MODELS.items()]
     + [ac.Choice(name=mid, value=mid) for mid in FREE_MODELS]
 )
+SourceKind = Literal[
+    "규정",
+    "FAQ",
+    "공지",
+    "세계관",
+    "심사",
+    "사례",
+    "회의",
+    "이벤트",
+    "유저이벤트",
+    "역극",
+    "신청서",
+    "제외",
+]
 ID = ac.Range[int, 1, 9007199254740991]
 Action = Literal[
     "공지",
@@ -101,8 +117,15 @@ class Commands:
             ("복구", "보관한 번호의 원본과 회차를 DB에 복구", self.restore),
             ("영구삭제", "휴지통 보관 30일 후 별도 확인 · 되돌릴 수 없음", self.purge),
         ]:
-            g.command(name=k, description=desc)(func)
+            cmd = g.command(name=k, description=desc)(func)
+            if k == "자료":
+                cmd.autocomplete("검색어")(self.source_choices)
         self.bot.tree.add_command(g, guild=self.bot.server)
+        self.bot.tree.command(
+            name="자료등록",
+            description="관리실 · 채널 ID나 링크로 운영 자료를 직접 등록해요",
+            guild=self.bot.server,
+        )(self.source_id)
         from .proposals import IdeaButton
 
         self.bot.add_dynamic_items(actions.ActionButton, IdeaButton)
@@ -287,17 +310,159 @@ class Commands:
             ],
         )
 
+    @staticmethod
+    def _source_key(text):
+        # 장식 문자, 전각 문자, 하이픈·공백이 섞인 한글 채널명도 찾는다.
+        normalized = unicodedata.normalize("NFKC", text.replace("ㆍ", "")).casefold()
+        return "".join(c for c in normalized if c.isalnum())
+
+    def _source_matches(self, user, query, *, direct=False):
+        guild = self.guild
+        if not guild or guild.id != self.gid:
+            return []
+        raw = query.strip().strip("<>").strip()
+        link = re.fullmatch(
+            r"https?://(?:(?:ptb|canary|www)\.)?discord(?:app)?\.com/channels/"
+            r"([0-9]+)/([0-9]+)(?:/[0-9]+)?/?(?:[?#].*)?", raw, re.I
+        )
+        if link:
+            if link[1] != str(self.gid):
+                return []
+            raw = link[2]
+        elif "://" in raw:
+            return []
+        raw = raw.removeprefix("#").strip()
+        if link or re.fullmatch(r"[0-9]{15,20}", raw) or query.strip().startswith("<#"):
+            if not re.fullmatch(r"[0-9]{1,20}", raw):
+                return []
+            ch = guild.get_channel_or_thread(int(raw))
+            if isinstance(ch, discord.Thread):
+                if ch.is_private() or not isinstance(ch.parent, discord.ForumChannel):
+                    return []
+                ch = ch.parent
+            if (
+                isinstance(ch, (discord.TextChannel, discord.ForumChannel))
+                and ch.permissions_for(user).view_channel
+            ):
+                return [ch]
+            return []
+
+        if direct:
+            raise Notice("채널 ID는 15~20자리 숫자로 입력하거나 채널 링크를 붙여 넣어 주세요.")
+        key = self._source_key(raw)
+        ranked = []
+        for ch in guild.channels:
+            if not isinstance(ch, (discord.TextChannel, discord.ForumChannel)):
+                continue
+            forum = isinstance(ch, discord.ForumChannel)
+            if key in ("포럼", "포스트") and not forum:
+                continue
+            name = self._source_key(ch.name)
+            if not raw or ch.name.casefold() == raw.casefold():
+                rank = 0
+            elif not key:
+                if raw not in ch.name:
+                    continue
+                rank = 2
+            elif key == name:
+                rank = 0
+            elif name.startswith(key):
+                rank = 1
+            elif key in name:
+                rank = 2
+            elif (forum and key in ("포럼", "포스트")) or (
+                ch.category and key in self._source_key(ch.category.name)
+            ):
+                rank = 3
+            else:
+                continue
+            if ch.permissions_for(user).view_channel:
+                ranked.append(((rank, not forum, ch.position, ch.id), ch))
+        # 전체 서버에서 먼저 검색하고 자동완성 표시 수만 제한한다.
+        return [ch for _, ch in sorted(ranked, key=lambda item: item[0])]
+
+    async def source_choices(self, i: discord.Interaction, current: str):
+        if not self.is_admin(i):
+            return []
+        choices = []
+        for ch in self._source_matches(i.user, current)[:25]:
+            kind = "포럼" if isinstance(ch, discord.ForumChannel) else "채팅"
+            group = ch.category.name if ch.category else "카테고리 없음"
+            label = f"[{kind}] {ch.name[:56]} · {group[:20]} · {str(ch.id)[-6:]}"
+            choices.append(ac.Choice(name=label, value=str(ch.id)))
+        return choices
+
+    @ac.describe(
+        검색어="포럼·채팅 이름 검색 또는 채널 ID·링크 입력 · 포럼만 보려면 ‘포럼’ 입력",
+        최신한건="포럼은 기본 여러 게시글의 첫 글. 켜면 최신 한 게시글만 수집",
+    )
     async def source(
         self,
         i: discord.Interaction,
-        채널: discord.TextChannel,
-        유형: Literal["규정", "FAQ", "공지", "세계관", "심사", "사례", "회의", "제외"],
+        검색어: str,
+        유형: SourceKind,
         범위: Literal["공개", "관리실"] = "관리실",
-        최신한건: bool = True,
+        최신한건: bool | None = None,
     ):
         await self.begin(i, shared=True)
+        info = await self._save_source(i.user, 검색어, 유형, 범위, 최신한건)
+        await reply(i, info + "\n" + ui.settings(self, "자료"))
+
+    @ac.describe(
+        채널id="상위 포럼이나 채팅 채널의 숫자 ID 또는 채널 링크를 붙여 넣으세요",
+        최신한건="포럼은 기본 여러 게시글, 채팅은 기본 최신 한 건",
+    )
+    async def source_id(
+        self,
+        i: discord.Interaction,
+        채널id: str,
+        유형: SourceKind,
+        범위: Literal["공개", "관리실"] = "관리실",
+        최신한건: bool | None = None,
+    ):
+        await self.begin(i)
+        await reply(i, await self._save_source(i.user, 채널id, 유형, 범위, 최신한건, direct=True))
+
+    async def _save_source(self, user, 채널, 유형, 범위, 최신한건, *, direct=False):
+        if 유형 not in get_args(SourceKind) or 범위 not in ("공개", "관리실"):
+            raise Notice("자료 유형과 공개 범위를 확인해 주세요.")
+        if isinstance(채널, str):
+            matches = self._source_matches(user, 채널, direct=direct)
+            if not matches or not 채널.strip().lstrip("#").strip():
+                raise Notice(
+                    "이 서버에서 채널을 찾지 못했어요. 상위 포럼이나 채팅 채널의 링크 또는 ID를 붙여 넣어 주세요."
+                )
+            key_name = self._source_key(채널)
+            exact = [
+                ch for ch in matches
+                if self._source_key(ch.name) == key_name
+            ]
+            options = exact or matches
+            if len(options) != 1:
+                raise Notice(
+                    "여러 채널이 일치해요. 목록에서 카테고리를 확인해 선택하거나 채널 ID를 입력해 주세요."
+                )
+            target = options[0]
+            if not exact and "://" not in 채널 and not 채널.strip().strip("<>#").isdigit():
+                raise Notice(
+                    "목록에서 대상 채널을 선택하거나 정확한 이름 또는 ID를 입력해 주세요."
+                )
+            채널 = target
         d = dict(self.cfg.get("sources", {}))
         key = str(채널.id)
+        if 최신한건 is None:
+            최신한건 = not isinstance(채널, discord.ForumChannel)
+        if (
+            유형 != "제외"
+            and isinstance(채널, discord.ForumChannel)
+            and (
+                채널.nsfw is True
+                or self.cfg.get("discovery_channels", {}).get(key) == "제외"
+            )
+        ):
+            raise Notice(
+                "수위 포럼이나 검색 제외 포럼은 수집하지 않아요. /자동화 검색의 제외 설정을 확인하세요."
+            )
         scope = "public" if 범위 == "공개" else "admin"
         if 유형 == "제외":
             d.pop(key, None)
@@ -321,7 +486,7 @@ class Commands:
         else:
             removed.discard(채널.id)
         await self.configure(
-            i.user.id, {"sources": d, "source_removed": sorted(removed)}
+            user.id, {"sources": d, "source_removed": sorted(removed)}
         )
         if 유형 == "제외":
             await self.pool.execute(
@@ -330,9 +495,16 @@ class Commands:
                 채널.id,
             )
         else:
-            await self.kb.refresh(채널.id)
+            self.kb.forums.archives.pop(채널.id, None)
+            count = await self.kb.refresh(채널.id)
         self.kb.invalidate()
-        await reply(i, ui.settings(self, "자료"))
+        info = (
+            "검색에서 제외했어요."
+            if 유형 == "제외"
+            else f"이번에 등록한 자료 {count}건"
+            + (" · 포스트 첫 글 기준" if isinstance(채널, discord.ForumChannel) else "")
+        )
+        return f"<#{채널.id}> · {유형} · {범위} · {info}" if 유형 != "제외" else info
 
     async def sync(self, i: discord.Interaction):
         await self.begin(i, shared=True)

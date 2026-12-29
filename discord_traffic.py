@@ -18,6 +18,20 @@ from ai import digest
 log = logging.getLogger("academy")
 
 
+def _source_schema(commands):
+    """관리 자료 검색과 ID 입력이 모두 문자열로 등록됐는지 확인한다."""
+    root = {c["name"]: c for c in commands if c.get("type", 1) == 1}
+    ops = root.get("운영", {}).get("options", [])
+    source = next((opt for opt in ops if opt["name"] == "자료"), {})
+    search = {o["name"]: o for o in source.get("options", [])}.get("검색어", {})
+    direct = root.get("자료등록", {}).get("options", [])
+    return (
+        search.get("type") == 3
+        and search.get("autocomplete") is True
+        and any(o["name"] == "채널id" and o["type"] == 3 for o in direct)
+    )
+
+
 def _number(value):
     try:
         seconds = float(value)
@@ -225,16 +239,23 @@ class DiscordTraffic:
             await self.sync(bot)
         except Exception as exc:
             log.error(
-                "Discord 명령어 동기화 실패 · %s · HTTP %s · 기존 명령과 연결은 유지",
+                "Discord 명령어 동기화 실패 · %s · HTTP %s · 코드 %s · 관리실에서 !자료등록 사용 가능",
                 type(exc).__name__,
                 getattr(exc, "status", "-"),
+                getattr(exc, "code", "-"),
             )
 
     async def sync(self, bot):
         tree, guild = bot.tree, bot.server
         payload = [cmd.to_dict(tree) for cmd in tree.get_commands(guild=guild)]
+        patched = _source_schema(payload)
+        if not patched:
+            log.warning("자료 등록 패치 누락 · operations/commands.py 경로를 확인하세요.")
+        else:
+            log.info("자료등록 R21.2 로드 · /운영 자료 검색어 · /자료등록 채널id")
         signature = digest(str(bot.application_id), json.dumps(payload, sort_keys=True))
         db = self.db
+        previous = None
         if db:
             try:
                 # R4.1의 같은 테이블과 호환한다. 예전 차단 시각은 조회하지 않는다.
@@ -245,13 +266,24 @@ class DiscordTraffic:
                         "SELECT commands FROM academy_private.discord_runtime WHERE guild=$1",
                         self.guild,
                     )
-                if previous == signature and tree.translator is None:
-                    log.info("Discord 명령어 변경 없음 · 등록 요청 생략")
-                    return
             except Exception as exc:  # noqa: BLE001 - 선택적 캐시
                 log.warning("명령어 캐시 읽기 생략 · %s", type(exc).__name__)
                 db = None
-        await tree.sync(guild=guild)
+        if db and previous == signature and tree.translator is None:
+            # 재초대나 이전 배포로 인한 불일치를 감지한다. 조회 실패 시 반복 쓰지 않는다.
+            if not patched:
+                return
+            live = await tree.fetch_commands(guild=guild)
+            if _source_schema([c.to_dict() for c in live]):
+                log.info("자료등록 R21.2 서버 확인 완료 · 재등록 생략")
+                return
+            log.warning("자료 등록 명령 누락 또는 이전 채널 형식 감지 · 서버 명령 갱신")
+        result = await tree.sync(guild=guild)
+        if patched:
+            if not _source_schema([c.to_dict() for c in result]):
+                log.error("자료 등록 형식 불일치 · 캐시 저장 생략 · 관리실에서 !자료등록을 사용하세요.")
+                return
+            log.info("자료등록 R21.2 서버 확인 완료 · 검색어 및 채널 ID 입력 지원")
         log.info("Discord 명령어 등록 완료")
         if db:
             try:
