@@ -95,6 +95,18 @@ class School(AI):
                 raise Notice(
                     "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
                 )
+            if docs and any(d.get("priority") for d in docs):
+                from .knowledge import link
+
+                return (
+                    value
+                    + "\n신청서 참고 · "
+                    + " ".join(
+                        f"<{link(self.router.ops.gid, d)}>"
+                        for d in docs
+                        if d.get("priority")
+                    )
+                )
             if docs and any(d.get("live") for d in docs):
                 return value + "\n(공개 대화의 용례도 함께 참고했어요.)"
             return value
@@ -430,9 +442,13 @@ class Router:
         if order[0] in MODELS:
             return await self._read_order(order, purpose, data, focus, model)
         # 같은 길드에서 동시에 온 동일한 무료 정리만 합친다. 원문/응답은 저장하지 않는다.
-        key = digest(purpose, json.dumps(data, ensure_ascii=False), focus, model, *order)
+        key = digest(
+            purpose, json.dumps(data, ensure_ascii=False), focus, model, *order
+        )
         if key not in self._reading:
-            task = asyncio.create_task(self._read_order(order, purpose, data, focus, model))
+            task = asyncio.create_task(
+                self._read_order(order, purpose, data, focus, model)
+            )
             self._reading[key] = (task, set())
         task, waiters = self._reading[key]
         waiter = object()
@@ -525,7 +541,15 @@ class Router:
             msg = str(exc)
             transient = any(
                 w in msg
-                for w in ("시간 초과", "504", "연결이 지연", "연결이 끊겼어요", "503", "502", "혼잡")
+                for w in (
+                    "시간 초과",
+                    "504",
+                    "연결이 지연",
+                    "연결이 끊겼어요",
+                    "503",
+                    "502",
+                    "혼잡",
+                )
             )
             blocked = any(
                 w in msg for w in ("401", "403", "429", "API 키", "인증", "요청 한도")

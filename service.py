@@ -157,8 +157,8 @@ class Quota:
     def check(self, user: int, kind: str):
         now = self.clock()
 
-        if now - self.swept >= 600:
-            self.history = {k: v for k, v in self.history.items() if now - v[-1] < 600}
+        if now - self.swept >= 300:
+            self.history = {k: v for k, v in self.history.items() if now - v[-1] < 300}
             self.swept = now
 
         key = (user, kind)
@@ -166,14 +166,14 @@ class Quota:
         if key in self.active:
             raise Notice("이미 요청을 처리하고 있어요. 결과를 기다려 주세요.")
 
-        times = self.history.get(key, [])
+        times = [t for t in self.history.get(key, []) if now - t < 300]
 
-        if len(times) >= 3 and times[-1] + 600 > now:
-            left = math.ceil(times[-1] + 600 - now)
+        if len(times) >= 5:
+            left = math.ceil(times[0] + 300 - now)
             name = "검사" if kind == "review" else "질문"
 
             raise Notice(
-                f"{name} 기회 3회를 모두 썼어요. "
+                f"{name} 기회 5회를 모두 썼어요. "
                 f"{left // 60}분 {left % 60}초 후 다시 이용해 주세요."
             )
 
@@ -197,7 +197,7 @@ class Quota:
             # 안내, 오류, 중복 차단은 횟수에서 제외한다.
             now = self.clock()
 
-            recent = [t for t in self.history.get(key, []) if now - t < 600]
+            recent = [t for t in self.history.get(key, []) if now - t < 300]
 
             self.history[key] = recent + [now]
 

@@ -1,0 +1,284 @@
+"""포럼 첫 글을 출처로 사용한다. 공개 범위·폐기·삭제 신호는 검색 캐시보다 우선한다."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from collections import OrderedDict
+import discord
+
+from .knowledge import sanitized
+
+CAST = 1358058080926957618
+GROUP = 1359473034418847744
+SPECIAL = {CAST: "캐릭터 신청서", GROUP: "집단 개설 신청서"}
+MEMBER = {"역극", "이벤트", "유저이벤트", "신청서"}
+CHAR = re.compile(
+    "캐릭터|캐신|주연|등장인물|캐릭|프로필|능력|스킬|캐검|오너|인물|누구|스탯"
+)
+TEAM = re.compile("집단|소속|세력|조직|협회|동아리|길드|단체|진영")
+GENERIC = set(
+    "능력 캐릭터 소속 어떤 알려줘 대해 하는 누구 정보 설정 심사 승인 관련 규칙 설명 질문 이름 개설 신청 신청서 캐신 집단 스킬 스탯 캐릭 집단명 캐릭터명 대해서 대한 이벤트 통과 반려 추가 수정 안건 정리 알려주세요 하람고 프로필".split()
+)
+HIDDEN = re.compile(r"폐기|구버전|비공개|열람금지|삭제요청|철회|반려|불합격")
+PRIVATE_LINE = re.compile(
+    r"오너|본명|연락처|디스코드|디코\s*태그|카톡|생년월일|실명|계좌|전화|이메일|사용자\s*ID|https?://|<@|@|[0-9]{12,}",
+    re.I,
+)
+
+
+def terms(text):
+    words = re.findall(r"[a-z0-9가-힣]{2,}", text.casefold())[:40]
+    found = []
+    for w in words:
+        if w in GENERIC:
+            continue
+        base = re.sub(
+            r"(?:이라는|에서는|에게|한테|님의|이란|이랑|인가요|은|는|의|를|을|이|가|과|와|에|란)$",
+            "",
+            w,
+        )
+        for part in (w, base):
+            if 2 <= len(part) <= 40 and part not in GENERIC and part not in found:
+                found.append(part)
+    return found
+
+
+class Forums:
+    def __init__(self, kb):
+        self.kb = kb
+        self.o = kb.ops
+        self.archives = {}
+        self.cache = OrderedDict()
+        self.removed = set()
+        self.lock = asyncio.Lock()
+        self.budget = []
+        self.pause = 0
+
+    def forget(self, mid, deleted=False):
+        self.cache.pop(mid, None)
+        if deleted:
+            self.removed.add(mid)
+        self.kb.invalidate()
+
+    def visible(self, parent, scope):
+        o = self.o
+        if not isinstance(parent, discord.ForumChannel) or not self.kb.allowed(
+            parent, scope
+        ):
+            return False
+        cid = parent.id
+        cfg = o.cfg.get("sources", {}).get(str(cid), {})
+        return (
+            cid not in o.cfg.get("source_removed", [])
+            and o.cfg.get("discovery_channels", {}).get(str(cid)) != "제외"
+            and (scope == "admin" or cfg.get("scope") != "admin")
+            and not getattr(parent, "nsfw", False) is True
+        )
+
+    def valid(self, d, scope="public"):
+        parent = self.o.guild.get_channel(d["source"])
+        if d["mid"] in self.removed or not self.visible(parent, scope):
+            return False
+        t = getattr(self.o.guild, "get_thread", lambda _: None)(d["mid"])
+        return not isinstance(t, discord.Thread) or (
+            t.parent_id == parent.id
+            and not t.is_private()
+            and not HIDDEN.search(t.name)
+            and not any(HIDDEN.search(tag.name) for tag in t.applied_tags)
+        )
+
+    def available(self):
+        now = time.monotonic()
+        self.budget = [t for t in self.budget if now - t < 60]
+        if self.pause > now or len(self.budget) >= 24 or self.o.bot.traffic.paused():
+            return False
+        self.budget.append(now)
+        return True
+
+    def failed(self, exc):
+        if getattr(exc, "status", 0) == 429:
+            self.pause = time.monotonic() + max(60, getattr(exc, "retry_after", 0) or 0)
+
+    async def threads(self, forum, archived):
+        active = {t.id: t for t in forum.threads}
+        if archived:
+            deadline, older = self.archives.get(forum.id, (0, []))
+            if deadline < time.monotonic() and self.available():
+                try:
+                    older = [t async for t in forum.archived_threads(limit=80)]
+                    self.archives[forum.id] = (time.monotonic() + 900, older)
+                except (discord.HTTPException, OSError, discord.RateLimited) as exc:
+                    self.failed(exc)
+                    self.archives[forum.id] = (time.monotonic() + 120, older)
+            for t in older:
+                active.setdefault(t.id, t)
+        return [
+            t
+            for t in sorted(active.values(), key=lambda t: t.id, reverse=True)
+            if t.id not in self.removed
+            and not t.is_private()
+            and t.parent_id == forum.id
+            and not HIDDEN.search(t.name)
+            and not any(HIDDEN.search(tag.name) for tag in t.applied_tags)
+        ]
+
+    async def read(self, t):
+        now = time.monotonic()
+        old = self.cache.get(t.id)
+        if old and old[0] > now and old[1] == t.name:
+            return old[2]
+        if not self.available():
+            return None
+        try:
+            m = await t.fetch_message(t.id)
+        except discord.NotFound:
+            self.removed.add(t.id)
+            return None
+        except (discord.HTTPException, OSError, discord.RateLimited) as exc:
+            self.failed(exc)
+            return None
+        if (
+            m.id != t.id
+            or m.webhook_id
+            or (m.author.bot and m.author.id != self.o.bot.user.id)
+        ):
+            return None
+        if HIDDEN.search(m.content[:45]) or m.content.lstrip().startswith(
+            ("//", "!", "/")
+        ):
+            return None
+        raw = m.content
+        if m.author.id == self.o.bot.user.id and not raw.strip():
+            raw = "\n".join(
+                str(part)
+                for embed in m.embeds
+                for part in (embed.title, embed.description)
+                if part
+            )
+        if t.parent_id in SPECIAL:
+            raw = "\n".join(s for s in raw.splitlines() if not PRIVATE_LINE.search(s))
+            if PRIVATE_LINE.search(t.name):
+                return None
+        if not sanitized(t.name, 95):
+            return None
+        body = sanitized(raw, 1750)
+        if not body:
+            return None
+        member = (
+            m.author
+            if isinstance(m.author, discord.Member)
+            else getattr(t.guild, "get_member", lambda _: None)(m.author.id)
+        )
+        label = self.o.cfg.get("sources", {}).get(str(t.parent_id), {}).get("label")
+        if (
+            label
+            and label not in MEMBER
+            and not member
+            and m.author.id != self.o.bot.user.id
+            and self.available()
+        ):
+            try:
+                member = await t.guild.fetch_member(m.author.id)
+            except discord.HTTPException as exc:
+                self.failed(exc)
+        staff = bool(
+            m.author.id == self.o.bot.user.id
+            or (
+                member
+                and (
+                    member.guild_permissions.administrator
+                    or member.guild_permissions.manage_guild
+                    or t.parent.permissions_for(member).manage_messages
+                )
+            )
+        )
+        stamp = int((m.edited_at or m.created_at).timestamp() * 1_000_000)
+        val = (f"{t.name[:95]}\n{body}", stamp, staff)
+        self.cache[t.id] = (now + 600, t.name, val)
+        if len(self.cache) > 300:
+            self.cache.popitem(last=False)
+        return val
+
+    async def collect(self, forum, cfg):
+        rows = []
+        if not self.visible(forum, cfg["scope"]):
+            return rows
+        async with self.lock:
+            threads = await self.threads(forum, True)
+            for t in threads[:12]:
+                data = await self.read(t)
+                if not data:
+                    continue
+                body, stamp, staff = data
+                label = cfg["label"]
+                if label not in MEMBER and not staff:
+                    continue
+                if label in MEMBER or forum.id in SPECIAL:
+                    body = "[포스트 참고 · 규정이나 승인 증명 아님] " + body
+                rows.append(
+                    (self.o.gid, forum.id, t.id, cfg["scope"], label, body, stamp)
+                )
+                if cfg.get("latest"):
+                    break
+        return rows
+
+    async def lookup(self, q, kind, n):
+        """캐릭터와 집단은 해당 포럼에서 제목을 먼저 찾고, 근거가 생기면 중지한다."""
+        if (
+            kind not in {"qa", "ticket", "meeting", "server", "analysis", "public"}
+            or not n
+            or not self.o.guild
+        ):
+            return []
+        keys = terms(q)
+        if not keys:
+            return []
+        team, char = bool(TEAM.search(q)), bool(CHAR.search(q))
+        ids = (GROUP, CAST) if team else (CAST, GROUP)
+        found = []
+        async with self.lock:
+            for cid in ids:
+                forum = self.o.guild.get_channel(cid)
+                cfg = self.o.cfg.get("sources", {}).get(str(cid), {})
+                scope = cfg.get("scope", "public")
+                if scope != "public" and kind not in {"meeting", "server", "analysis"}:
+                    continue
+                if not self.visible(forum, scope):
+                    continue
+                direct = team if cid == GROUP else char
+                use_archive = (
+                    direct
+                    or bool(re.search("누구|어떤|소개|알려|대해|정체|설명|안건", q))
+                    or (kind == "meeting" and len(q) < 240)
+                )
+                ts = await self.threads(forum, use_archive)
+
+                def score(t):
+                    name = t.name.casefold()
+                    return max((len(k) for k in keys if k in name), default=0)
+
+                ordered = sorted(ts, key=score, reverse=True)
+                for t in ordered[: (3 if direct else 2)]:
+                    if not score(t) and not direct:
+                        break
+                    data = await self.read(t)
+                    if not data or not any(k in data[0].casefold() for k in keys):
+                        continue
+                    doc = dict(
+                        source=cid,
+                        mid=t.id,
+                        scope=scope,
+                        forum=True,
+                        priority=True,
+                        label=SPECIAL[cid],
+                        body=f"[{SPECIAL[cid]} · 신청 내용일 뿐 승인 여부 미확인]\n"
+                        + data[0],
+                    )
+                    if self.valid(doc, scope):
+                        found.append(doc)
+                        break
+                if len(found) >= n or (found and not (team and char)):
+                    break
+        return found

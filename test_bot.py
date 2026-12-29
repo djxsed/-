@@ -170,22 +170,20 @@ class Basics(TestCase):
         self.assertIn("성격 차분", compact_form("외모: 단발\n성격 차분"))
         self.assertIn("성격: 단호함", compact_form("특징: 푸른색, 성격: 단호함"))
 
-    def test_quota_third_use_starts_full_wait(self):
-        t = [0]
-        q = Quota(lambda: t[0])
-        for t[0] in (0, 300, 599):
-            with q.use(10, "review"):
+    def test_quota_five_per_rolling_window(self):
+        t=[0]
+        q=Quota(lambda:t[0])
+        for t[0] in (0,40,80,200,299):
+            with q.use(10,"review"):
                 pass
-        t[0] = 601
-        with self.assertRaisesRegex(Notice, "9분 58초"):
-            q.check(10, "review")
-        q.check(11, "review")
-        q.check(10, "qa")
-        t[0] = 1199
-        q.check(10, "review")
-        with q.use(10, "review"):
+        with self.assertRaisesRegex(Notice,"0분 1초"):
+            q.check(10,"review")
+        q.check(10,"qa")
+        q.check(11,"review")
+        t[0]=300
+        with q.use(10,"review"):
             pass
-        self.assertEqual(q.history[(10, "review")], [1199])
+        self.assertEqual(q.history[(10,"review")],[40,80,200,299,300])
 
     def test_inflight_and_refund(self):
         q = Quota()

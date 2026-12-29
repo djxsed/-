@@ -1,92 +1,154 @@
--- 봇은 같은 DB, 같은 guild / uid 조합에 계속 연결한다. 데이터 삭제·잔액 초기화는 하지 않는다.
-CREATE SCHEMA IF NOT EXISTS academy_private;
-REVOKE ALL ON SCHEMA academy_private FROM PUBLIC;
-SET LOCAL search_path TO academy_private, pg_catalog;
+-- archive.install()의 트랜잭션 및 advisory lock 안에서 한 번에 설치된다.
+CREATE TABLE IF NOT EXISTS academy_events.drafts
+  (LIKE academy_events.runs INCLUDING CONSTRAINTS INCLUDING INDEXES);
+ALTER TABLE academy_events.drafts ALTER COLUMN lease SET DEFAULT 0;
+CREATE OR REPLACE VIEW academy_events.work_items AS
+  SELECT * FROM academy_events.runs UNION ALL SELECT * FROM academy_events.drafts;
+WITH moved AS (
+  DELETE FROM academy_events.runs r
+    WHERE r.guild=current_setting('academy.install_guild')::bigint AND r.state IN ('draft','rejected') AND r.lease=0
+    AND coalesce(r.body->'rooms','[]')='[]'
+    AND NOT EXISTS (SELECT FROM academy_events.episodes p WHERE p.guild=r.guild AND p.eid=r.eid)
+    AND NOT EXISTS (SELECT FROM academy_events.thread_claims t WHERE t.guild=r.guild AND t.eid=r.eid)
+    RETURNING *
+) INSERT INTO academy_events.drafts SELECT * FROM moved;
+CREATE TABLE IF NOT EXISTS academy_events.ops (
+    guild bigint PRIMARY KEY, config jsonb NOT NULL DEFAULT '{}', bump_due bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS academy_events.jobs (
+    guild bigint NOT NULL, id bigserial NOT NULL, kind text NOT NULL,
+    requester bigint NOT NULL, actor bigint, state text NOT NULL DEFAULT 'pending',
+    rev int NOT NULL DEFAULT 1, body jsonb NOT NULL, message bigint, origin text,
+    updated timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(guild,id), UNIQUE(guild,origin)
+);
+CREATE INDEX IF NOT EXISTS ops_job_state ON academy_events.jobs(guild,state,updated DESC);
+CREATE TABLE IF NOT EXISTS academy_events.audit (
+    guild bigint NOT NULL, actor bigint NOT NULL, job bigint, action text NOT NULL,
+    detail jsonb NOT NULL DEFAULT '{}', created timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS academy_events.tickets (
+    guild bigint NOT NULL, channel bigint NOT NULL, paused boolean NOT NULL DEFAULT false,
+    seen bigint NOT NULL DEFAULT 0, pending bigint NOT NULL DEFAULT 0,
+    lease bigint NOT NULL DEFAULT 0, topic text NOT NULL DEFAULT '', updated timestamptz DEFAULT now(),
+    PRIMARY KEY(guild,channel)
+);
+CREATE TABLE IF NOT EXISTS academy_events.docs (
+    guild bigint NOT NULL, source bigint NOT NULL, mid bigint NOT NULL, scope text NOT NULL,
+    label text NOT NULL, body text NOT NULL, stamp bigint NOT NULL, current boolean DEFAULT true,
+    PRIMARY KEY(guild,source,mid,stamp)
+);
+CREATE INDEX IF NOT EXISTS ops_docs ON academy_events.docs(guild,scope,stamp DESC) WHERE current;
+CREATE TABLE IF NOT EXISTS academy_events.metrics (
+    guild bigint NOT NULL, day date NOT NULL DEFAULT current_date, feature text NOT NULL, model text NOT NULL,
+    calls bigint DEFAULT 0, failures bigint DEFAULT 0, in_tok bigint DEFAULT 0, out_tok bigint DEFAULT 0,
+    millis bigint DEFAULT 0, cost bigint DEFAULT 0, last_error text DEFAULT '', PRIMARY KEY(guild,day,feature,model)
+);
+CREATE TABLE IF NOT EXISTS academy_events.record_flags (
+    guild bigint NOT NULL, eid bigint NOT NULL, canon boolean DEFAULT false, world boolean DEFAULT false,
+    sequel boolean DEFAULT NULL, important boolean DEFAULT false, review text DEFAULT '', PRIMARY KEY(guild,eid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.trash (
+    guild bigint NOT NULL, eid bigint NOT NULL, title text NOT NULL, payload jsonb NOT NULL,
+    reason text NOT NULL, actor bigint NOT NULL, created timestamptz NOT NULL DEFAULT now(),
+    receipt bigint NOT NULL, PRIMARY KEY(guild,eid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.scenes (
+    guild bigint NOT NULL, tid bigint NOT NULL, body jsonb NOT NULL, updated timestamptz DEFAULT now(),
+    PRIMARY KEY(guild,tid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.tasks (
+    guild bigint NOT NULL, job text NOT NULL, PRIMARY KEY(guild,job)
+);
+CREATE TABLE IF NOT EXISTS academy_events.activity (
+    guild bigint NOT NULL, channel bigint NOT NULL, day date NOT NULL DEFAULT current_date, hits bigint NOT NULL,
+    PRIMARY KEY(guild,channel,day)
+);
+CREATE TABLE IF NOT EXISTS academy_events.applications (
+    guild bigint NOT NULL, tid bigint NOT NULL, status text NOT NULL, updated timestamptz DEFAULT now(),
+    PRIMARY KEY(guild,tid)
+);
+CREATE INDEX IF NOT EXISTS ops_recruit ON academy_events.runs(guild,(body->>'recruitment'));
+-- 입력 대기/사람 처리 상태를 분리한다. 기존 담당자가 일시 정지한 티켓은 유지한다.
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS pause_reason text NOT NULL DEFAULT '';
+CREATE TABLE IF NOT EXISTS academy_events.idea_sets (
+    guild bigint NOT NULL, batch text NOT NULL, channel bigint NOT NULL,
+    ideas text[] NOT NULL, created timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(guild,batch)
+);
+ALTER TABLE academy_events.idea_sets ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON academy_events.idea_sets FROM PUBLIC;
 
--- 종전 public.rp_*를 사용한 설치도 원본을 유지한 채 한 트랜잭션 안에서 이전한다.
-DO $migration$
-DECLARE
-    t text;
+ALTER TABLE academy_events.applications ADD COLUMN IF NOT EXISTS applicant bigint;
+CREATE INDEX IF NOT EXISTS app_recent ON academy_events.applications(guild,applicant,updated DESC);
+CREATE TABLE IF NOT EXISTS academy_events.ticket_slots (
+ guild bigint NOT NULL, uid bigint NOT NULL, kind text NOT NULL, nonce bigint NOT NULL,
+ started timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (guild,uid,kind)
+);
+-- R15. 기존에 티켓을 명시적으로 끈 서버(category=0)의 선택은 유지한다.
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS owner_id bigint;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS kind text;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS header bigint;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS archive_message bigint;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS closed timestamptz;
+ALTER TABLE academy_events.tickets ADD COLUMN IF NOT EXISTS summary text;
+CREATE UNIQUE INDEX IF NOT EXISTS native_open ON academy_events.tickets(guild,owner_id,kind)
+ WHERE owner_id IS NOT NULL AND closed IS NULL;
+CREATE TABLE IF NOT EXISTS academy_events.mod_cases (
+ guild bigint NOT NULL, id bigserial PRIMARY KEY, uid bigint NOT NULL, origin text NOT NULL,
+ rule text NOT NULL, reason text NOT NULL, link text NOT NULL, state text NOT NULL, rev int NOT NULL DEFAULT 1,
+ appeal text NOT NULL DEFAULT '', due timestamptz NOT NULL DEFAULT now(), created timestamptz NOT NULL DEFAULT now(),
+ updated timestamptz NOT NULL DEFAULT now(), outcome text NOT NULL DEFAULT '', level int,
+ until_at timestamptz, message bigint, UNIQUE(guild,origin)
+);
+ALTER TABLE academy_events.mod_cases ADD COLUMN IF NOT EXISTS weight int NOT NULL DEFAULT 1 CHECK(weight BETWEEN 1 AND 5);
+ALTER TABLE academy_events.mod_cases ADD COLUMN IF NOT EXISTS remaining int NOT NULL DEFAULT 1 CHECK(remaining BETWEEN 0 AND 5);
+CREATE TABLE IF NOT EXISTS academy_events.submissions(
+ guild bigint NOT NULL, uid bigint NOT NULL, mid bigint NOT NULL,stamp timestamptz NOT NULL, PRIMARY KEY(guild,mid)
+);
+CREATE INDEX IF NOT EXISTS recent_submissions ON academy_events.submissions(guild,uid,stamp);
+CREATE TABLE IF NOT EXISTS academy_events.channel_bin(
+ guild bigint NOT NULL,channel bigint NOT NULL,parent bigint,perms jsonb NOT NULL,actor bigint NOT NULL,ticket boolean NOT NULL,
+ state text NOT NULL,due timestamptz NOT NULL,PRIMARY KEY(guild,channel)
+);
+CREATE INDEX IF NOT EXISTS mod_open ON academy_events.mod_cases(guild,state,due);
+CREATE INDEX IF NOT EXISTS mod_person ON academy_events.mod_cases(guild,uid,created DESC);
+CREATE TABLE IF NOT EXISTS academy_events.strikes (
+ guild bigint NOT NULL, uid bigint NOT NULL, score int NOT NULL DEFAULT 0 CHECK(score BETWEEN 0 AND 5),
+ decay timestamptz, PRIMARY KEY(guild,uid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.auto_days (
+ guild bigint NOT NULL, day date NOT NULL, report text NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}',
+ stage text NOT NULL DEFAULT 'started', created timestamptz DEFAULT now(), PRIMARY KEY(guild,day)
+);
+CREATE TABLE IF NOT EXISTS academy_events.daily_counts (
+ guild bigint NOT NULL, day date NOT NULL, channel bigint NOT NULL, kind text NOT NULL,
+ n bigint NOT NULL, PRIMARY KEY(guild,day,channel,kind)
+);
+CREATE TABLE IF NOT EXISTS academy_events.posts (
+ guild bigint NOT NULL, channel bigint NOT NULL, mid bigint NOT NULL, kind text NOT NULL, created timestamptz DEFAULT now(),
+ PRIMARY KEY(guild,channel,mid)
+);
+CREATE TABLE IF NOT EXISTS academy_events.auto_plans (
+ guild bigint NOT NULL, id bigserial PRIMARY KEY, origin text NOT NULL, body jsonb NOT NULL,
+ state text NOT NULL DEFAULT 'pending', rev int NOT NULL DEFAULT 1, message bigint, outcome text DEFAULT '',
+ updated timestamptz NOT NULL DEFAULT now(), UNIQUE(guild,origin)
+);
+CREATE INDEX IF NOT EXISTS auto_open ON academy_events.auto_plans(guild,state,updated);
+
+DO $lock$
+DECLARE t text;
 BEGIN
-    FOREACH t IN ARRAY ARRAY['rp_wallet','rp_orders','rp_turns','rp_ledger']
-    LOOP
-        IF to_regclass('public.' || t) IS NOT NULL THEN
-            IF to_regclass('academy_private.' || t) IS NOT NULL THEN
-                RAISE EXCEPTION 'Two wallet schemas present, reconcile before starting';
-            END IF;
-            EXECUTE format('ALTER TABLE public.%I SET SCHEMA academy_private', t);
-        END IF;
-    END LOOP;
-END $migration$;
-
--- 1행은 단일 디스코드 서버에 속한다. 금전 기록과 대화 데이터는 분리한다.
--- 일부 테이블만 누락된 DB에서는 새 장부를 자동 생성하지 않는다.
-DO $check$
-DECLARE n integer;
+  FOREACH t IN ARRAY ARRAY['ops','jobs','audit','tickets','docs','metrics','record_flags','trash','scenes','tasks','drafts','activity','applications','ticket_slots','mod_cases','strikes','auto_days','daily_counts','posts','auto_plans','channel_bin','submissions']
+  LOOP
+    EXECUTE format('ALTER TABLE academy_events.%I ENABLE ROW LEVEL SECURITY', t);
+  END LOOP;
+END $lock$;
+REVOKE ALL ON ALL TABLES IN SCHEMA academy_events FROM PUBLIC;
+DO $priv$
+DECLARE n text;
 BEGIN
-    SELECT count(*) INTO n FROM pg_class WHERE relnamespace='academy_private'::regnamespace
-      AND relkind='r' AND relname IN ('rp_wallet','rp_ledger','rp_orders','rp_turns');
-    IF n BETWEEN 1 AND 3 OR (n=0 AND to_regclass('academy_private.rp_installation') IS NOT NULL) THEN
-        RAISE EXCEPTION 'Incomplete wallet schema. Check backups.';
-    END IF;
-END $check$;
-CREATE TABLE IF NOT EXISTS rp_installation (
-    guild bigint PRIMARY KEY, lock_id text NOT NULL UNIQUE
-);
-CREATE TABLE IF NOT EXISTS rp_wallet (
-    guild bigint NOT NULL, uid bigint NOT NULL,
-    balance bigint NOT NULL DEFAULT 0, held bigint NOT NULL DEFAULT 0 CHECK (held>=0),
-    PRIMARY KEY(guild,uid)
-);
-CREATE TABLE IF NOT EXISTS rp_orders (
-    oid text PRIMARY KEY, guild bigint NOT NULL, uid bigint NOT NULL,
-    channel text NOT NULL CHECK (channel IN ('bank','test','live')),
-    won integer NOT NULL CHECK (won BETWEEN 1000 AND 50000),
-    memo text UNIQUE NOT NULL, customer text NOT NULL,
-    payment_ref text UNIQUE, approved_by bigint,
-    status text NOT NULL DEFAULT 'pending',
-    credited integer NOT NULL DEFAULT 0 CHECK(credited BETWEEN 0 AND won),
-    created timestamptz NOT NULL DEFAULT now(), updated timestamptz NOT NULL DEFAULT now()
-);
-CREATE INDEX IF NOT EXISTS rp_by_payer ON rp_orders (guild,uid,created DESC);
-CREATE TABLE IF NOT EXISTS rp_turns (
-    guild bigint NOT NULL, uid bigint NOT NULL, message bigint NOT NULL,
-    reserved bigint NOT NULL CHECK(reserved>0), model text NOT NULL, fx integer NOT NULL,
-    status text NOT NULL DEFAULT 'held', created timestamptz NOT NULL DEFAULT now(),
-    PRIMARY KEY(guild,message)
-);
-CREATE INDEX IF NOT EXISTS rp_pending ON rp_turns (guild,uid,created) WHERE status='held';
-CREATE TABLE IF NOT EXISTS rp_ledger (
-    guild bigint NOT NULL, uid bigint NOT NULL, event text NOT NULL, kind text NOT NULL,
-    delta bigint NOT NULL, api_cost bigint NOT NULL DEFAULT 0,
-    support bigint NOT NULL DEFAULT 0, data jsonb NOT NULL DEFAULT '{}',
-    created timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(guild,event)
-);
-CREATE INDEX IF NOT EXISTS rp_history ON rp_ledger (guild,uid,created DESC);
+  FOR n IN SELECT rolname FROM pg_roles WHERE rolname IN ('anon','authenticated','service_role')
+  LOOP
+    EXECUTE format('REVOKE ALL ON ALL TABLES IN SCHEMA academy_events FROM %I',n);
+  END LOOP;
+END $priv$;
 
--- R17. 종전 로그인 시각은 남기고, 이후에는 서버 지시와 자체 대기를 구별한다.
-CREATE TABLE IF NOT EXISTS discord_login_retry (
-    guild bigint PRIMARY KEY, retry_at timestamptz NOT NULL, failures integer NOT NULL);
-ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS basis text;
-ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS observed_at timestamptz;
-ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS seconds double precision;
-ALTER TABLE discord_login_retry ADD COLUMN IF NOT EXISTS claimant text;
-ALTER TABLE discord_login_retry ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON discord_login_retry FROM PUBLIC;
-
--- Data API를 통해 원장에 접근할 수 없도록 한다. 봇은 소유자 DB 연결로만 읽고 쓴다.
-ALTER TABLE rp_installation ENABLE ROW LEVEL SECURITY;
-ALTER TABLE rp_wallet ENABLE ROW LEVEL SECURITY;
-ALTER TABLE rp_orders ENABLE ROW LEVEL SECURITY;
-ALTER TABLE rp_ledger ENABLE ROW LEVEL SECURITY;
-ALTER TABLE rp_turns ENABLE ROW LEVEL SECURITY;
-REVOKE ALL ON rp_installation, rp_wallet, rp_orders, rp_ledger, rp_turns FROM PUBLIC;
-DO $grants$
-DECLARE role_name text;
-BEGIN
-    FOR role_name IN SELECT rolname FROM pg_roles WHERE rolname IN ('anon','authenticated','service_role')
-    LOOP
-        EXECUTE format('REVOKE ALL ON SCHEMA academy_private FROM %I', role_name);
-        EXECUTE format('REVOKE ALL ON rp_installation, rp_wallet, rp_orders, rp_ledger, rp_turns, discord_login_retry FROM %I', role_name);
-    END LOOP;
-END $grants$;

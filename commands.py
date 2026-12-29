@@ -68,7 +68,11 @@ class Commands:
             ("자료", "규정·FAQ·공지 등 수집 또는 제외 채널 지정", self.source),
             ("갱신", "지정 채널에서 최신 운영진 문서 수집", self.sync),
             ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
-            ("채팅요약", "채널·포스트의 지정 구간을 무료 모델로 요약 · 본인에게만 표시", self.chat_summary),
+            (
+                "채팅요약",
+                "채널·포스트의 지정 구간을 무료 모델로 요약 · 본인에게만 표시",
+                self.chat_summary,
+            ),
             ("티켓", "티켓 응답 상태와 채널 권한 점검 · 중지 또는 재개", self.ticket),
             (
                 "제안",
@@ -283,17 +287,47 @@ class Commands:
             ],
         )
 
+    @ac.describe(
+        채널="일반 채팅 또는 포럼 채널",
+        최신한건="포럼은 기본 여러 게시글의 첫 글. 켜면 최신 한 게시글만 수집",
+    )
     async def source(
         self,
         i: discord.Interaction,
-        채널: discord.TextChannel,
-        유형: Literal["규정", "FAQ", "공지", "세계관", "심사", "사례", "회의", "제외"],
+        채널: discord.TextChannel | discord.ForumChannel,
+        유형: Literal[
+            "규정",
+            "FAQ",
+            "공지",
+            "세계관",
+            "심사",
+            "사례",
+            "회의",
+            "이벤트",
+            "유저이벤트",
+            "역극",
+            "신청서",
+            "제외",
+        ],
         범위: Literal["공개", "관리실"] = "관리실",
-        최신한건: bool = True,
+        최신한건: bool | None = None,
     ):
         await self.begin(i, shared=True)
         d = dict(self.cfg.get("sources", {}))
         key = str(채널.id)
+        if 최신한건 is None:
+            최신한건 = not isinstance(채널, discord.ForumChannel)
+        if (
+            유형 != "제외"
+            and isinstance(채널, discord.ForumChannel)
+            and (
+                채널.nsfw is True
+                or self.cfg.get("discovery_channels", {}).get(key) == "제외"
+            )
+        ):
+            raise Notice(
+                "수위 포럼이나 검색 제외 포럼은 수집하지 않아요. /자동화 검색의 제외 설정을 확인하세요."
+            )
         scope = "public" if 범위 == "공개" else "admin"
         if 유형 == "제외":
             d.pop(key, None)
@@ -311,7 +345,14 @@ class Commands:
             if 유형 in ("사례", "회의") and scope == "public":
                 raise Notice("사례와 회의는 관리실 범위로만 등록하세요.")
             d[key] = {"scope": scope, "label": 유형, "latest": 최신한건}
-        await self.configure(i.user.id, {"sources": d})
+        removed = set(self.cfg.get("source_removed", []))
+        if 유형 == "제외":
+            removed.add(채널.id)
+        else:
+            removed.discard(채널.id)
+        await self.configure(
+            i.user.id, {"sources": d, "source_removed": sorted(removed)}
+        )
         if 유형 == "제외":
             await self.pool.execute(
                 "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2",
@@ -319,9 +360,16 @@ class Commands:
                 채널.id,
             )
         else:
-            await self.kb.refresh(채널.id)
+            self.kb.forums.archives.pop(채널.id, None)
+            count = await self.kb.refresh(채널.id)
         self.kb.invalidate()
-        await reply(i, ui.settings(self, "자료"))
+        info = (
+            "검색에서 제외했어요."
+            if 유형 == "제외"
+            else f"이번에 등록한 자료 {count}건"
+            + (" · 포스트 첫 글 기준" if isinstance(채널, discord.ForumChannel) else "")
+        )
+        await reply(i, info + "\n" + ui.settings(self, "자료"))
 
     async def sync(self, i: discord.Interaction):
         await self.begin(i, shared=True)

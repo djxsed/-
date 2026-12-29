@@ -100,7 +100,7 @@ def settings(o, tab="기본"):
             for k, v in cfg.get("sources", {}).items()
         ]
         return clip(
-            "## 검색 자료\n"
+            "## 검색 자료\n포럼은 포스트 첫 글 기준이에요. 이벤트와 유저이벤트는 각각 등록하세요.\n"
             + "\n".join(rows or ["등록된 채널 없음"])
             + "\n/운영 자료 · 갱신 · 분석",
             1800,

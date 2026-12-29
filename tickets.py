@@ -8,6 +8,7 @@ import time
 from collections import OrderedDict
 from .access import MANAGEMENT_CATEGORY
 import discord
+from . import photos
 from ai import Notice, obj
 from roleplay.event_ai import STR, clean, clip
 from service import NO_PINGS
@@ -276,6 +277,15 @@ class Tickets:
             or m.type not in (discord.MessageType.default, discord.MessageType.reply)
         ):
             return True
+        if not self.o.cfg.get("ticket_chat", True):
+            await self.o.pool.execute(
+                """INSERT INTO academy_events.tickets AS t(guild,channel,seen) VALUES($1,$2,$3)
+               ON CONFLICT(guild,channel) DO UPDATE SET seen=greatest(t.seen,$3)""",
+                self.o.gid,
+                ch.id,
+                m.id,
+            )
+            return True
         if self.staff(m.author) and self.o.cfg.get("pause_staff"):
             await self.pause(ch.id, True, m.author.id, reason="staff")
             return True
@@ -355,12 +365,14 @@ class Tickets:
             await actions.display(o, result)
 
     def schedule(self, ch):
+        if not self.o.cfg.get("ticket_chat", True):
+            return
         if ch.id not in self.work or self.work[ch.id].done():
             self.work[ch.id] = asyncio.create_task(self.run(ch))
 
     async def recover(self, scan=False, *, only=None):
         o = self.o
-        if not o.cfg.get("category"):
+        if not o.cfg.get("category") or not o.cfg.get("ticket_chat", True):
             return
         if only is not None:
             self.bot_tail.pop(only, None)
@@ -437,7 +449,7 @@ class Tickets:
     async def run(self, ch):
         o = self.o
         try:
-            while self.valid(ch):
+            while self.valid(ch) and o.cfg.get("ticket_chat", True):
                 await asyncio.sleep(DEBOUNCE)
                 async with self.limits:
                     until = int(time.time()) + 180
@@ -555,7 +567,13 @@ class Tickets:
             if v.id <= prev and v.content
         ]
         incident = prevrow["kind"] == "incident"
-        if not incident and len(signals) == 1 and not self.staff(m.author):
+        if (
+            not incident
+            and not o.cfg.get("ticket_approve")
+            and len(signals) == 1
+            and not m.attachments
+            and not self.staff(m.author)
+        ):
             if reply := await o.center.support.restore_role(m):
                 if await o.pool.fetchval(
                     """UPDATE academy_events.tickets SET seen=$3 WHERE guild=$1 AND channel=$2
@@ -573,12 +591,23 @@ class Tickets:
         reason = "민감 정보 또는 첨부 확인 필요"
         if not q.strip() and not m.attachments and not m.content:
             reason = "본문을 받을 수 없어요. Message Content Intent와 개별 채널 권한을 점검하세요."
+        upload = (
+            photos.requested(o.cfg, signals, q)
+            if (prevrow["kind"] == "general" and prevrow["owner_id"] == m.author.id)
+            else None
+        )
         if (
             not incident
             and q.strip()
-            and all(sanitized(v.content) and not v.attachments for v in signals)
+            and (
+                upload
+                or all(sanitized(v.content) and not v.attachments for v in signals)
+            )
         ):
             try:
+                image = await photos.prepare(upload) if upload else None
+                if mid in self.deleted_ids:
+                    return
                 out = await o.router.ask(
                     "ticket",
                     PROMPT,
@@ -588,13 +617,18 @@ class Tickets:
                         "자료": [[j, r["body"]] for j, r in enumerate(docs, 1)],
                     },
                     FORM,
+                    **({"photo": image} if image else {}),
                 )
             except Notice as exc:
                 reason = f"AI 연결 확인 · {exc}"
             except (TimeoutError, OSError):
                 reason = "AI 응답 지연 · 관리자 확인 필요"
         async with self.locks.setdefault(ch.id, asyncio.Lock()):
-            if not self.valid(ch) or mid in self.deleted_ids:
+            if (
+                not self.valid(ch)
+                or mid in self.deleted_ids
+                or not o.cfg.get("ticket_chat", True)
+            ):
                 return
             row = await o.pool.fetchrow(
                 "SELECT * FROM academy_events.tickets WHERE guild=$1 AND channel=$2",
@@ -620,7 +654,10 @@ class Tickets:
             )
             repeat = similar >= 2 and topic != "직접 확인"
             direct = bool(
-                out and trusted(out, docs, q) and all(o.kb.usable(r) for r in docs)
+                not o.cfg.get("ticket_approve")
+                and out
+                and trusted(out, docs, q)
+                and all(o.kb.usable(r) for r in docs)
             )
             if direct and docs[out["source"] - 1]["source"] > 0:
                 doc = docs[out["source"] - 1]
@@ -658,6 +695,16 @@ class Tickets:
                     if out
                     else "담당자가 확인 중이에요. 확인 후 안내드릴게요.",
                 }
+                attached = [v for v in signals if v.attachments]
+                if attached:
+                    b["summary"] = (
+                        clip(b["summary"], 250)
+                        + "\n"
+                        + " ".join(
+                            f"[첨부 원문 {n}]({v.jump_url})"
+                            for n, v in enumerate(attached[-3:], 1)
+                        )
+                    )
                 if past:
                     b["solution"] += "\n이전 사례 · " + past[:120]
                 if not b["text"]:

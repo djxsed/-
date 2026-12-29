@@ -27,7 +27,7 @@ class Local(TestCase):
         self.assertNotIn("오리진 캐릭터]", select(raw, "스탯 속도"))
 
 
-class Automation15(EventCase):
+class AutomationSetup(EventCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         o = self.o = self.bot.ops
@@ -69,6 +69,8 @@ class Automation15(EventCase):
         m.guild = self.g
         return m
 
+
+class Automation15(AutomationSetup):
     async def test_commands(self):
         tree = self.bot.tree
         group = tree.get_command("자동화", guild=self.bot.server).to_dict(tree)
@@ -139,7 +141,9 @@ class Automation15(EventCase):
             self.g.id,
         )
         await self.h.support.cleanup()
-        ch.delete.assert_awaited_once()
+        # 관리자 카테고리가 설정되지 않으면 삭제하지 않는다.
+        ch.delete.assert_not_awaited()
+        self.assertEqual(await self.pool.fetchval("SELECT pause_reason FROM academy_events.tickets WHERE guild=$1 AND channel=$2",self.g.id,ch.id),"closed")
 
     async def test_appeal_blocks_stale_and_overdue(self):
         mod = self.h.mod
@@ -169,12 +173,12 @@ class Automation15(EventCase):
 
         levels = [await add(1, "질문장난"), await add(2, "질문장난")]
         self.assertEqual([r["state"] for r in levels], ["applied", "limit"])
-        self.assertEqual((await add(3, "티켓장난"))["level"], 2)
-        self.assertEqual((await add(4, "티켓장난"))["level"], 3)
+        self.assertEqual((await add(3, "티켓장난"))["level"], 3)
+        self.assertEqual((await add(4, "티켓장난"))["state"], "limit")
         self.assertEqual((await add(5, "티켓장난"))["state"], "limit")
         await add(6)
         for call, n in zip(
-            self.person.timeout.await_args_list, [30, 60, 720, 1440], strict=True
+            self.person.timeout.await_args_list, [30, 720, 1440], strict=True
         ):
             self.assertAlmostEqual(
                 (call.args[0] - discord.utils.utcnow()).total_seconds(),

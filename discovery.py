@@ -288,6 +288,7 @@ class Discovery:
             o.cfg.get("logs"),
             o.bot.service.cfg.qa,
             o.bot.service.cfg.forum,
+            1358058080926957618,1359473034418847744,
             1382567987080331314,
         }
         if (
@@ -297,6 +298,7 @@ class Discovery:
             in (
                 MANAGEMENT_CATEGORY,
                 1488088248608620616,
+                1480156101122199754,
                 1366194804802715728,
                 o.cfg.get("category") or -1,
             )

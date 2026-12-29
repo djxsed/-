@@ -31,7 +31,12 @@ def usable(o, ch):
         ch
         and ch.id not in (o.staff, o.cfg.get("logs"))
         and getattr(ch, "category_id", None)
-        not in (MANAGEMENT_CATEGORY, o.cfg.get("category") or -1)
+        not in (
+            MANAGEMENT_CATEGORY,
+            1480156101122199754,
+            1366194804802715728,
+            o.cfg.get("category") or -1,
+        )
         and public(ch)
     )
 
@@ -117,7 +122,13 @@ class Daily:
                 self.messages[m.channel.id].appendleft(
                     (m.id, sanitized(m.content, 190), time.monotonic())
                 )
-            if not qa:
+            if m.channel.id != o.bot.service.cfg.qa and getattr(
+                m.channel, "parent_id", None
+            ) not in (
+                o.bot.service.cfg.forum,
+                1358058080926957618,
+                1359473034418847744,
+            ):
                 self.mod.candidate(m)
         if qa:
             if not await self.mod.prank(m, False):
@@ -141,25 +152,55 @@ class Daily:
         samples = []
         start = datetime.combine(day, datetime.min.time(), tzinfo=KST)
         end = start + timedelta(days=1)
-        for cid, n in activity.most_common(6):
+        review = o.cfg.get("disputes", True) and self.mod.mode() != "끔"
+        sample = o.cfg.get("daily", True) and o.cfg.get("sample", True)
+        checked = 0
+        reads = 0
+        for cid, n in activity.most_common():
             ch = o.bot.get_channel(cid)
-            if not o.cfg.get("daily", True):
-                break
             if (
-                not usable(o, ch)
-                or getattr(ch, "category_id", None) == MATURE
-                or cid == o.bot.service.cfg.qa
+                reads >= 8
+                or (not review and (not sample or len(samples) >= 3))
+                or o.bot.traffic.paused()
+            ):
+                break
+            if not usable(o, ch) or not isinstance(
+                ch, (discord.TextChannel, discord.Thread)
             ):
                 continue
-            if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+            parent = ch.parent if isinstance(ch, discord.Thread) else ch
+            if parent.id in (
+                o.bot.service.cfg.forum,
+                1358058080926957618,
+                1359473034418847744,
+                o.bot.service.cfg.qa,
+            ) or parent.id in o.cfg.get("source_removed", []):
                 continue
-            if not o.cfg.get("sample", True):
-                break
-            text = []
+            mature = getattr(ch, "category_id", None) == MATURE
+            if (not review or checked >= 8) and (
+                not sample or mature or len(samples) >= 3
+            ):
+                continue
+            reads += 1
             try:
-                async for msg in ch.history(
-                    limit=min(12, n), after=start, before=end, oldest_first=False
-                ):
+                messages = [
+                    msg
+                    async for msg in ch.history(
+                        limit=min(60 if review else 12, max(n, 1)),
+                        after=start,
+                        before=end,
+                        oldest_first=False,
+                    )
+                ]
+            except discord.HTTPException as exc:
+                if exc.status == 429:
+                    break
+                continue
+            if review and checked < 8:
+                checked += await self.mod.review_day(messages[::-1])
+            if sample and not mature and len(samples) < 3:
+                text = []
+                for msg in messages:
                     if msg.author.bot and not msg.webhook_id:
                         continue
                     val = safe(msg.content, 140)
@@ -167,12 +208,8 @@ class Daily:
                         text.append(("캐릭터 · " if msg.webhook_id else "") + val)
                     if len(text) == 4:
                         break
-            except discord.HTTPException:
-                continue
-            if text:
-                samples.append({"활동": n, "표본": text[::-1]})
-            if len(samples) >= 3:
-                break
+                if text:
+                    samples.append({"활동": n, "표본": text[::-1]})
         history = await o.pool.fetch(
             "SELECT report FROM academy_events.auto_days WHERE guild=$1 AND day<$2 AND stage='done' ORDER BY day DESC LIMIT 5",
             o.gid,
@@ -187,8 +224,11 @@ class Daily:
 
     async def maintenance(self, day):
         o = self.o
-        await self.mod.sweep()
         await self.support.cleanup()
+        await o.pool.execute(
+            "DELETE FROM academy_events.submissions WHERE guild=$1 AND stamp<=now()-interval '14 days'",
+            o.gid,
+        )
         async with o.db.tx() as c:
             await c.execute(
                 """UPDATE academy_events.auto_days SET report=left(report,CASE WHEN day<$2::date-30 THEN 100 ELSE 280 END), data='{}'
@@ -217,6 +257,38 @@ class Daily:
                 o.gid,
             )
 
+    async def pending_report(self, hours):
+        # 담당자가 해결하지 못한 건만 정리한다. 소명 대기 중인 주의에는 재촉하지 않는다.
+        rows = await self.o.pool.fetch(
+            """
+            WITH work AS (
+            SELECT '문의' AS label,id,updated FROM academy_events.jobs WHERE guild=$1 AND kind='ticket'
+              AND state IN ('pending','approved','hold','failed','uncertain')
+            UNION ALL SELECT '경고·이의',id,updated FROM academy_events.mod_cases WHERE guild=$1
+              AND state IN ('review','appeal','blocked','failed')
+            UNION ALL SELECT '운영안',id,updated FROM academy_events.auto_plans WHERE guild=$1
+              AND state IN ('pending','failed')
+            UNION ALL SELECT '회의 제안',id,updated FROM academy_events.jobs WHERE guild=$1 AND kind='meeting'
+              AND state IN ('pending','approved','hold','failed','uncertain'))
+            SELECT label,count(*) AS total, (array_agg(id ORDER BY updated,id))[1:5] AS ids,min(updated) AS oldest
+            FROM work WHERE updated<=now()-make_interval(hours=>$2) GROUP BY label ORDER BY min(updated)
+            """,
+            self.o.gid,
+            hours,
+        )
+        if not rows:
+            return ""
+        entries = []
+        for row in rows:
+            nums = ", ".join(f"#{n}" for n in row["ids"])
+            entries.append(
+                f"{row['label']} {row['total']}건 · {nums} · 최장 <t:{int(row['oldest'].timestamp())}:R>"
+            )
+        return (
+            "\n".join(entries)
+            + "\n-# 문의·회의는 /운영 처리목록, 경고·운영안은 /자동화 검토에서 확인해 주세요."
+        )
+
     async def report(self, day):
         o = self.o
         data = await self.data(day)
@@ -244,7 +316,13 @@ class Daily:
         totals += f"\n전날 문의 종료 {results['closed']} · 경고 적용 {results['warnings']} · 해제·취소 {results['cleared']}"
         out = {}
         if count and o.cfg.get("daily", True):
-            refs = await o.kb.search("하람고 세계관 역극 활동 참여", "qa", n=3)
+            from .discovery import focus
+
+            topic = focus(data.get("최근표본", []))
+            refs = await o.kb.search(
+                topic or "하람고 세계관 역극 활동 참여", "qa", n=4, history=bool(topic)
+            )
+            refs = [r for r in refs if not r.get("live") or r["reliable"]]
             try:
                 out = await o.router.ask(
                     "meeting",
@@ -274,8 +352,11 @@ class Daily:
                 await o.warn(
                     f"일일 분석을 집계로 대체했어요. 모델 확인 · {type(exc).__name__}"
                 )
-            if out:
+            if out and all(o.kb.usable(d) for d in refs):
                 await self.outputs(day, out, refs)
+            elif out:
+                out = {}
+                await o.warn("일일 분석 도중 자료가 바뀌어 게시를 보류했어요.")
         summary = (
             totals
             + "\n"
@@ -289,8 +370,11 @@ class Daily:
             dump(count),
         )
         if o.cfg.get("daily", True):
+            hours = o.cfg.get("queue_hours", 24)
+            late = await self.pending_report(hours) if hours else ""
+            notice = (f"\n**{hours}시간 이상 대기**\n" + late) if late else ""
             await o.staff_channel().send(
-                f"**{day} 운영 요약** · 한국 시간\n" + summary,
+                f"**{day} 운영 요약** · 한국 시간\n" + summary + notice,
                 allowed_mentions=NO_PINGS,
             )
         return summary
@@ -315,7 +399,7 @@ class Daily:
                 if o.cfg.get("media") == "허가" and not o.cfg.get("photo"):
                     auto = False
             elif name == "FAQ":
-                if not any(v in x["body"] for x in refs):
+                if not any(not x.get("live") and v in x["body"] for x in refs):
                     continue
                 b["label"] = "FAQ · 활동 안내"
             elif name == "프롬프트":

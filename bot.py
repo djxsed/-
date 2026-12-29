@@ -173,7 +173,8 @@ class AcademyBot(discord.Client):
             self.traffic.logging_in = False
 
     async def on_thread_delete(self, thread):
-        self.ops.kb.discovery.reset()
+        self.ops.kb.forums.forget(thread.id,True)
+        await self.ops.changed(thread.parent_id)
         if (
             thread.parent_id == self.service.cfg.forum
             and thread.guild.id == self.server.id
@@ -185,6 +186,9 @@ class AcademyBot(discord.Client):
             await self.rp.engine.end(scene)
 
     async def on_thread_update(self, before, after):
+        if before.name != after.name or before.applied_tags != after.applied_tags:
+            self.ops.kb.forums.forget(after.id)
+            await self.ops.changed(after.parent_id)
         if after.archived or after.locked:
             if scene := self.rp.engine.scenes.get(after.id):
                 await self.rp.engine.end(scene, self.rp.event_archive)
@@ -206,7 +210,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R20 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R21 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -310,6 +314,10 @@ class AcademyBot(discord.Client):
 
     async def on_guild_channel_delete(self, channel):
         self.ops.kb.discovery.reset()
+        if channel.guild.id==self.server.id and getattr(channel,"category_id",None)==1480156101122199754:
+            await self.ops.center.bin.forget(channel.id)
+            if self.ops.pool:
+                await self.ops.center.support.removed(channel.id)
         if self.ops.tickets.valid(channel):
             await self.ops.center.support.removed(channel.id)
 
@@ -318,6 +326,8 @@ class AcademyBot(discord.Client):
 
     async def on_guild_channel_update(self, before, after):
         self.ops.kb.discovery.reset()
+        if getattr(before,"category_id",None)==1480156101122199754 and after.category_id!=1480156101122199754:
+            await self.ops.center.bin.forget(after.id)
         if self.ops.tickets.valid(after):
             await self.ops.tickets.new(after)
             if (
@@ -366,6 +376,11 @@ class AcademyBot(discord.Client):
         if payload.guild_id == self.server.id and "content" in payload.data:
             self.events.idle_reads.pop(payload.channel_id, None)
             self.ops.kb.discovery.discard({payload.message_id})
+            if payload.message_id == payload.channel_id:
+                self.ops.kb.forums.forget(payload.channel_id)
+                thread=self.get_channel(payload.channel_id)
+                if isinstance(thread,discord.Thread):
+                    await self.ops.changed(thread.parent_id)
             await self.ops.changed(payload.channel_id)
         if "content" not in payload.data:
             return
@@ -386,6 +401,8 @@ class AcademyBot(discord.Client):
     async def check_post_deletion(self, payload, deleted):
         if payload.guild_id != self.service.cfg.guild:
             return
+        if payload.channel_id in deleted:
+            self.ops.kb.forums.forget(payload.channel_id,True)
         await self.ops.changed(payload.channel_id)
         self.events.idle_reads.pop(payload.channel_id, None)
         self.ops.kb.discovery.discard(deleted)
@@ -597,7 +614,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R20 · 로그인 시작 · 예약 없이 1회")
+                log.info("Discord R21 · 로그인 시작 · 예약 없이 1회")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()
