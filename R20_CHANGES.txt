@@ -1,0 +1,28 @@
+﻿Academy R20 · R19에서 변경한 파일
+
+R19 배포용 저장소의 bot.py가 보이는 위치에 변경본을 덮어쓰세요.
+실행 명령은 python bot.py로 유지하세요. 로컬 봇과 중복 실행하지 마세요.
+설치 패키지·환경변수·DB 구조를 변경할 필요가 없습니다.
+생성 대기와 모델 전환에 관한 자세한 내용은 R20_GUIDE_KO.md를 확인하세요.
+
+[추가]
+R20_CHANGES.txt
+R20_GUIDE_KO.md
+tests/test_r20.py
+
+[수정]
+README.md
+ai.py
+bot.py
+operations/chat_summary.py
+operations/models.py
+operations/support.py
+roleplay/bulletin.py
+roleplay/event_ai.py
+roleplay/event_store.py
+roleplay/play.py
+roleplay/providers.py
+tests/test_dual.py
+tests/test_event_recovery.py
+tests/test_routing.py
+tests/test_rp_r3.py

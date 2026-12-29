@@ -799,6 +799,12 @@ def validated(
     return Verdict(not issues, issues)
 
 
+# 세션의 기본 제한도 상속하지 않는다. 사용자 취소와 실제 연결 오류는 그대로 전달한다.
+GENERATION_TIMEOUT = aiohttp.ClientTimeout(
+    total=None, connect=None, sock_connect=None, sock_read=None
+)
+
+
 class AI:
     def __init__(
         self,
@@ -1064,7 +1070,7 @@ class AI:
                     URL,
                     json=wire,
                     headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=78, connect=10),
+                    timeout=GENERATION_TIMEOUT,
                     allow_redirects=False,
                 ) as res:
                     status = res.status
@@ -1073,7 +1079,7 @@ class AI:
                     except (ValueError, RecursionError):
                         data = {}
             except (aiohttp.ClientError, TimeoutError, OSError) as exc:
-                raise Notice("OpenAI 연결 지연 또는 시간 초과") from exc
+                raise Notice("OpenAI 연결이 끊겼어요.") from exc
             if status not in (400, 422) or not isinstance(data, dict):
                 break
             error = data.get("error")

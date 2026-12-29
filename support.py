@@ -10,7 +10,7 @@ import discord
 from ai import Notice
 from roleplay.event_ai import clip
 from service import NO_PINGS, review_roles
-from . import actions
+from . import actions, photos, appearance as look
 from .knowledge import sanitized
 from .tickets import FORM, PROMPT, trusted, REVIEW
 
@@ -26,44 +26,141 @@ class Support:
         self.h = h
         self.o = h.o
         self.mutex = asyncio.Lock()
+        self.panel_lock = asyncio.Lock()
         self.queue = {}
         self.answers = {}
         self.last_busy = {}
         self.limit = asyncio.Semaphore(2)
 
-    async def panel(self, channel, title, body, existing=None):
+    async def panel(self, channel, title, body, existing=None, **kwargs):
+        state = look.snapshot(self.o.cfg)
+        async with self.panel_lock:
+            if state != look.snapshot(self.o.cfg):
+                raise Notice(
+                    "다른 설정이 먼저 반영됐어요. 현재 패널을 다시 확인해 주세요."
+                )
+            return await self.publish(channel, title, body, existing, **kwargs)
+
+    async def publish(
+        self,
+        channel,
+        title,
+        body,
+        existing=None,
+        *,
+        image=None,
+        prepared=None,
+        remove=False,
+        draft=None,
+        actor=None,
+        preview=None,
+    ):
         o = self.o
         if channel.guild.id != o.gid or o.tickets.valid(channel):
             raise Notice("티켓 전용 카테고리 밖에 패널을 설치해 주세요.")
         if not o.cfg.get("category"):
             raise Notice("/운영 설정에서 티켓 카테고리를 먼저 지정해 주세요.")
-        card = discord.Embed(title=title[:100], description=body[:1000], color=0x43BC83)
-        view = self.h.view(
-            "panel",
-            0,
-            0,
-            [
-                (k, label)
-                for k, label in [
-                    ("general", "📩 일반 문의"),
-                    ("incident", "⚠️ 사건 문의"),
-                ]
-                if o.cfg.get(k, True)
-            ],
+        if image and remove:
+            raise Notice("사진을 바꾸거나 삭제하는 것 중 하나만 선택해 주세요.")
+        if not title.strip() or not body.strip():
+            raise Notice("제목과 안내에 빈칸만 입력할 수는 없어요.")
+        current = o.cfg
+        if existing and (
+            existing != current.get("panel_id")
+            or channel.id != current.get("panel_channel")
+        ):
+            raise Notice("현재 사용 중인 패널을 확인해 주세요.")
+        s = look.style(current if draft is None else {"appearance": draft})
+        previous = bool(current.get("panel_image"))
+        has_image = bool(image or prepared) or (not remove and previous)
+        raw = await photos.prepare(image, banner=True) if image else prepared
+        if has_image and not raw and (not existing or preview):
+            if current.get("panel_channel") != channel.id:
+                raise Notice(
+                    "다른 채널로 옮길 땐 공개할 사진을 다시 첨부하거나 사진삭제를 켜 주세요."
+                )
+            old = o.guild.get_channel(current.get("panel_channel"))
+            try:
+                msg = await old.fetch_message(current["panel_id"]) if old else None
+                banner = (
+                    next((x for x in msg.attachments if x.filename == look.IMAGE), None)
+                    if msg
+                    else None
+                )
+                if not banner:
+                    raise Notice(
+                        "기존 사진이 없어요. 다시 첨부하거나 사진삭제를 켜 주세요."
+                    )
+                raw = await photos.prepare(banner, banner=True)
+            except discord.HTTPException as exc:
+                raise Notice(
+                    "이전 배너를 읽을 수 없어요. 사진을 다시 첨부하거나 사진삭제를 켜 주세요."
+                ) from exc
+        card, active = look.card(current, s, title.strip(), body.strip(), has_image)
+        if preview:
+            view = look.PublishPreview(
+                self,
+                actor,
+                channel,
+                title,
+                body,
+                existing,
+                raw if (image or not existing) else None,
+                remove,
+            )
+            for k in active:
+                view.add_item(
+                    discord.ui.Button(
+                        **look.button(s, k, o.guild), row=0, disabled=True
+                    )
+                )
+            return await preview.edit_original_response(
+                content=f"**게시 전 미리보기** · <#{channel.id}> · 3분 안에 결정해 주세요.",
+                embed=card,
+                view=view,
+                attachments=[photos.file(raw)] if raw else [],
+                allowed_mentions=NO_PINGS,
+            )
+        opts = dict(
+            embed=card,
+            view=self.h.view(
+                "panel", 0, 0, [(k, s[k + "_label"]) for k in active], theme=s
+            ),
+            allowed_mentions=NO_PINGS,
         )
-        opts = dict(embed=card, view=view, allowed_mentions=NO_PINGS)
         if existing:
-            msg = await channel.get_partial_message(existing).edit(**opts)
+            if raw or remove:
+                opts["attachments"] = [photos.file(raw)] if raw else []
+            try:
+                msg = await channel.get_partial_message(existing).edit(**opts)
+            except discord.NotFound as exc:
+                raise Notice(
+                    "기존 패널이 삭제됐어요. 새로게시를 켜고 필요하면 사진도 다시 첨부해 주세요."
+                ) from exc
         else:
+            if raw:
+                opts["file"] = photos.file(raw)
             msg = await channel.send(**opts)
-        values = {
-            "panel_id": msg.id,
-            "panel_channel": channel.id,
-            "panel_title": title,
-            "panel_body": body,
-        }
+        values = dict(
+            panel_revision=int(current.get("panel_revision", 0)) + 1,
+            panel_id=msg.id,
+            panel_channel=channel.id,
+            panel_title=title.strip(),
+            panel_body=body.strip(),
+            panel_image=has_image,
+        )
+        if draft is not None:
+            values["appearance"] = draft
         if any(o.cfg.get(k) != v for k, v in values.items()):
-            await o.configure(o.bot.user.id, values)
+            await o.configure(actor or o.bot.user.id, values)
+        if not existing and current.get("panel_id") and current["panel_id"] != msg.id:
+            old = o.guild.get_channel(current.get("panel_channel"))
+            if old:
+                try:
+                    await old.get_partial_message(current["panel_id"]).edit(view=None)
+                except discord.HTTPException:
+                    # 원본을 편집할 권한이 없어도 기존 ID의 접수는 이미 차단됐다.
+                    pass
         return msg
 
     async def open(self, i, kind):
@@ -139,13 +236,29 @@ class Support:
                     uid,
                     kind,
                 )
+                theme = look.style(o.cfg)
+                tip = (
+                    "언제, 어디에서 있었던 일인지 적고 메시지 링크나 캡처를 첨부해 주세요. 사건 첨부는 AI로 분석하지 않아요."
+                    if kind == "incident"
+                    else "궁금한 점이나 빠진 역할 이름을 적어 주세요. 화면 캡처도 함께 보낼 수 있어요."
+                )
+                if kind == "general" and o.cfg.get("chat_photos"):
+                    tip += "\n사진을 AI에 보내려면 사진 한 장과 함께 **사진질문**으로 시작해 주세요."
+                welcome = (
+                    theme["welcome"]
+                    or "편하게 말씀해 주세요. 차근차근 함께 확인할게요."
+                )
+                intro = discord.Embed(
+                    title=f"{theme['mark']}  {KINDS[kind]}",
+                    description=welcome + "\n\n" + tip,
+                    color=theme["color"],
+                )
+                intro.set_footer(
+                    text="본인과 서버 관리자 전용  ·  계정 정보는 가려 주세요"
+                )
                 first = await ch.send(
-                    f"**{KINDS[kind]}** · 편하게 말씀해 주세요. 이곳은 본인과 서버 관리자만 볼 수 있어요.\n"
-                    + (
-                        "언제, 어디서 있었던 일인지와 메시지 링크를 알려 주시면 운영진이 살펴볼게요."
-                        if kind == "incident"
-                        else "궁금한 점이나 빠진 역할 이름을 적어 주세요. 비밀번호 같은 정보는 보내지 마세요."
-                    ),
+                    f"**{KINDS[kind]}** · 비공개 문의방을 열었어요.",
+                    embed=intro,
                     view=self.h.view(
                         "ticket",
                         ch.id,
@@ -232,13 +345,12 @@ class Support:
                 )
                 if r["kind"] == "general" and len(excerpts) > 1:
                     try:
-                        async with asyncio.timeout(12):
-                            out = await o.router.ask(
-                                "ticket",
-                                "개인정보를 제외하고 문의 내용과 확인된 결과만 한 문장으로 요약해요.",
-                                {"문의": excerpts},
-                                tokens=260,
-                            )
+                        out = await o.router.ask(
+                            "ticket",
+                            "개인정보를 제외하고 문의 내용과 확인된 결과만 한 문장으로 요약해요.",
+                            {"문의": excerpts},
+                            tokens=260,
+                        )
                         summary = sanitized(out["answer"], 240) or summary
                     except (Notice, TimeoutError, OSError):
                         pass
@@ -486,12 +598,20 @@ class Support:
             return await m.reply(
                 str(exc), mention_author=False, allowed_mentions=NO_PINGS
             )
-        if len(msgs) == 1 and (reply := await self.restore_role(m)):
+        if (
+            len(msgs) == 1
+            and not m.attachments
+            and (reply := await self.restore_role(m))
+        ):
             return await m.reply(reply, mention_author=False, allowed_mentions=NO_PINGS)
-        if q and all(sanitized(x.content) and not x.attachments for x in msgs):
+        upload = photos.requested(o.cfg, msgs, q)
+        if q and (
+            upload or all(sanitized(x.content) and not x.attachments for x in msgs)
+        ):
             try:
                 with o.bot.service.quota.use(uid, "qa"):
                     async with self.limit:
+                        image = await photos.prepare(upload) if upload else None
                         docs = await o.kb.search(q, "qa")
                         version = o.kb.rev
                         if m.id in self.h.deleted:
@@ -502,7 +622,9 @@ class Support:
                             q,
                             tuple((d["source"], d.get("mid"), d["body"]) for d in docs),
                         )
-                        expires, cache = self.answers.get(key, (0, None))
+                        expires, cache = (
+                            (0, None) if upload else self.answers.get(key, (0, None))
+                        )
                         if expires > time.monotonic():
                             out = cache
                         else:
@@ -517,20 +639,26 @@ class Support:
                                 },
                                 FORM,
                                 tokens=1100,
+                                **({"photo": image} if image else {}),
                             )
                         if m.id in self.h.deleted:
                             return
-                if o.kb.rev == version and trusted(out, docs, q):
+                if o.kb.rev != version or not all(o.kb.usable(d) for d in docs):
+                    out = None
+                if out and trusted(out, docs, q):
                     ref = docs[out["source"] - 1]
-                    if ref["source"] <= 0 or o.kb.allowed(
-                        o.guild.get_channel(ref["source"]), "public"
-                    ):
-                        if expires <= time.monotonic():
+                    if all(o.kb.usable(d) for d in docs):
+                        if not upload and expires <= time.monotonic():
                             self.answers[key] = (time.monotonic() + 180, out)
                             if len(self.answers) > 96:
                                 self.answers.pop(next(iter(self.answers)))
                         return await m.reply(
-                            sanitized(out["answer"], 1050),
+                            sanitized(out["answer"], 1050)
+                            + (
+                                f"\n-# 참고한 공개 대화 · <https://discord.com/channels/{o.gid}/{ref['source']}/{ref['mid']}>"
+                                if ref.get("live")
+                                else ""
+                            ),
                             mention_author=False,
                             allowed_mentions=NO_PINGS,
                             suppress_embeds=True,
@@ -540,6 +668,18 @@ class Support:
                     return await m.reply(
                         str(exc), mention_author=False, allowed_mentions=NO_PINGS
                     )
+        if any(x.id in self.h.deleted for x in msgs):
+            return
+        if any(x.attachments for x in msgs):
+            q = (
+                clip(q, 670)
+                + "\n"
+                + " ".join(
+                    f"[첨부 원문 {n}]({x.jump_url})"
+                    for n, x in enumerate(msgs, 1)
+                    if x.attachments
+                )
+            )
         await self.escalate(m, q, out)
         await m.reply(
             "제가 확실히 안내하기 어려운 부분이라 운영진에게 확인을 부탁드렸어요. 개인 정보는 이곳에 남기지 말아 주세요.",

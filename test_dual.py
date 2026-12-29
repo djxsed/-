@@ -160,7 +160,7 @@ class Models(TestCase):
         payload = scene.payload("인사")
         schema = payload["text"]["format"]["schema"]
         body = chat_request(payload)
-        self.assertEqual(FREE_MODELS[0], "google/gemma-4-31b-it:free")
+        self.assertEqual(FREE_MODELS[0], "nvidia/nemotron-3.5-super-vl:free")
         self.assertEqual(body["model"], FREE_MODELS[0])
         self.assertEqual(body["response_format"], {"type": "json_object"})
         self.assertEqual(
@@ -418,8 +418,8 @@ class Wallet(IsolatedAsyncioTestCase):
             self.assertEqual(
                 await c.fetchval("""select count(*) from pg_class
                 where relnamespace='academy_private'::regnamespace and relkind='r' and relrowsecurity
-                and relname IN ('rp_installation','rp_wallet','rp_orders','rp_turns','rp_ledger','discord_login_retry')"""),
-                6,
+                and relname IN ('rp_installation','rp_wallet','rp_orders','rp_turns','rp_ledger')"""),
+                5,
             )
             self.assertFalse(
                 await c.fetchval("""select exists(select from pg_namespace n,

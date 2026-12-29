@@ -125,7 +125,9 @@ class Regression(IsolatedAsyncioTestCase):
 
     async def test_free_limit_and_retry_including_reasoning(self):
         c = rp_for().free
-        c.order = (FREE_MODELS[-1],)
+        glm = "z-ai/glm-5.3:free"
+        self.assertIn(glm, FREE_MODELS)
+        c.order = (glm,)
         c.session = MagicMock()
         res = c.session.get.return_value.__aenter__.return_value
         res.status = 200

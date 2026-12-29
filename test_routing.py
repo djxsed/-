@@ -23,12 +23,12 @@ from roleplay.providers import FREE_MODEL, FREE_MODELS, chat_request
 from roleplay.rates import MODELS
 
 ORDER = (
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "nvidia/nemotron-3.5-super-vl:free",
     "nvidia/nemotron-3.5-lightning:free",
     "z-ai/glm-5.3:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
 )
 BUSY = {"code": 429, "metadata": {"limit_source": "upstream_provider_shared_pool"}}
 
@@ -109,8 +109,8 @@ class Fallback(IsolatedAsyncioTestCase):
         self.assertNotIn("첫 번째 지문", str(records.output))
         self.assertIn(ORDER[-1], str(records.output))
         for idx, body in enumerate(self.sent):
-            self.assertEqual("response_format" in body, idx not in (2, 4))
-        self.assertNotIn("enabled", self.sent[-1]["reasoning"])
+            self.assertEqual("response_format" in body, idx not in (1, 5))
+        self.assertNotIn("enabled", self.sent[2]["reasoning"])
         self.assertNotIn("glm", str(self.scene.channel.send.await_args))
 
     async def test_review_qa_and_cooldown_recovery(self):

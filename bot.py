@@ -206,7 +206,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R19 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R20 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -597,7 +597,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R19 · 로그인 시작 · 예약 없이 1회")
+                log.info("Discord R20 · 로그인 시작 · 예약 없이 1회")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()

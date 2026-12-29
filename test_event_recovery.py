@@ -16,7 +16,7 @@ from roleplay.event_engine import PAUSED, new_event
 from roleplay.event_routes import auto_forum_name
 from roleplay.event_scene import public_turn, select_leads
 from roleplay.event_store import Event, Room
-from roleplay.providers import FREE_MODEL, FREE_MODELS, normalize
+from roleplay.providers import FREE_MODEL, FREE_MODELS, FREE_ROUTER, normalize
 
 PLACE = "헌티드-아카데미 채널 안에서 포스트 생성"
 REAL = "하람고등학교 운동장"
@@ -105,7 +105,8 @@ class Validation(IsolatedAsyncioTestCase):
         self.assertNotIn(SECRET, str(err.exception))
         self.assertEqual(c._post.await_count, 3)
         c._post = AsyncMock(return_value=(200, chat(OUTPUT), {}))
-        self.assertEqual((await c._request(payload()))["_model"], FREE_MODELS[3])
+        # 세 정상 후보를 모두 시도했어도 다음 요청은 예비 모델부터 시작하지 않는다.
+        self.assertEqual((await c._request(payload()))["_model"], FREE_MODELS[0])
 
     async def test_global_rate_limit_and_exact_model(self):
         c = rp_for().free
@@ -261,9 +262,13 @@ class Validation(IsolatedAsyncioTestCase):
         self.assertNotIn(
             "branches", chat_request(compact, mid)["messages"][0]["content"]
         )
-        self.assertTrue(
-            all(call.args[1].endswith(":free") for call in c._post.await_args_list)
+        self.assertEqual(
+            [call.args[1] for call in c._post.await_args_list],
+            [*FREE_MODELS[:3], FREE_ROUTER],
         )
+        for call in c._post.await_args_list:
+            body = chat_request(*call.args)
+            self.assertEqual(set(body["provider"]["max_price"].values()), {0})
         s = make_scene()
         s.model = FREE_MODEL
         c._post = AsyncMock(

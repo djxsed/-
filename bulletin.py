@@ -435,7 +435,7 @@ class Bulletins:
             due = self.due
         report = None
         try:
-            async with asyncio.timeout(250):
+            async with self.db.renew_bulletin(token):
                 if reuse and (background or pending):
                     raise Notice(
                         "저장된 제안을 다시 올릴 때는 배경설명을 비우세요. 미전송 글은 먼저 /서버정보 실행으로 완료하세요."

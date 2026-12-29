@@ -523,16 +523,12 @@ async def free_scene(s, payload, ask):
             if p["type"] == "output_text"
         )
 
-    started = time.monotonic()
     first = await ask(portion(False))
     part = block(first)
     combined = json.loads(part["text"])
-    # 전체 역극 제한 110초 안에 이미지 준비와 전송 시간도 남긴다.
-    remaining = 82 - (time.monotonic() - started)
-    if s.active and remaining > 2:
+    if s.active:
         try:
-            async with asyncio.timeout(min(remaining, 20)):
-                latter = await ask(portion(True, combined))
+            latter = await ask(portion(True, combined))
             addition = json.loads(block(latter)["text"])
             for k in keys:
                 if k not in addition:
@@ -787,8 +783,7 @@ class Engine:
                             FREE_MODEL if s.model == FREE_MODEL else "유료 모델",
                             len(lines),
                         )
-                        async with asyncio.timeout(110):
-                            await self.turn(s, anchor, lines)
+                        await self.turn(s, anchor, lines)
                         if hasattr(self, "ops"):
                             await self.ops.save_scene(s)
                         s.progress = "응답 전송 완료"

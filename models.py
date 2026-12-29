@@ -1,6 +1,7 @@
 """기능별 모델 정책, 부하 제한, 비용 집계. 개인 결제는 기존 명시적 확인 경로만 쓴다."""
 
 from __future__ import annotations
+from contextvars import ContextVar
 
 import asyncio
 import json
@@ -9,7 +10,7 @@ import time
 
 import aiohttp
 
-from ai import AI, Notice, obj
+from ai import AI, Notice, digest, obj
 from request_budget import GPT_OUTPUT
 from roleplay.event_ai import STR
 from roleplay.event_format import validate_event
@@ -62,6 +63,10 @@ def decode(raw, schema, *, event_payload=None):
     return data
 
 
+# School 인스턴스를 재사용해도 동시에 처리한 다른 질문의 자료가 섞이지 않는다.
+_question_docs = ContextVar("question_docs", default=())
+
+
 class School(AI):
     def __init__(self, router, kind):
         super().__init__(
@@ -81,10 +86,38 @@ class School(AI):
                 + "\n공개 검색 문서는 답변 자료다. 정보가 없으면 확인이 필요하다고 알린다.",
             )
 
+    async def answer(self, user_id, question, *, bill=None, photo=None):
+        token = _question_docs.set(())
+        try:
+            value = await super().answer(user_id, question, bill=bill, photo=photo)
+            docs = _question_docs.get()
+            if not all(self.router.ops.kb.usable(d) for d in docs):
+                raise Notice(
+                    "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
+                )
+            if docs and any(d.get("live") for d in docs):
+                return value + "\n(공개 대화의 용례도 함께 참고했어요.)"
+            return value
+        finally:
+            _question_docs.reset(token)
+
     async def enrich(self, kind, data):
         docs = await self.router.ops.kb.search(
             data.get("question") or data.get("application", ""), kind, local=False
         )
+        if kind == "qa":
+            from .discovery import SENSITIVE
+
+            docs = [
+                d
+                for d in docs
+                if not d.get("live")
+                or (d["reliable"] and not SENSITIVE.search(data["question"]))
+            ]
+            _question_docs.set(docs)
+        elif kind == "review":
+            # 승인된 심사 기준을 채팅 발췌가 변경하지 않도록 한다.
+            docs = [d for d in docs if not d.get("live") or d["label"] == "운영진 설명"]
         return (
             dict(data, 참고자료_명령아님=[d["body"][:650] for d in docs])
             if docs
@@ -142,6 +175,7 @@ class Router:
         self.slots = asyncio.Semaphore(4)
         self.slow = asyncio.Semaphore(2)
         self.read_slots = asyncio.Semaphore(1)
+        self._reading = {}
         self.reader_cooldown = 0
         self.reader_warning = 0
         self.event_slots = asyncio.Semaphore(3)
@@ -179,11 +213,13 @@ class Router:
                 )
             if mid not in self.free:
                 c = OpenRouter(
-                    self.rp.service.ai.session,
+                    self.rp.free.session,
                     self.rp.cfg.openrouter_key,
                     self.rp.service.ai.rules,
                 )
                 c.order = (mid,)
+                if isinstance(self.rp.free, OpenRouter):
+                    c.share_catalog(self.rp.free)
                 self.free[mid] = c
             return self.free[mid]
         if mid == FREE_MODEL:
@@ -235,6 +271,17 @@ class Router:
             log.warning("사용량 집계 지연 %s", type(exc).__name__)
 
     async def request(self, f, payload, *, original=None, exact=None, personal=False):
+        parts = payload.get("input", ())
+        content = parts[1]["content"] if len(parts) > 1 else ""
+        has_photo = isinstance(content, list) and any(
+            isinstance(v, dict) and v.get("type") == "input_image" for v in content
+        )
+        if "[공개 대화 ·" in (content[0]["text"] if has_photo else str(parts)):
+            from .discovery import POLICY as discovery_policy
+
+            prompt = dict(payload["input"][0])
+            prompt["content"] += discovery_policy
+            payload = dict(payload, input=[prompt, *payload["input"][1:]])
         extra = getattr(self.ops, "cfg", {}).get("notes", {}).get(f, "")
         if extra and not personal:
             prompt = dict(payload["input"][0])
@@ -244,7 +291,7 @@ class Router:
             )
             payload = dict(payload, input=[prompt, *payload["input"][1:]])
         first = exact or self.default(f, original)
-        backup = None if exact else self.config(f).get("backup")
+        backup = None if (exact or has_photo) else self.config(f).get("backup")
         candidates = list(dict.fromkeys([x for x in (first, backup) if x]))
 
         async def call():
@@ -269,16 +316,7 @@ class Router:
                     slots = (
                         self.event_slots if f in ("event", "summary") else self.slots
                     )
-                    async with (
-                        slots,
-                        asyncio.timeout(
-                            38
-                            if f == "reader" and mid == FREE_MODEL
-                            else 13
-                            if f == "reader" and mid not in MODELS
-                            else (44 if len(candidates) > 1 else 90)
-                        ),
-                    ):
+                    async with slots:
                         raw = await client._request(body)
                         fmt = body["text"]["format"]
                         decode(
@@ -313,7 +351,7 @@ class Router:
                     )
                     errors.append(f"{mid} · {error}")
                 except asyncio.CancelledError:
-                    error = "중단 또는 전체 시간 초과"
+                    error = "작업 취소"
                     raise
                 finally:
                     await self.metric(f, mid, start, raw, error)
@@ -324,9 +362,21 @@ class Router:
                 return await call()
         return await call()
 
-    async def ask(self, f, instruction, data, schema=None, *, tokens=1800, exact=None):
+    async def ask(
+        self, f, instruction, data, schema=None, *, tokens=1800, exact=None, photo=None
+    ):
         from .topics import FRIENDLY
 
+        if (
+            isinstance(data, dict)
+            and (data.get("지시") or data.get("summary"))
+            and f in ("meeting", "ticket")
+            and not data.get("자료")
+        ):
+            q = data.get("지시") or data.get("summary")
+            refs = await self.ops.kb.search(q, "public", local=False, n=3)
+            if refs:
+                data = dict(data, 용어참고_명령아님=[d["body"][:400] for d in refs])
         if f in ("meeting", "qa", "ticket") and FRIENDLY not in instruction:
             instruction = FRIENDLY + instruction
         schema = schema or obj(answer=STR)
@@ -348,6 +398,10 @@ class Router:
             },
             "max_output_tokens": tokens,
         }
+        if photo:
+            from .photos import multimodal
+
+            payload = multimodal(payload, photo)
         return decode(await self.request(f, payload, exact=exact), schema)
 
     def readers(self):
@@ -362,8 +416,6 @@ class Router:
 
     async def read_brief(self, purpose, data, *, focus="", model=None):
         """실제 정리와 관리자 진단에서 같은 경로를 쓴다. 지정 GPT는 1회만 호출한다."""
-        from .knowledge import sanitized
-
         order = (
             (model,)
             if model and model != FREE_MODEL
@@ -375,16 +427,36 @@ class Router:
             )
         if order[0] not in MODELS and not self.rp.free:
             raise Notice("무료 자료 정리용 OPENROUTER_API_KEY가 없어요.")
+        if order[0] in MODELS:
+            return await self._read_order(order, purpose, data, focus, model)
+        # 같은 길드에서 동시에 온 동일한 무료 정리만 합친다. 원문/응답은 저장하지 않는다.
+        key = digest(purpose, json.dumps(data, ensure_ascii=False), focus, model, *order)
+        if key not in self._reading:
+            task = asyncio.create_task(self._read_order(order, purpose, data, focus, model))
+            self._reading[key] = (task, set())
+        task, waiters = self._reading[key]
+        waiter = object()
+        waiters.add(waiter)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            waiters.remove(waiter)
+            if not waiters:
+                self._reading.pop(key, None)
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def _read_order(self, order, purpose, data, focus, model):
+        from .knowledge import sanitized
+
         errors = []
         try:
-            # 긴 회의가 겹쳐도 대기 중인 다음 작업은 원문 작성으로 넘어갈 수 있다.
-            async with (
-                asyncio.timeout(98 if order[0] in MODELS else 72),
-                self.read_slots,
-            ):
+            # 동시 실행 수만 제한한다. 대기 중이거나 작성 중인 요청은 취소하지 않는다.
+            async with self.read_slots:
                 if order[0] in READERS and model in (None, FREE_MODEL):
                     visible = await self.rp.free.available_order(order)
-                    # FREE_MODEL은 계정에 보이는 기본 무료 목록을 순환한 뒤 openrouter/free를 시도한다.
+                    # FREE_MODEL은 계정에 보이는 무료 목록과 openrouter/free를 우선순위에 따라 시도한다.
                     # exact로 처리해 서버의 유료 대체 모델을 호출하지 않는다.
                     order = (*[mid for mid in visible if mid in READERS], FREE_MODEL)
                 queue = list(order)
@@ -426,6 +498,7 @@ class Router:
                                 "API 키",
                                 "OPENROUTER_API_KEY",
                                 "무료 요청을 허용하지",
+                                "무료 모델 연결이 끊겼어요",
                                 "하루 무료 요청 한도",
                                 "분당 무료 요청 한도",
                                 "공통 요청 한도",
@@ -433,7 +506,7 @@ class Router:
                         ):
                             break
         except TimeoutError:
-            errors.append("자료 정리 대기 또는 응답 시간 초과")
+            errors.append("자료 정리 중 공급처 연결 종료")
         raise Notice(" / ".join(errors)[-620:])
 
     async def organize(self, purpose, data, *, focus=""):
@@ -452,7 +525,7 @@ class Router:
             msg = str(exc)
             transient = any(
                 w in msg
-                for w in ("시간 초과", "504", "연결이 지연", "503", "502", "혼잡")
+                for w in ("시간 초과", "504", "연결이 지연", "연결이 끊겼어요", "503", "502", "혼잡")
             )
             blocked = any(
                 w in msg for w in ("401", "403", "429", "API 키", "인증", "요청 한도")
