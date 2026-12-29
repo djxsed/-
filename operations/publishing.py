@@ -29,6 +29,7 @@ TASKS = (
     *POSTS,
     *sorted(EDITABLE),
     "채널생성",
+    "채널삭제",
     "채널이름",
     "역할생성",
     "쓰기권한",
@@ -194,6 +195,14 @@ class Plans:
             raise Notice("지원하지 않는 작업이에요.")
         if not str(b["value"]).strip() and a not in ("역할지급", "역할회수"):
             raise Notice("적용할 내용이 비어 있어요.")
+        if a == "채널삭제":
+            if not b.get("target"):
+                raise Notice("삭제 대기할 채널을 직접 골라 주세요.")
+            ch = o.guild.get_channel(b["target"])
+            self.h.bin.check(ch)
+            b["before"] = (
+                f"{ch.name} · {ch.category_id} · {o.cfg.get('trash_days', 7)}일 유예"
+            )
         if a in (*POSTS, "채널이름", "채널주제", "저속모드", "쓰기권한", "보기권한"):
             b["target"] = b.get("target") or (
                 o.cfg.get("announce")
@@ -393,6 +402,12 @@ class Plans:
                     raise Notice("경고 카드에서 처리 결과를 확인해 주세요.")
             else:
                 await member.kick(reason=why + " " + v[:260])
+        elif a == "채널삭제":
+            before = b.get("before")
+            await self.prepare(b)
+            if before != b["before"]:
+                raise Notice("채널 또는 보관일이 변경됐어요. 다시 검토해 주세요.")
+            return await self.h.bin.stage(o.guild.get_channel(b["target"]), actor)
         elif a == "채널생성":
             ch = await o.guild.create_text_channel(v, reason=why)
             return f"새 채널 <#{ch.id}>"

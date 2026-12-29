@@ -61,11 +61,14 @@ class Knowledge:
         self.forums = Forums(self)
 
         self.discovery = Discovery(ops)
+        from .history import History
+        self.history = History(self)
 
     def invalidate(self):
         self.rev += 1
         self.cache.clear()
         self.discovery.reset()
+        self.history.reset()
         self.ops.router.school.clear()
 
     def allowed(self, ch, scope):
@@ -137,75 +140,51 @@ class Knowledge:
                 self.probe_after = t + max(60, getattr(exc, "retry_after", 0) or 0)
         return False
 
+    async def message_text(self, m, ch, label, members):
+        if label in community.KINDS:
+            text = community.extract(m, label)
+            return (community.prefix(label) + text) if text else ""
+        if m.webhook_id or m.author.bot or not m.content:
+            return ""
+        author = m.author
+        if not isinstance(author, discord.Member):
+            uid = author.id
+            if uid not in members:
+                try:
+                    members[uid] = await ch.guild.fetch_member(uid)
+                except discord.HTTPException as exc:
+                    if exc.status == 429:
+                        raise
+                    members[uid] = None
+            author = members[uid]
+            if author is None:
+                return ""
+        if not (author.guild_permissions.administrator or author.guild_permissions.manage_guild
+                or ch.permissions_for(author).manage_messages):
+            return ""
+        if m.content.lstrip().startswith(("[폐기]", "[구버전]")):
+            return None
+        if m.content.lstrip().startswith(("//", "!", "/")):
+            return ""
+        return sanitized(m.content, 1900) or None
+
     async def _collect(self, ch, config, members):
-        o = self.ops
-        cid = ch.id
+        if isinstance(ch, discord.ForumChannel):
+            return await self.forums.collect(ch, config)
         rows = []
         label = config["label"]
-        if label in community.KINDS and isinstance(ch, discord.TextChannel):
-            async for m in ch.history(limit=40 if config.get("latest") else 100):
-                text = community.extract(m, label)
-                if not text:
-                    continue
-                stamp = int((m.edited_at or m.created_at).timestamp() * 1_000_000)
-                rows.append((o.gid, cid, m.id, config["scope"], label,
-                             community.prefix(label) + text, stamp))
-                if config.get("latest"):
-                    break
-        elif isinstance(ch, discord.ForumChannel):
-            rows = await self.forums.collect(ch, config)
-        else:
-            async for m in ch.history(
-                limit=40 if config.get("latest") else 150
-            ):
-                if m.webhook_id or m.author.bot or not m.content:
-                    continue
-                author = m.author
-                if not isinstance(author, discord.Member):
-                    uid = author.id
-                    if uid not in members:
-                        try:
-                            members[uid] = await ch.guild.fetch_member(uid)
-                        except discord.HTTPException as exc:
-                            if exc.status == 429:
-                                raise
-                            members[uid] = None
-                    author = members[uid]
-                    if author is None:
-                        continue
-                if not (
-                    author.guild_permissions.administrator
-                    or author.guild_permissions.manage_guild
-                    or ch.permissions_for(author).manage_messages
-                ):
-                    continue
-                if m.content.lstrip().startswith(("[폐기]", "[구버전]")):
-                    if config.get("latest"):
-                        break
-                    continue
-                if m.content.lstrip().startswith(("//", "!", "/")):
-                    continue
-                text = sanitized(m.content, 1900)
-                if not text:
-                    if config.get("latest"):
-                        break
-                    continue
-                stamp = int(
-                    (m.edited_at or m.created_at).timestamp() * 1000000
-                )
-                rows.append(
-                    (
-                        o.gid,
-                        cid,
-                        m.id,
-                        config["scope"],
-                        config["label"],
-                        text,
-                        stamp,
-                    )
-                )
-                if config.get("latest"):
-                    break
+        # 최근 화면용 색인이다. 오래된 글은 질문이 들어오면 별도로 찾는다.
+        recent = 100 if label in community.KINDS else 150
+        async for m in ch.history(limit=40 if config.get("latest") else recent):
+            text = await self.message_text(m, ch, label, members)
+            if text is None and config.get("latest"):
+                break
+            if not text:
+                continue
+            stamp = int((m.edited_at or m.created_at).timestamp() * 1_000_000)
+            rows.append((self.ops.gid, ch.id, m.id, config["scope"], label, text, stamp))
+            if config.get("latest"):
+                break
         return rows
 
     async def refresh(self, only=None, *, scheduled=False):
@@ -241,15 +220,16 @@ class Knowledge:
                     config.get("latest"),
                 )
                 previous = self.checked.get(cid)
+                dirty = cid in o.pending_sources
+                o.pending_sources.discard(cid)
                 collected = False
                 if self.allowed(ch, config["scope"]):
                     if (
                         scheduled
-                        and type(tail) is int
                         and previous
                         and previous[0] == marker
-                        and time.monotonic() - previous[1] < 3600
-                        and cid not in o.pending_sources
+                        and not dirty
+                        and type(tail) is int
                     ):
                         count += previous[2]
                         continue
@@ -264,10 +244,12 @@ class Knowledge:
                     except discord.Forbidden:
                         # 권한 상실은 등록이나 과거 이력을 제거하지 않는다.
                         self.checked.pop(cid, None)
-                    except discord.HTTPException as exc:
-                        if exc.status == 429:
+                    except (discord.HTTPException, discord.RateLimited, OSError) as exc:
+                        # 다음 주기에 같은 마지막 메시지 ID라도 실패했던 채널은 다시 읽는다.
+                        self.checked.pop(cid, None)
+                        if isinstance(exc, discord.RateLimited) or getattr(exc, "status", 0) == 429:
                             raise
-                        logging.getLogger("academy").warning("자료 수집 생략 · %s · HTTP %s", cid, exc.status)
+                        logging.getLogger("academy").warning("자료 수집 생략 · %s · %s", cid, getattr(exc, "status", type(exc).__name__))
                         continue
                 if cid in self.deleted:
                     await self._retire(cid)
@@ -406,7 +388,7 @@ class Knowledge:
                 return False
         return self.allowed(ch, "public")
 
-    async def search(self, q, kind, local=True, n=5, *, history=True, audience=None):
+    async def search(self, q, kind, local=True, n=5, *, history=True, audience=None, deeper=False):
         o = self.ops
         admin = kind in ("server", "meeting", "analysis")
         priority = (
@@ -468,17 +450,40 @@ class Knowledge:
             hit = tokens(row["label"] + " " + row["body"]) & query
             if hit:
                 scores.append((sum(min(10, len(w)) for w in hit), -i, row))
-        # 대화가 정식 문서를 밀어내지 않도록 질문당 참고 자료를 두 건으로 제한한다.
         ranked = sorted(scores, reverse=True)
-        extra = sorted(member_hits, reverse=True)[:2]
+        extra = sorted(member_hits, reverse=True)
         if ranked and not any(h.search(q) for h in community.HINTS.values()):
             ranked = ranked[:1] + sorted(ranked[1:] + extra, reverse=True)
         else:
             ranked = sorted(ranked + extra, reverse=True)
-        best = [x[2] for x in ranked[:n]]
-        if priority:
-            return (priority + best)[:n]
-        if not history or not o.pool or not q.strip() or (best and best[0]["label"] in community.KINDS):
+        best = (priority + [x[2] for x in ranked])[:n]
+        if not history or not o.pool or not q.strip() or n <= 0:
+            return best
+        if kind in ("qa", "ticket", "public", "meeting", "analysis", "server"):
+            from .history import Evidence
+            ev = Evidence(q)
+            # n은 최종 전달 자료 수다. 검색은 처음 세 후보를 본 뒤 부족한 근거를 계속 찾는다.
+            initial = [x[2] for x in extra[:3]]
+            first = [item[2] for item in ranked if item[2]["label"] not in community.KINDS or item[2] in initial]
+            best = (priority + first)[:n]
+            if ev.words:
+                for doc in priority + initial + best:
+                    ev.add(doc)
+                if not ev.enough() or deeper:
+                    for _, _, doc in ranked:
+                        ev.add(doc)
+                        if ev.enough() and not deeper:
+                            break
+                    if not ev.enough() or deeper:
+                        try:
+                            await self.history.find(ev, kind, audience, force=deeper)
+                        except (discord.HTTPException, discord.RateLimited, OSError) as exc:
+                            self.history.failed(exc)
+                            logging.getLogger("academy").info("과거 자료 조회 보류 · %s", type(exc).__name__)
+                    best = ev.result(n)
+                if ev.enough():
+                    return best
+        elif priority:
             return best
         # 질문 본문·규칙·공개 문서에 이미 있는 단어는 Discord에 다시 요청하지 않는다.
         known = "\n".join(
@@ -488,13 +493,16 @@ class Knowledge:
                 *[
                     r["body"]
                     for r in best
-                    if r["label"] not in ("회의 요약 · 참고", "처리 사례 · 참고")
+                    if r["label"] not in community.KINDS
+                    and r["label"] not in ("회의 요약 · 참고", "처리 사례 · 참고", "일일 운영 요약 · 참고")
                 ],
             ]
         )
         live = await self.discovery.find(q, known, kind)
         if not live:
             return best
+        if any(d.get("historical") or d.get("priority") for d in best):
+            return (best + live)[:n]
         # 공식 자료가 있는 경우 우선순위를 보존하고 밀려난 자료 수를 제한한다.
         keep = min(len(best), max(0, n - min(len(live), max(1, n - 1))))
         return (best[:keep] + live + best[keep:])[:n]

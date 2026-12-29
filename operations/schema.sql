@@ -99,6 +99,16 @@ CREATE TABLE IF NOT EXISTS academy_events.mod_cases (
  updated timestamptz NOT NULL DEFAULT now(), outcome text NOT NULL DEFAULT '', level int,
  until_at timestamptz, message bigint, UNIQUE(guild,origin)
 );
+ALTER TABLE academy_events.mod_cases ADD COLUMN IF NOT EXISTS weight int NOT NULL DEFAULT 1 CHECK(weight BETWEEN 1 AND 5);
+ALTER TABLE academy_events.mod_cases ADD COLUMN IF NOT EXISTS remaining int NOT NULL DEFAULT 1 CHECK(remaining BETWEEN 0 AND 5);
+CREATE TABLE IF NOT EXISTS academy_events.submissions(
+ guild bigint NOT NULL, uid bigint NOT NULL, mid bigint NOT NULL,stamp timestamptz NOT NULL, PRIMARY KEY(guild,mid)
+);
+CREATE INDEX IF NOT EXISTS recent_submissions ON academy_events.submissions(guild,uid,stamp);
+CREATE TABLE IF NOT EXISTS academy_events.channel_bin(
+ guild bigint NOT NULL,channel bigint NOT NULL,parent bigint,perms jsonb NOT NULL,actor bigint NOT NULL,ticket boolean NOT NULL,
+ state text NOT NULL,due timestamptz NOT NULL,PRIMARY KEY(guild,channel)
+);
 CREATE INDEX IF NOT EXISTS mod_open ON academy_events.mod_cases(guild,state,due);
 CREATE INDEX IF NOT EXISTS mod_person ON academy_events.mod_cases(guild,uid,created DESC);
 CREATE TABLE IF NOT EXISTS academy_events.strikes (
@@ -127,7 +137,7 @@ CREATE INDEX IF NOT EXISTS auto_open ON academy_events.auto_plans(guild,state,up
 DO $lock$
 DECLARE t text;
 BEGIN
-  FOREACH t IN ARRAY ARRAY['ops','jobs','audit','tickets','docs','metrics','record_flags','trash','scenes','tasks','drafts','activity','applications','ticket_slots','mod_cases','strikes','auto_days','daily_counts','posts','auto_plans']
+  FOREACH t IN ARRAY ARRAY['ops','jobs','audit','tickets','docs','metrics','record_flags','trash','scenes','tasks','drafts','activity','applications','ticket_slots','mod_cases','strikes','auto_days','daily_counts','posts','auto_plans','channel_bin','submissions']
   LOOP
     EXECUTE format('ALTER TABLE academy_events.%I ENABLE ROW LEVEL SECURITY', t);
   END LOOP;

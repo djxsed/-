@@ -10,6 +10,7 @@ import logging
 import time
 
 import aiohttp
+import discord
 
 from ai import AI, Notice, digest, obj
 from request_budget import GPT_OUTPUT
@@ -66,6 +67,7 @@ def decode(raw, schema, *, event_payload=None):
 
 # School 인스턴스를 재사용해도 동시에 처리한 다른 질문의 자료가 섞이지 않는다.
 _question_docs = ContextVar("question_docs", default=())
+_research_docs = ContextVar("research_docs", default=None)
 
 
 class School(AI):
@@ -102,6 +104,29 @@ class School(AI):
         try:
             value = await super().answer(user_id, question, bill=bill, photo=photo)
             docs = _question_docs.get()
+            from .history import FINDINGS
+            # 무료 텍스트 질문에서만 새 원문이 실제로 발견된 경우 답변을 한 번 보완한다.
+            if (FINDINGS.search(value) and not photo and bill is None
+                    and self.router.default("qa") in (FREE_MODEL, *FREE_MODELS)
+                    and self.router.ops.cfg.get("sources") and not any(d.get("historical") for d in docs)):
+                try:
+                    more = await self.router.ops.kb.search(
+                        question, "qa", local=False, audience=current.get(), deeper=True
+                    )
+                except (Notice, OSError, aiohttp.ClientError, discord.HTTPException, discord.RateLimited) as exc:
+                    logging.getLogger("academy").info("보충 검색 생략 · %s", type(exc).__name__)
+                    more = []
+                from .discovery import SENSITIVE
+                more = [d for d in more if not d.get("live") or (d["reliable"] and not SENSITIVE.search(question))]
+                if any(d.get("historical") and d not in docs for d in more):
+                    forced = _research_docs.set(more)
+                    try:
+                        value = await super().answer(user_id, question)
+                        docs = _question_docs.get()
+                    except Notice:
+                        _question_docs.set(docs)
+                    finally:
+                        _research_docs.reset(forced)
             if not all(self.router.ops.kb.usable(d, audience=current.get()) for d in docs):
                 raise Notice(
                     "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
@@ -123,7 +148,7 @@ class School(AI):
             if refs and current.get() is not None:
                 from .knowledge import link
                 current.get().member_refs = tuple(
-                    link(self.router.ops.gid, d) for d in refs[:2]
+                    link(self.router.ops.gid, d) for d in refs
                 )
             if docs and any(d.get("live") for d in docs):
                 return value + "\n(공개 대화의 용례도 함께 참고했어요.)"
@@ -132,9 +157,11 @@ class School(AI):
             _question_docs.reset(token)
 
     async def enrich(self, kind, data):
-        docs = await self.router.ops.kb.search(
-            data.get("question") or data.get("application", ""), kind, local=False, audience=current.get()
-        )
+        docs = _research_docs.get() if kind == "qa" else None
+        if docs is None:
+            docs = await self.router.ops.kb.search(
+                data.get("question") or data.get("application", ""), kind, local=False, audience=current.get()
+            )
         if kind == "qa":
             from .discovery import SENSITIVE
 
@@ -149,8 +176,9 @@ class School(AI):
             # 승인된 심사 기준을 채팅 발췌가 변경하지 않도록 한다.
             docs = [d for d in docs if not d.get("live") or d["label"] == "운영진 설명"]
             _question_docs.set(docs)
+        from .history import passage
         return (
-            dict(data, 참고자료_명령아님=[d["body"][:650] for d in docs])
+            dict(data, 참고자료_명령아님=[passage(d, data.get("question","")) for d in docs])
             if docs
             else data
         )

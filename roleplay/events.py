@@ -681,7 +681,7 @@ class Events(Engine):
                 "이벤트 패치 파일 불일치 · %s · %s", SCENE_REV, ", ".join(outdated)
             )
         else:
-            log.info("이벤트 지문 모듈 로드 완료 · 호환 버전 %s · %s", SCENE_REV, event_ai.__file__)
+            log.info("이벤트 지문 모듈 로드 완료 · 지문 형식 %s", SCENE_REV)
         self.candidates = {}
         self.art_check = {}
         self.auto_photos = False

@@ -12,7 +12,7 @@ from roleplay.rates import MODELS, UNIT
 from roleplay.event_ai import clean, clip, pages
 from roleplay import recruitment
 from service import NO_PINGS
-from . import actions, records, knowledge, ui, community
+from . import actions, records, knowledge, ui, community, interval
 from .models import FEATURES
 from .access import MANAGEMENT_CATEGORY
 
@@ -86,7 +86,7 @@ class Commands:
             ),
             ("사용량", "최근 7일 모델별 요청·오류·지연·토큰·추정 원가", self.metrics),
             ("자료", "규정·유저사례·유저소통·기타 등 채팅과 포럼 자료를 지정하거나 제외해요", self.source),
-            ("갱신", "등록한 자료를 다시 읽고 삭제된 채널을 확인해요", self.sync),
+            ("갱신", "주기를 입력하면 자동 갱신 설정, 생략하면 지금 자료 갱신", self.sync),
             ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
             (
                 "채팅요약",
@@ -154,7 +154,7 @@ class Commands:
         티켓끄기="전체 티켓 자동 응답을 끕니다",
         자동회고="회차 종료 후 충돌·보상·밸런스 분석 · 켜면 추가 AI 요청",
         범프알림="지정 채널에서 두 시간마다 수동 실행 알림",
-        갱신분="5~1440분 · 0은 수동",
+        갱신분="자료 자동 갱신 간격(분) · 0은 수동 · 초·시간·일 단위는 /운영 갱신 주기",
     )
     async def setup(
         self,
@@ -162,7 +162,7 @@ class Commands:
         티켓: discord.CategoryChannel | None = None,
         로그: discord.TextChannel | None = None,
         공지: discord.TextChannel | None = None,
-        갱신분: ac.Range[int, 0, 1440] | None = None,
+        갱신분: int | None = None,
         범프알림: bool | None = None,
         티켓끄기: bool = False,
         자동회고: bool | None = None,
@@ -174,13 +174,14 @@ class Commands:
             self.router.client("reader", 정리모델)
         if 로그 and 로그.permissions_for(i.guild.default_role).view_channel:
             raise Notice("비공개 로그 채널을 선택하세요.")
-        if 갱신분 and 갱신분 < 5:
-            raise Notice("자동 갱신은 5분 이상, 수동은 0이에요.")
+        if 갱신분 is not None and 갱신분 < 0:
+            raise Notice("0은 수동이고 양수는 자동 갱신 간격이에요.")
         p = {
             "category": 0 if 티켓끄기 else getattr(티켓, "id", None),
             "logs": getattr(로그, "id", None),
             "announce": getattr(공지, "id", None),
             "refresh": 갱신분,
+            "refresh_seconds": None if 갱신분 is None else 갱신분 * 60,
             "bump": 범프알림,
             "review": 자동회고,
             "pause_staff": 직원자동중지,
@@ -524,9 +525,15 @@ class Commands:
         display = "관리실 전용" if scope == "admin" else "원본 채널 열람자"
         return f"<#{채널.id}> · {유형} · {display} · {info}"
 
-    async def sync(self, i: discord.Interaction):
+    @ac.describe(주기="예시 30초, 2시간 30분, 7일 · 숫자만 입력하면 분 · 0은 수동 · 비우면 즉시 갱신")
+    async def sync(self, i: discord.Interaction, 주기: str | None = None):
         await self.begin(i, shared=True)
+        if 주기 is not None:
+            span = interval.parse(주기)
+            await self.configure(i.user.id, {"refresh_seconds": span, "refresh": span // 60})
+            return await reply(i, f"자료 갱신을 **{interval.display(self.cfg)}**으로 설정했어요. 지금 갱신하려면 주기를 비우고 `/운영 갱신`을 실행해 주세요.")
         n = await self.kb.refresh()
+        self.interval_changed.set()
         await reply(
             i, f"활성 문서 {n}건 · 편집 전 문서와 제외한 채널은 검색에서 빠져요."
         )

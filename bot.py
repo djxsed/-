@@ -4,13 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import signal
 import sys
+from contextlib import AsyncExitStack
+from pathlib import Path
 
 import aiohttp
 import discord
 from aiohttp import web
 from discord import app_commands
+
+# ACADEMY_ROOT
+APP_ROOT = Path(__file__).resolve().parent
+BUILD_MODE = "모듈형"
+# ACADEMY_READY
+if __name__ == "__main__":
+    commit = os.getenv("RENDER_GIT_COMMIT", "")
+    suffix = f" · 커밋 {commit[:8]}" if commit and all(c in "0123456789abcdefABCDEF" for c in commit) else ""
+    print(f"INFO academy Academy R21.7 · {BUILD_MODE} 시작{suffix}", flush=True)
+    required = ("operations/policy.py", "operations/moderation.py", "operations/quarantine.py",
+                "operations/interval.py", "operations/history.py", "operations/schema.sql",
+                "roleplay/schema.sql", "prompts/npc.txt", "prompts/qa-example.txt",
+                "prompts/qa.txt", "prompts/review.txt")
+    missing = [p for p in required if not (APP_ROOT / p).is_file()]
+    if missing:
+        sys.exit("Academy R21.7 · 배포 파일 누락 · " + ", ".join(missing) +
+                 " · 루트 bot.py와 같은 위치에 전체 폴더를 복원하거나 단일 파일판을 사용하세요.")
 
 from ai import AI, Notice
 from discord_traffic import DiscordTraffic
@@ -181,7 +201,7 @@ class AcademyBot(discord.Client):
 
     async def on_thread_delete(self, thread):
         self.ops.kb.forums.forget(thread.id,True)
-        await self.ops.changed(thread.parent_id)
+        await self.ops.changed(thread.parent_id, mids={thread.id})
         if (
             thread.parent_id == self.service.cfg.forum
             and thread.guild.id == self.server.id
@@ -195,7 +215,7 @@ class AcademyBot(discord.Client):
     async def on_thread_update(self, before, after):
         if before.name != after.name or before.applied_tags != after.applied_tags:
             self.ops.kb.forums.forget(after.id)
-            await self.ops.changed(after.parent_id)
+            await self.ops.changed(after.parent_id, mids={after.id})
         if after.archived or after.locked:
             if scene := self.rp.engine.scenes.get(after.id):
                 await self.rp.engine.end(scene, self.rp.event_archive)
@@ -217,7 +237,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R21.5 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R21.7 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -381,9 +401,23 @@ class AcademyBot(discord.Client):
         except discord.HTTPException as exc:
             log.warning("오리진 승인 확인 실패 (%s)", exc.code)
 
+    def source_for_message(self, channel_id, message_id):
+        # 포럼 첫 글의 메시지 ID는 스레드 ID다. 자료 등록은 부모 포럼 ID를 쓴다.
+        if channel_id == message_id:
+            thread = self.get_channel(channel_id)
+            if isinstance(thread, discord.Thread):
+                return thread.parent_id or channel_id
+            cached = self.ops.kb.forums.cache.get(channel_id)
+            if cached:
+                return cached[3]
+        return channel_id
+
     async def on_raw_message_edit(self, payload):
-        extra = self.ops.cfg.get("sources", {}).get(str(payload.channel_id), {}).get("label")
-        if payload.guild_id == self.server.id and (
+        if payload.guild_id != self.server.id:
+            return
+        source = self.source_for_message(payload.channel_id, payload.message_id)
+        extra = self.ops.cfg.get("sources", {}).get(str(source), {}).get("label")
+        if (
             "content" in payload.data
             or (extra in ("기타", "유저사례") and any(k in payload.data for k in ("attachments", "embeds")))
         ):
@@ -391,10 +425,7 @@ class AcademyBot(discord.Client):
             self.ops.kb.discovery.discard({payload.message_id})
             if payload.message_id == payload.channel_id:
                 self.ops.kb.forums.forget(payload.channel_id)
-                thread=self.get_channel(payload.channel_id)
-                if isinstance(thread,discord.Thread):
-                    await self.ops.changed(thread.parent_id)
-            await self.ops.changed(payload.channel_id, mids={payload.message_id})
+            await self.ops.changed(source, mids={payload.message_id})
         if "content" not in payload.data:
             return
         thread = self.forum_thread(payload.guild_id, payload.channel_id)
@@ -414,9 +445,11 @@ class AcademyBot(discord.Client):
     async def check_post_deletion(self, payload, deleted):
         if payload.guild_id != self.service.cfg.guild:
             return
+        source = payload.channel_id
         if payload.channel_id in deleted:
-            self.ops.kb.forums.forget(payload.channel_id,True)
-        await self.ops.changed(payload.channel_id, mids=deleted)
+            source = self.source_for_message(payload.channel_id, payload.channel_id)
+            self.ops.kb.forums.forget(payload.channel_id, True)
+        await self.ops.changed(source, mids=deleted)
         self.events.idle_reads.pop(payload.channel_id, None)
         self.ops.kb.discovery.discard(deleted)
         self.ops.tickets.deleted(deleted)
@@ -601,6 +634,28 @@ async def run_discord(bot, token):
             loop.remove_signal_handler(signal.SIGTERM)
 
 
+async def offline_check():
+    """실제 토큰, 외부 API, DB를 사용하지 않고 동일한 초기화 경로를 확인한다."""
+    from discord_traffic import _source_schema
+    from operations.policy import BOOK, RULES
+    from operations.quarantine import Quarantine
+    cfg = Config("offline", "", 1, 2, 3, 4, openrouter_key="offline")
+    async with aiohttp.ClientSession() as session:
+        service = Service(cfg, AI(session, "", cfg.model, Rules.load()))
+        rp = Roleplay(service, Options("", {18: "학교"}), None)
+        try:
+            async with AcademyBot(service, rp) as bot:
+                commands = [cmd.to_dict(bot.tree) for cmd in bot.tree.get_commands(guild=bot.server)]
+                if not BOOK or not RULES or not isinstance(bot.ops.center.bin, Quarantine):
+                    raise ValueError("운영 규정·삭제 대기 모듈 확인 실패")
+                if not _source_schema(commands) or not {"운영", "자동화", "질문"} <= {cmd["name"] for cmd in commands}:
+                    raise ValueError("명령어 버전이 일치하지 않아요. R21.7 파일 구성을 확인하세요.")
+                make_web(bot)
+                log.info("Academy R21.7 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
+        finally:
+            await rp.close()
+
+
 async def main():
     cfg = Config.load()
     rules = Rules.load()
@@ -612,23 +667,21 @@ async def main():
         service = Service(cfg, AI(session, cfg.api_key, cfg.model, rules))
         opts = Options.startup(cfg)
         rp = await Roleplay.open(service, opts)
-        if cfg.api_key and not rp.db:
-            log.warning(
-                "지갑 잠김 · 유료 GPT를 쓰려면 Supabase DATABASE_URL을 확인하세요."
-            )
-        async with AcademyBot(service, rp) as bot:
+        # 생성자나 웹 포트 준비 중 예외가 나도 이미 연 DB 풀을 닫는다.
+        async with AsyncExitStack() as stack:
+            stack.push_async_callback(rp.close)
+            if cfg.api_key and not rp.db:
+                log.warning("지갑 잠김 · 유료 GPT를 쓰려면 Supabase DATABASE_URL을 확인하세요.")
+            bot = await stack.enter_async_context(AcademyBot(service, rp))
             runner = web.AppRunner(make_web(bot), access_log=None)
+            stack.push_async_callback(runner.cleanup)
+            stack.push_async_callback(bot.ops.close)
+            stack.push_async_callback(bot.traffic.close)
+            stack.push_async_callback(bot.events.close)
             await runner.setup()
-            try:
-                await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R21.5 · 로그인 시작 · 예약 없이 1회")
-                await run_discord(bot, cfg.token)
-            finally:
-                await bot.events.close()
-                await bot.traffic.close()
-                await bot.ops.close()
-                await runner.cleanup()
-                await rp.close()
+            await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
+            log.info("Discord R21.7 · 로그인 시작 · 예약 없이 1회")
+            await run_discord(bot, cfg.token)
 
 
 if __name__ == "__main__":
@@ -636,7 +689,7 @@ if __name__ == "__main__":
     logging.getLogger("discord").setLevel(logging.WARNING)
 
     try:
-        asyncio.run(main())
+        asyncio.run(offline_check() if "--check" in sys.argv[1:] else main())
     except (ValueError, FileNotFoundError) as exc:
         sys.exit(f"설정 확인 · {exc}")
     except discord.LoginFailure:

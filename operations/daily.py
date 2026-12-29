@@ -31,7 +31,12 @@ def usable(o, ch):
         ch
         and ch.id not in (o.staff, o.cfg.get("logs"))
         and getattr(ch, "category_id", None)
-        not in (MANAGEMENT_CATEGORY, o.cfg.get("category") or -1)
+        not in (
+            MANAGEMENT_CATEGORY,
+            1480156101122199754,
+            1366194804802715728,
+            o.cfg.get("category") or -1,
+        )
         and public(ch)
     )
 
@@ -117,7 +122,13 @@ class Daily:
                 self.messages[m.channel.id].appendleft(
                     (m.id, sanitized(m.content, 190), time.monotonic())
                 )
-            if not qa:
+            if m.channel.id != o.bot.service.cfg.qa and getattr(
+                m.channel, "parent_id", None
+            ) not in (
+                o.bot.service.cfg.forum,
+                1358058080926957618,
+                1359473034418847744,
+            ):
                 self.mod.candidate(m)
         if qa:
             if not await self.mod.prank(m, False):
@@ -141,25 +152,55 @@ class Daily:
         samples = []
         start = datetime.combine(day, datetime.min.time(), tzinfo=KST)
         end = start + timedelta(days=1)
-        for cid, n in activity.most_common(6):
+        review = o.cfg.get("disputes", True) and self.mod.mode() != "끔"
+        sample = o.cfg.get("daily", True) and o.cfg.get("sample", True)
+        checked = 0
+        reads = 0
+        for cid, n in activity.most_common():
             ch = o.bot.get_channel(cid)
-            if not o.cfg.get("daily", True):
-                break
             if (
-                not usable(o, ch)
-                or getattr(ch, "category_id", None) == MATURE
-                or cid == o.bot.service.cfg.qa
+                reads >= 8
+                or (not review and (not sample or len(samples) >= 3))
+                or o.bot.traffic.paused()
+            ):
+                break
+            if not usable(o, ch) or not isinstance(
+                ch, (discord.TextChannel, discord.Thread)
             ):
                 continue
-            if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+            parent = ch.parent if isinstance(ch, discord.Thread) else ch
+            if parent.id in (
+                o.bot.service.cfg.forum,
+                1358058080926957618,
+                1359473034418847744,
+                o.bot.service.cfg.qa,
+            ) or parent.id in o.cfg.get("source_removed", []):
                 continue
-            if not o.cfg.get("sample", True):
-                break
-            text = []
+            mature = getattr(ch, "category_id", None) == MATURE
+            if (not review or checked >= 8) and (
+                not sample or mature or len(samples) >= 3
+            ):
+                continue
+            reads += 1
             try:
-                async for msg in ch.history(
-                    limit=min(12, n), after=start, before=end, oldest_first=False
-                ):
+                messages = [
+                    msg
+                    async for msg in ch.history(
+                        limit=min(60 if review else 12, max(n, 1)),
+                        after=start,
+                        before=end,
+                        oldest_first=False,
+                    )
+                ]
+            except discord.HTTPException as exc:
+                if exc.status == 429:
+                    break
+                continue
+            if review and checked < 8:
+                checked += await self.mod.review_day(messages[::-1])
+            if sample and not mature and len(samples) < 3:
+                text = []
+                for msg in messages:
                     if msg.author.bot and not msg.webhook_id:
                         continue
                     val = safe(msg.content, 140)
@@ -167,12 +208,8 @@ class Daily:
                         text.append(("캐릭터 · " if msg.webhook_id else "") + val)
                     if len(text) == 4:
                         break
-            except discord.HTTPException:
-                continue
-            if text:
-                samples.append({"활동": n, "표본": text[::-1]})
-            if len(samples) >= 3:
-                break
+                if text:
+                    samples.append({"활동": n, "표본": text[::-1]})
         history = await o.pool.fetch(
             "SELECT report FROM academy_events.auto_days WHERE guild=$1 AND day<$2 AND stage='done' ORDER BY day DESC LIMIT 5",
             o.gid,
@@ -187,8 +224,11 @@ class Daily:
 
     async def maintenance(self, day):
         o = self.o
-        await self.mod.sweep()
         await self.support.cleanup()
+        await o.pool.execute(
+            "DELETE FROM academy_events.submissions WHERE guild=$1 AND stamp<=now()-interval '14 days'",
+            o.gid,
+        )
         async with o.db.tx() as c:
             await c.execute(
                 """UPDATE academy_events.auto_days SET report=left(report,CASE WHEN day<$2::date-30 THEN 100 ELSE 280 END), data='{}'

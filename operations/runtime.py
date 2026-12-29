@@ -21,7 +21,7 @@ from .commands import Commands
 from .models import Router
 from .knowledge import Knowledge
 from .tickets import Tickets
-from . import actions, community
+from . import actions, community, interval
 
 log = logging.getLogger("academy")
 BUMP = 1360220346942226465
@@ -44,7 +44,8 @@ class Operations(Commands):
         self.tickets = Tickets(self)
         self.hits = Counter()
         self.warnings = {}
-        self.next_sync = 0
+        self.interval_changed = asyncio.Event()
+        self.interval_worker = None
         self.install()
         from .center import Center
 
@@ -118,6 +119,7 @@ class Operations(Commands):
             t
             for t in [
                 self.worker,
+                self.interval_worker,
                 *self.center.tasks,
                 *self.tickets.work.values(),
                 *self.source_batches.values(),
@@ -196,8 +198,8 @@ class Operations(Commands):
             if "category" in patch and patch["category"]:
                 await self.baseline()
             self.kb.invalidate()
-            if "refresh" in patch:
-                self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
+            if "refresh" in patch or "refresh_seconds" in patch:
+                self.interval_changed.set()
 
     async def application(self, tid, status, applicant=None):
         if self.pool:
@@ -353,7 +355,7 @@ class Operations(Commands):
             await self.application(m.id, "pending", m.author.id)
             await self.center.mod.application(m)
         if isinstance(m.channel, discord.Thread) and m.channel.id == m.id:
-            await self.changed(m.channel.parent_id)
+            await self.changed(m.channel.parent_id, new=True)
         else:
             await self.changed(m.channel.id, new=True)
         return False
@@ -361,18 +363,19 @@ class Operations(Commands):
     async def changed(self, cid, *, new=False, mids=None):
         if self.pool and str(cid) in self.cfg.get("sources", {}):
             self.kb.checked.pop(cid, None)
-            cfg = self.cfg["sources"][str(cid)]
-            if cfg["label"] in community.KINDS and (new or mids):
-                # 새 대화는 묶어서 한 번만 읽고 수정·삭제된 원문은 즉시 검색에서 뺀다.
+            # 메시지마다 예약하지 않는다. 수정·삭제된 내용은 주기와 무관하게 즉시 제외한다.
+            if new or mids or isinstance(self.guild.get_channel(cid), discord.ForumChannel):
                 if mids:
-                    await self.pool.execute(
-                        "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current AND mid=ANY($3::bigint[])",
-                        self.gid, cid, list(mids),
-                    )
+                    # 앞서 읽기 시작한 갱신이 수정·삭제 이전 본문을 다시 활성화하지 못하게 한다.
                     self.kb.invalidate()
+                    async with self.kb.lock:
+                        await self.pool.execute(
+                            "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current AND mid=ANY($3::bigint[])",
+                            self.gid, cid, list(mids),
+                        )
+                        self.kb.checked.pop(cid, None)
+                        self.kb.invalidate()
                 self.pending_sources.add(cid)
-                if cid not in self.source_batches:
-                    self.source_batches[cid] = asyncio.create_task(self.refresh_batch(cid, delay=60))
                 return
             if cid in self.pending_sources:
                 return
@@ -590,7 +593,8 @@ class Operations(Commands):
             )
             self.kb.invalidate()
             await self.kb.refresh()
-            self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
+        if self.interval_worker is None or self.interval_worker.done():
+            self.interval_worker = asyncio.create_task(interval.run(self))
 
         if self.cfg.get("category") and not self.cfg.get("ticket_bootstrapped"):
             # 신규 설치 시 과거 메시지 재응답 금지. 기존 추적 중인 티켓은 미처리분만 복구한다.
@@ -621,14 +625,6 @@ class Operations(Commands):
                     self.center.tick()
                     await self.bump()
                     await self.auto_review()
-                    mins = self.cfg.get("refresh")
-                    if (
-                        mins
-                        and time.monotonic() >= self.next_sync
-                        and not self.bot.traffic.paused()
-                    ):
-                        self.next_sync = time.monotonic() + mins * 60
-                        await self.kb.refresh(scheduled=True)
                     stale = await self.pool.fetch(
                         """UPDATE academy_events.jobs SET state='uncertain',rev=rev+1
                         WHERE guild=$1 AND state='running' AND updated<now()-interval '10 minutes' RETURNING *""",

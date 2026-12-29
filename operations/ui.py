@@ -1,6 +1,7 @@
 """개인 응답 페이지와 관리실 설정 요약."""
 
 import discord
+from . import interval
 from service import NO_PINGS
 from ai import Notice
 from roleplay.event_ai import clip
@@ -102,7 +103,7 @@ def settings(o, tab="기본"):
         return clip(
             "## 검색 자료\n자동·공개는 원본 열람자만, 관리실은 운영진만 참고해요. 포럼은 첫 글 기준이에요. 유저사례는 통과방·관캐·공개 처벌 사례, 유저소통은 잡담·타주제, 기타는 파트너·이미지에 사용해요. 사례는 관리실 전용이에요.\n"
             + "\n".join(rows or ["등록된 채널 없음"])
-            + "\n/운영 자료 · 갱신 · 분석",
+            + f"\n갱신 간격 · {interval.display(cfg)} · /운영 갱신 주기",
             1800,
         )
     if tab == "권한":
@@ -118,7 +119,7 @@ def settings(o, tab="기본"):
     return (
         f"## 운영 설정 · 관리자 공유\n관리실 <#{o.staff}>　로그 {ch('logs', o.staff)}\n"
         f"티켓 카테고리 · {ch('category')}　공지 · {ch('announce')}\n"
-        f"자료 갱신 · {cfg.get('refresh', 0) or '수동'}{('분' if cfg.get('refresh') else '')}　범프 알림 · {'켜짐' if cfg.get('bump') else '꺼짐'}\n"
+        f"자료 갱신 · {interval.display(cfg)}　범프 알림 · {'켜짐' if cfg.get('bump') else '꺼짐'}\n"
         f"관리자 발언 시 티켓 중지 · {'켬' if cfg.get('pause_staff') else '끔'}\n"
         f"자료 정리 · {reader_text(o)}\n"
         "아래에서 채널을 고르면 바로 저장돼요. 다른 값은 /운영 설정에서 변경하세요.\n"
