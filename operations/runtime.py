@@ -11,7 +11,8 @@ from dataclasses import asdict
 
 import discord
 from ai import Notice
-from service import NO_PINGS
+from service import NO_PINGS, PublishedAnswer
+from .visibility import sensitive_options
 from roleplay.event_store import dump
 from roleplay.play import Actor, Scene
 from roleplay import recruitment
@@ -90,9 +91,9 @@ class Operations(Commands):
                 "운영 DB가 잠겨 있어요. DATABASE_URL과 시작 로그를 확인하세요."
             )
 
-    async def begin(self, i, scope=None, *, shared=False):
+    async def begin(self, i, scope=None, *, shared=True):
         self.guard(i, scope)
-        await i.response.defer(ephemeral=not shared, thinking=True)
+        await i.response.defer(ephemeral=not shared or sensitive_options(i), thinking=True)
 
     async def open(self):
         if self.bot.events.db:
@@ -238,6 +239,7 @@ class Operations(Commands):
                         raise Notice(
                             "사건·외부 문의방에서는 증거 사진을 AI에 보내지 않아요. 메시지에 첨부하면 운영진이 확인할게요."
                         )
+                # 티켓도 질문을 받은 채널 안에서만 공유한다.
                 text = await self.bot.service.ask(
                     i,
                     question,
@@ -267,6 +269,15 @@ class Operations(Commands):
         except Exception as exc:
             await self.warn(f"{f} · {type(exc).__name__} · 채널 및 DB 권한 확인")
             text = "처리 결과를 확인할 수 없어요. 운영진에게 알렸어요."
+        if isinstance(text, PublishedAnswer) and hasattr(i, "delete_original_response"):
+            # 채널에 답변을 한 번만 게시한다. 내용 검사에 쓴 개인 대기 표시는 남기지 않는다.
+            try:
+                await i.delete_original_response()
+                return
+            except discord.NotFound:
+                return
+            except (discord.HTTPException, OSError):
+                pass
         await i.edit_original_response(
             content=text, view=None, allowed_mentions=NO_PINGS
         )

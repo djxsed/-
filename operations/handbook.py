@@ -1,4 +1,4 @@
-"""개인용 길잡이와 관리자 설정 탭. 페이지 이동은 Discord 기록이나 AI를 조회하지 않는다."""
+"""채널용 길잡이와 관리자 설정 탭. 페이지 이동은 Discord 기록이나 AI를 조회하지 않는다."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ def card(o, page, admin):
     title, emoji = pages[page]
     e = discord.Embed(title=f"{emoji}  {title}", color=theme["color"])
     e.set_footer(
-        text=f"{theme['mark']}  {'자동화 설정' if admin else '아카데미 안내'}   ·   {page + 1} / {len(pages)}   ·   나만 보기"
+        text=f"{theme['mark']}  {'자동화 설정' if admin else '아카데미 안내'}   ·   {page + 1} / {len(pages)}   ·   채널 공유"
     )
 
     def flag(k, default=True):
@@ -55,7 +55,7 @@ def card(o, page, admin):
             e.description = "처음이라면 캐릭터 신청부터 시작해 보세요. 궁금한 주제를 아래에서 고르면 관련 명령을 보여 드릴게요."
             row(
                 "01　캐릭터 등록",
-                "신청 포럼에 캐릭터를 작성하고 본인 글에서 `/검사`로 등급을 선택해요.",
+                "신청 포럼에 캐릭터를 작성하고 본인 글에서 `/검사`로 등급을 선택해요. 검사와 질문은 각각 5분에 5회까지예요.",
             )
             row(
                 "02　서버 알아보기",
@@ -68,7 +68,7 @@ def card(o, page, admin):
         elif page == 1:
             row(
                 "대화로 물어보기",
-                "질의응답방에 글을 남기면 답해 드려요."
+                "질의응답방에 글을 남겨 주세요. 설정에 따라 바로 답하거나 운영진이 검토해요."
                 if cfg.get("qa_chat", True)
                 else "채팅 자동 답변이 꺼져 있어요. 서버 안에서 `/질문`을 사용해 주세요.",
             )
@@ -78,7 +78,7 @@ def card(o, page, admin):
             )
             row(
                 "누가 볼 수 있나요?",
-                "사진 질문은 기본적으로 나만 봐요. 질의응답방에서 **공개**를 켜면 사진도 함께 올라가요. 글만 묻는 경우 질의응답방에서는 기본 공개예요.",
+                "글 질문과 답변은 현재 채널에 올라가요. 혼자 보려면 **공개**를 꺼 주세요. 사진은 **공개**를 직접 켜야 공유해요. 티켓에서는 그 방 안에서만 공유해요. 민감한 내용이 감지되면 본인에게만 보여요.",
             )
             if cfg.get("chat_photos"):
                 row(
@@ -131,13 +131,13 @@ def card(o, page, admin):
     elif page == 1:
         row(
             "문의 접수",
-            f"{channel('category')} · 일반 {flag('general')} · 사건 {flag('incident')}\n질문 자동 답변 {flag('qa_chat')} · 채팅 사진 분석 {flag('chat_photos', False)}",
+            f"{channel('category')} · 일반 {flag('general')} · 사건 {flag('incident')}\n티켓 {'끔' if not cfg.get('ticket_chat', True) else '허가' if cfg.get('ticket_approve') else '자동'} · 질문 {'끔' if not cfg.get('qa_chat', True) else '허가' if cfg.get('qa_approve') else '자동'} · 채팅 사진 분석 {flag('chat_photos', False)}",
         )
         row(
             "보관과 종료",
             f"문의 자동 종료 {flag('auto_close')} · "
             + (
-                f"닫힌 일반 문의 {cfg['retention']}일 후 삭제"
+                f"닫힌 일반 문의 {cfg['retention']}일 후 이동 · 추가 {cfg.get('trash_days', 7)}일 보관"
                 if cfg.get("retention")
                 else "자동 삭제 안 함"
             ),
@@ -153,7 +153,7 @@ def card(o, page, admin):
         )
         row(
             "조치",
-            f"소명 {cfg.get('appeal_hours', 24)}시간 · 역할 자동 복구 {flag('restore_roles', False)}",
+            f"소명 {cfg.get('appeal_hours', 72)}시간 · 분쟁 점검 {flag('disputes')} · 역할 자동 복구 {flag('restore_roles', False)}",
         )
         row(
             "변경 방법",
@@ -208,6 +208,7 @@ class Pages(discord.ui.View):
             for key, title in (
                 ("qa_chat", "질문 답변"),
                 ("auto_close", "해결 시 닫기"),
+                ("ticket_chat", "티켓 답변"),
             ):
                 state = self.o.cfg.get(key, True)
                 b = discord.ui.Button(
