@@ -3,7 +3,7 @@
 from __future__ import annotations
 import re
 import unicodedata
-from typing import Literal
+from typing import Literal, get_args
 import discord
 from discord import app_commands as ac
 from ai import Notice
@@ -12,8 +12,9 @@ from roleplay.rates import MODELS, UNIT
 from roleplay.event_ai import clean, clip, pages
 from roleplay import recruitment
 from service import NO_PINGS
-from . import actions, records, knowledge, ui
+from . import actions, records, knowledge, ui, community, interval
 from .models import FEATURES
+from .access import MANAGEMENT_CATEGORY
 
 F = [ac.Choice(name=v, value=k) for k, v in FEATURES.items()]
 M = (
@@ -21,6 +22,23 @@ M = (
     + [ac.Choice(name=f"{label} · {mid}", value=mid) for mid, label in MODELS.items()]
     + [ac.Choice(name=mid, value=mid) for mid in FREE_MODELS]
 )
+SourceKind = Literal[
+    "규정",
+    "FAQ",
+    "공지",
+    "세계관",
+    "심사",
+    "사례",
+    "유저사례",
+    "유저소통",
+    "기타",
+    "회의",
+    "이벤트",
+    "유저이벤트",
+    "역극",
+    "신청서",
+    "제외",
+]
 ID = ac.Range[int, 1, 9007199254740991]
 Action = Literal[
     "공지",
@@ -67,8 +85,8 @@ class Commands:
                 self.test,
             ),
             ("사용량", "최근 7일 모델별 요청·오류·지연·토큰·추정 원가", self.metrics),
-            ("자료", "규정·FAQ·공지 등 수집 또는 제외 채널 지정", self.source),
-            ("갱신", "지정 채널에서 최신 운영진 문서 수집", self.sync),
+            ("자료", "규정·유저사례·유저소통·기타 등 채팅과 포럼 자료를 지정하거나 제외해요", self.source),
+            ("갱신", "주기를 입력하면 자동 갱신 설정, 생략하면 지금 자료 갱신", self.sync),
             ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
             (
                 "채팅요약",
@@ -105,8 +123,13 @@ class Commands:
         ]:
             cmd = g.command(name=k, description=desc)(func)
             if k == "자료":
-                cmd.autocomplete("채널")(self.source_choices)
+                cmd.autocomplete("검색어")(self.source_choices)
         self.bot.tree.add_command(g, guild=self.bot.server)
+        self.bot.tree.command(
+            name="자료등록",
+            description="관리실 · 채널 ID나 링크로 운영 자료를 직접 등록해요",
+            guild=self.bot.server,
+        )(self.source_id)
         from .proposals import IdeaButton
 
         self.bot.add_dynamic_items(actions.ActionButton, IdeaButton)
@@ -131,7 +154,7 @@ class Commands:
         티켓끄기="전체 티켓 자동 응답을 끕니다",
         자동회고="회차 종료 후 충돌·보상·밸런스 분석 · 켜면 추가 AI 요청",
         범프알림="지정 채널에서 두 시간마다 수동 실행 알림",
-        갱신분="5~1440분 · 0은 수동",
+        갱신분="자료 자동 갱신 간격(분) · 0은 수동 · 초·시간·일 단위는 /운영 갱신 주기",
     )
     async def setup(
         self,
@@ -139,7 +162,7 @@ class Commands:
         티켓: discord.CategoryChannel | None = None,
         로그: discord.TextChannel | None = None,
         공지: discord.TextChannel | None = None,
-        갱신분: ac.Range[int, 0, 1440] | None = None,
+        갱신분: int | None = None,
         범프알림: bool | None = None,
         티켓끄기: bool = False,
         자동회고: bool | None = None,
@@ -151,13 +174,14 @@ class Commands:
             self.router.client("reader", 정리모델)
         if 로그 and 로그.permissions_for(i.guild.default_role).view_channel:
             raise Notice("비공개 로그 채널을 선택하세요.")
-        if 갱신분 and 갱신분 < 5:
-            raise Notice("자동 갱신은 5분 이상, 수동은 0이에요.")
+        if 갱신분 is not None and 갱신분 < 0:
+            raise Notice("0은 수동이고 양수는 자동 갱신 간격이에요.")
         p = {
             "category": 0 if 티켓끄기 else getattr(티켓, "id", None),
             "logs": getattr(로그, "id", None),
             "announce": getattr(공지, "id", None),
             "refresh": 갱신분,
+            "refresh_seconds": None if 갱신분 is None else 갱신분 * 60,
             "bump": 범프알림,
             "review": 자동회고,
             "pause_staff": 직원자동중지,
@@ -297,9 +321,9 @@ class Commands:
         normalized = unicodedata.normalize("NFKC", text.replace("ㆍ", "")).casefold()
         return "".join(c for c in normalized if c.isalnum())
 
-    def _source_matches(self, i, query):
+    def _source_matches(self, user, query, *, direct=False):
         guild = self.guild
-        if not guild or i.guild_id != self.gid or guild.id != self.gid:
+        if not guild or guild.id != self.gid:
             return []
         raw = query.strip().strip("<>").strip()
         link = re.fullmatch(
@@ -323,11 +347,13 @@ class Commands:
                 ch = ch.parent
             if (
                 isinstance(ch, (discord.TextChannel, discord.ForumChannel))
-                and ch.permissions_for(i.user).view_channel
+                and ch.permissions_for(user).view_channel
             ):
                 return [ch]
             return []
 
+        if direct:
+            raise Notice("채널 ID는 15~20자리 숫자로 입력하거나 채널 링크를 붙여 넣어 주세요.")
         key = self._source_key(raw)
         ranked = []
         for ch in guild.channels:
@@ -355,7 +381,7 @@ class Commands:
                 rank = 3
             else:
                 continue
-            if ch.permissions_for(i.user).view_channel:
+            if ch.permissions_for(user).view_channel:
                 ranked.append(((rank, not forum, ch.position, ch.id), ch))
         # 전체 서버에서 먼저 검색하고 자동완성 표시 수만 제한한다.
         return [ch for _, ch in sorted(ranked, key=lambda item: item[0])]
@@ -364,7 +390,7 @@ class Commands:
         if not self.is_admin(i):
             return []
         choices = []
-        for ch in self._source_matches(i, current)[:25]:
+        for ch in self._source_matches(i.user, current)[:25]:
             kind = "포럼" if isinstance(ch, discord.ForumChannel) else "채팅"
             group = ch.category.name if ch.category else "카테고리 없음"
             label = f"[{kind}] {ch.name[:56]} · {group[:20]} · {str(ch.id)[-6:]}"
@@ -372,33 +398,43 @@ class Commands:
         return choices
 
     @ac.describe(
-        채널="포럼·채팅 이름 검색 또는 채널 ID·링크 입력 · 포럼만 보려면 ‘포럼’ 입력",
-        최신한건="포럼은 기본 여러 게시글의 첫 글. 켜면 최신 한 게시글만 수집",
+        검색어="포럼·채팅 이름 검색 또는 채널 ID·링크 입력 · 포럼만 보려면 ‘포럼’ 입력",
+        범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
+        최신한건="포럼과 유저사례·유저소통·기타는 여러 건이 기본이에요. 켜면 최신 한 건만 읽어요",
     )
     async def source(
         self,
         i: discord.Interaction,
-        채널: str,
-        유형: Literal[
-            "규정",
-            "FAQ",
-            "공지",
-            "세계관",
-            "심사",
-            "사례",
-            "회의",
-            "이벤트",
-            "유저이벤트",
-            "역극",
-            "신청서",
-            "제외",
-        ],
-        범위: Literal["공개", "관리실"] = "관리실",
+        검색어: str,
+        유형: SourceKind,
+        범위: Literal["자동", "공개", "관리실"] = "자동",
         최신한건: bool | None = None,
     ):
         await self.begin(i, shared=True)
+        info = await self._save_source(i.user, 검색어, 유형, 범위, 최신한건)
+        await reply(i, info + "\n" + ui.settings(self, "자료"))
+
+    @ac.describe(
+        채널id="상위 포럼이나 채팅 채널의 숫자 ID 또는 채널 링크를 붙여 넣으세요",
+        범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
+        최신한건="포럼과 유저사례·유저소통·기타는 기본 여러 건, 나머지 채팅은 최신 한 건",
+    )
+    async def source_id(
+        self,
+        i: discord.Interaction,
+        채널id: str,
+        유형: SourceKind,
+        범위: Literal["자동", "공개", "관리실"] = "자동",
+        최신한건: bool | None = None,
+    ):
+        await self.begin(i)
+        await reply(i, await self._save_source(i.user, 채널id, 유형, 범위, 최신한건, direct=True))
+
+    async def _save_source(self, user, 채널, 유형, 범위, 최신한건, *, direct=False):
+        if 유형 not in get_args(SourceKind) or 범위 not in ("자동", "공개", "관리실"):
+            raise Notice("자료 유형과 공개 범위를 확인해 주세요.")
         if isinstance(채널, str):
-            matches = self._source_matches(i, 채널)
+            matches = self._source_matches(user, 채널, direct=direct)
             if not matches or not 채널.strip().lstrip("#").strip():
                 raise Notice(
                     "이 서버에서 채널을 찾지 못했어요. 상위 포럼이나 채팅 채널의 링크 또는 ID를 붙여 넣어 주세요."
@@ -422,34 +458,45 @@ class Commands:
         d = dict(self.cfg.get("sources", {}))
         key = str(채널.id)
         if 최신한건 is None:
-            최신한건 = not isinstance(채널, discord.ForumChannel)
+            최신한건 = 유형 not in community.KINDS and not isinstance(채널, discord.ForumChannel)
         if (
             유형 != "제외"
-            and isinstance(채널, discord.ForumChannel)
+            and (isinstance(채널, discord.ForumChannel) or 유형 in community.KINDS)
             and (
                 채널.nsfw is True
                 or self.cfg.get("discovery_channels", {}).get(key) == "제외"
             )
         ):
             raise Notice(
-                "수위 포럼이나 검색 제외 포럼은 수집하지 않아요. /자동화 검색의 제외 설정을 확인하세요."
+                "수위 채널이나 검색 제외 채널은 수집하지 않아요. /자동화 검색의 제외 설정을 확인하세요."
             )
+        if 범위 == "자동":
+            private = (
+                d.get(key, {}).get("scope") == "admin"
+                or 유형 in ("사례", "회의")
+                or 채널.category_id == MANAGEMENT_CATEGORY
+            )
+            범위 = "관리실" if private else "공개"
         scope = "public" if 범위 == "공개" else "admin"
         if 유형 == "제외":
             d.pop(key, None)
         else:
             if not self.kb.allowed(채널, scope):
-                raise Notice(
-                    "이 채널은 관리실·로그 또는 티켓 범위예요. 별도 규정이나 FAQ 채널을 고르세요."
-                    if 채널.id in (self.staff, self.cfg.get("logs"))
-                    or (
-                        self.cfg.get("category")
-                        and 채널.category_id == self.cfg.get("category")
-                    )
-                    else "봇의 채널 보기·기록 보기 권한을 확인하세요. 비공개 채널은 범위를 관리실로 지정하세요."
-                )
+                if 채널.id in (self.staff, self.cfg.get("logs")) or 채널.category_id in (
+                    1480156101122199754, 1366194804802715728, self.cfg.get("category") or -1
+                ):
+                    raise Notice("관리실·로그·티켓·삭제 대기 채널은 운영 자료로 등록할 수 없어요.")
+                if 채널.category_id == MANAGEMENT_CATEGORY and scope != "admin":
+                    raise Notice("관리 카테고리의 자료는 범위를 관리실로 지정해 주세요.")
+                perms = 채널.permissions_for(채널.guild.me)
+                missing = [name for name, ok in (
+                    ("채널 보기", perms.view_channel), ("메시지 기록 보기", perms.read_message_history)
+                ) if not ok]
+                if missing:
+                    raise Notice(f"<#{채널.id}>에서 봇에 {' · '.join(missing)} 권한이 필요해요.")
+                raise Notice("현재 서버의 채팅 채널이나 포럼을 선택해 주세요.")
             if 유형 in ("사례", "회의") and scope == "public":
-                raise Notice("사례와 회의는 관리실 범위로만 등록하세요.")
+                raise Notice("사례와 회의는 관리실 전용이에요. 회원에게 공개된 기록은 유저사례를 선택해 주세요.")
             d[key] = {"scope": scope, "label": 유형, "latest": 최신한건}
         removed = set(self.cfg.get("source_removed", []))
         if 유형 == "제외":
@@ -457,29 +504,36 @@ class Commands:
         else:
             removed.discard(채널.id)
         await self.configure(
-            i.user.id, {"sources": d, "source_removed": sorted(removed)}
+            user.id, {"sources": d, "source_removed": sorted(removed)}
         )
-        if 유형 == "제외":
-            await self.pool.execute(
-                "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2",
-                self.gid,
-                채널.id,
-            )
-        else:
-            self.kb.forums.archives.pop(채널.id, None)
+        self.kb.forums.drop(채널.id)
+        self.kb.checked.pop(채널.id, None)
+        self.pending_sources.discard(채널.id)
+        if 유형 != "제외":
             count = await self.kb.refresh(채널.id)
         self.kb.invalidate()
+        if 유형 != "제외" and key not in self.cfg.get("sources", {}):
+            return "등록 중 채널이 삭제돼 자료 목록에서 정리했어요."
         info = (
             "검색에서 제외했어요."
             if 유형 == "제외"
             else f"이번에 등록한 자료 {count}건"
             + (" · 포스트 첫 글 기준" if isinstance(채널, discord.ForumChannel) else "")
         )
-        await reply(i, info + "\n" + ui.settings(self, "자료"))
+        if 유형 == "제외":
+            return info
+        display = "관리실 전용" if scope == "admin" else "원본 채널 열람자"
+        return f"<#{채널.id}> · {유형} · {display} · {info}"
 
-    async def sync(self, i: discord.Interaction):
+    @ac.describe(주기="예시 30초, 2시간 30분, 7일 · 숫자만 입력하면 분 · 0은 수동 · 비우면 즉시 갱신")
+    async def sync(self, i: discord.Interaction, 주기: str | None = None):
         await self.begin(i, shared=True)
+        if 주기 is not None:
+            span = interval.parse(주기)
+            await self.configure(i.user.id, {"refresh_seconds": span, "refresh": span // 60})
+            return await reply(i, f"자료 갱신을 **{interval.display(self.cfg)}**으로 설정했어요. 지금 갱신하려면 주기를 비우고 `/운영 갱신`을 실행해 주세요.")
         n = await self.kb.refresh()
+        self.interval_changed.set()
         await reply(
             i, f"활성 문서 {n}건 · 편집 전 문서와 제외한 채널은 검색에서 빠져요."
         )
@@ -504,7 +558,7 @@ class Commands:
     ):
         from .chat_summary import summarize
 
-        await self.begin(i, "server")
+        await self.begin(i, "server", shared=False)
         report = await summarize(self, i, 채널, 시작, 종료, 최근개수, 초점, 봇포함)
         await ui.paginate(i, list(pages(report)))
 
@@ -640,7 +694,7 @@ class Commands:
         전체: bool = False,
     ):
         kind = "ticket" if 대상 == "티켓" else "meeting"
-        await self.begin(i, kind)
+        await self.begin(i, kind, shared=kind != "ticket")
         if 번호:
             j = actions.unpack(
                 await self.pool.fetchrow(
@@ -673,7 +727,7 @@ class Commands:
         )
 
     async def history(self, i: discord.Interaction, 번호: ID | None = None):
-        await self.begin(i)
+        await self.begin(i, shared=False)
         rows = await self.pool.fetch(
             "SELECT * FROM academy_events.audit WHERE guild=$1 AND ($2::bigint IS NULL OR job=$2) ORDER BY created DESC LIMIT 300",
             self.gid,

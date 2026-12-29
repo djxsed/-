@@ -11,7 +11,8 @@ from dataclasses import asdict
 
 import discord
 from ai import Notice
-from service import NO_PINGS
+from service import NO_PINGS, PublishedAnswer
+from .visibility import sensitive_options
 from roleplay.event_store import dump
 from roleplay.play import Actor, Scene
 from roleplay import recruitment
@@ -20,7 +21,7 @@ from .commands import Commands
 from .models import Router
 from .knowledge import Knowledge
 from .tickets import Tickets
-from . import actions
+from . import actions, community, interval
 
 log = logging.getLogger("academy")
 BUMP = 1360220346942226465
@@ -43,7 +44,8 @@ class Operations(Commands):
         self.tickets = Tickets(self)
         self.hits = Counter()
         self.warnings = {}
-        self.next_sync = 0
+        self.interval_changed = asyncio.Event()
+        self.interval_worker = None
         self.install()
         from .center import Center
 
@@ -90,9 +92,9 @@ class Operations(Commands):
                 "운영 DB가 잠겨 있어요. DATABASE_URL과 시작 로그를 확인하세요."
             )
 
-    async def begin(self, i, scope=None, *, shared=False):
+    async def begin(self, i, scope=None, *, shared=True):
         self.guard(i, scope)
-        await i.response.defer(ephemeral=not shared, thinking=True)
+        await i.response.defer(ephemeral=not shared or sensitive_options(i), thinking=True)
 
     async def open(self):
         if self.bot.events.db:
@@ -117,6 +119,7 @@ class Operations(Commands):
             t
             for t in [
                 self.worker,
+                self.interval_worker,
                 *self.center.tasks,
                 *self.tickets.work.values(),
                 *self.source_batches.values(),
@@ -157,6 +160,7 @@ class Operations(Commands):
             return
         if patch.get("category") in (MANAGEMENT_CATEGORY, 1480156101122199754):
             raise Notice("관리 카테고리와 티켓 전용 카테고리를 구분하세요.")
+        previous_sources = self.cfg.get("sources", {})
         async with self.config_lock:
             async with self.db.tx() as c:
                 raw = await c.fetchval(
@@ -164,10 +168,19 @@ class Operations(Commands):
                     self.gid,
                 )
                 current = json.loads(raw)
-                if any(self.cfg.get(k) != current.get(k) for k in patch):
+                if (("sources" in patch and previous_sources != current.get("sources", {}))
+                        or any(self.cfg.get(k) != current.get(k) for k in patch)):
                     self.cfg = current
                     raise Notice("다른 관리자가 설정을 바꿨어요. 최신 값을 확인하세요.")
                 result = {**current, **patch}
+                if "sources" in patch:
+                    # 등록 해제와 문서 비활성화를 같은 트랜잭션에서 처리한다.
+                    removed = set(current.get("sources", {})) - set(result["sources"])
+                    for cid in removed:
+                        await c.execute(
+                            "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current",
+                            self.gid, int(cid),
+                        )
                 await c.execute(
                     "UPDATE academy_events.ops SET config=$2,bump_due=CASE WHEN $3 THEN $4 ELSE bump_due END WHERE guild=$1",
                     self.gid,
@@ -185,8 +198,8 @@ class Operations(Commands):
             if "category" in patch and patch["category"]:
                 await self.baseline()
             self.kb.invalidate()
-            if "refresh" in patch:
-                self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
+            if "refresh" in patch or "refresh_seconds" in patch:
+                self.interval_changed.set()
 
     async def application(self, tid, status, applicant=None):
         if self.pool:
@@ -238,6 +251,7 @@ class Operations(Commands):
                         raise Notice(
                             "사건·외부 문의방에서는 증거 사진을 AI에 보내지 않아요. 메시지에 첨부하면 운영진이 확인할게요."
                         )
+                # 티켓도 질문을 받은 채널 안에서만 공유한다.
                 text = await self.bot.service.ask(
                     i,
                     question,
@@ -267,11 +281,54 @@ class Operations(Commands):
         except Exception as exc:
             await self.warn(f"{f} · {type(exc).__name__} · 채널 및 DB 권한 확인")
             text = "처리 결과를 확인할 수 없어요. 운영진에게 알렸어요."
+        if isinstance(text, PublishedAnswer) and hasattr(i, "delete_original_response"):
+            # 채널에 답변을 한 번만 게시한다. 내용 검사에 쓴 개인 대기 표시는 남기지 않는다.
+            try:
+                await i.delete_original_response()
+                return
+            except discord.NotFound:
+                return
+            except (discord.HTTPException, OSError):
+                pass
         await i.edit_original_response(
             content=text, view=None, allowed_mentions=NO_PINGS
         )
 
     async def message(self, m):
+        if (
+            m.channel.id == self.staff
+            and m.guild and m.guild.id == self.gid
+            and not m.author.bot and not m.webhook_id
+            and m.content.startswith("!자료등록")
+            and m.content.split(maxsplit=1)[0] == "!자료등록"
+            and isinstance(m.author, discord.Member)
+            and m.author.guild_permissions.administrator
+        ):
+            # Discord에 이전 명령이 남아 있어도 지정 관리실의 관리자만 직접 등록할 수 있다.
+            try:
+                self.staff_channel()
+                if not self.pool:
+                    raise Notice("운영 DB에 연결되지 않았어요. 시작 로그를 확인해 주세요.")
+                parts = m.content.split()
+                scope = parts.pop() if parts[-1] in ("자동", "공개", "관리실") else "자동"
+                if len(parts) < 3:
+                    raise Notice(
+                        "사용법 · `!자료등록 채널ID 유형` 또는 `!자료등록 채널ID 유형 관리실`\n"
+                        "채널ID 자리에 채널 링크도 가능해요. 유형 예시 · 유저사례, 유저소통, 기타, 이벤트, 유저이벤트, 역극, 공지, 신청서"
+                    )
+                label = "".join(parts[2:])
+                if label == "제외":
+                    raise Notice("자료 제외는 /운영 자료에서 처리해 주세요.")
+                text = await self._save_source(
+                    m.author, parts[1], label, scope, None, direct=True
+                )
+            except Notice as exc:
+                text = str(exc)
+            except Exception as exc:
+                log.warning("자료 등록 처리 확인 필요 · %s", type(exc).__name__)
+                text = "자료 등록 상태를 확인하지 못했어요. 시작 로그와 운영 자료 목록을 확인해 주세요."
+            await m.channel.send(text, allowed_mentions=NO_PINGS)
+            return True
         if not self.pool:
             return False
         self.kb.discovery.observe(m)
@@ -281,6 +338,10 @@ class Operations(Commands):
         if await self.tickets.accept(m):
             return True
         if m.author.bot or m.webhook_id:
+            if m.author.bot and not m.webhook_id and self.cfg.get("sources", {}).get(
+                str(m.channel.id), {}
+            ).get("label") == "유저사례":
+                await self.changed(m.channel.id, new=True)
             return False
         if (
             m.channel.id != self.staff
@@ -294,14 +355,25 @@ class Operations(Commands):
             await self.application(m.id, "pending", m.author.id)
             await self.center.mod.application(m)
         if isinstance(m.channel, discord.Thread) and m.channel.id == m.id:
-            await self.changed(m.channel.parent_id)
+            await self.changed(m.channel.parent_id, new=True)
         else:
-            await self.changed(m.channel.id)
+            await self.changed(m.channel.id, new=True)
         return False
 
-    async def changed(self, cid):
+    async def changed(self, cid, *, new=False, mids=None):
         if self.pool and str(cid) in self.cfg.get("sources", {}):
             self.kb.checked.pop(cid, None)
+            cfg = self.cfg["sources"][str(cid)]
+            # 메시지마다 예약하지 않는다. 수정·삭제된 내용은 주기와 무관하게 즉시 제외한다.
+            if new or mids or isinstance(self.guild.get_channel(cid), discord.ForumChannel):
+                if mids:
+                    await self.pool.execute(
+                        "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current AND mid=ANY($3::bigint[])",
+                        self.gid, cid, list(mids),
+                    )
+                    self.kb.invalidate()
+                self.pending_sources.add(cid)
+                return
             if cid in self.pending_sources:
                 return
             await self.pool.execute(
@@ -316,12 +388,19 @@ class Operations(Commands):
                 self.source_batches[cid] = asyncio.create_task(self.refresh_batch(cid))
             await asyncio.shield(self.source_batches[cid])
 
-    async def refresh_batch(self, cid):
+    async def refresh_batch(self, cid, delay=0.8):
         try:
             while cid in self.pending_sources:
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(delay)
+                if cid not in self.pending_sources:
+                    break
                 self.pending_sources.discard(cid)
-                await self.kb.refresh(cid)
+                try:
+                    await self.kb.refresh(cid)
+                except Exception as exc:
+                    if delay < 1:
+                        raise
+                    log.warning("운영 자료 갱신 보류 · %s · %s", cid, type(exc).__name__)
         finally:
             self.source_batches.pop(cid, None)
 
@@ -511,7 +590,8 @@ class Operations(Commands):
             )
             self.kb.invalidate()
             await self.kb.refresh()
-            self.next_sync = time.monotonic() + self.cfg.get("refresh", 0) * 60
+        if self.interval_worker is None or self.interval_worker.done():
+            self.interval_worker = asyncio.create_task(interval.run(self))
 
         if self.cfg.get("category") and not self.cfg.get("ticket_bootstrapped"):
             # 신규 설치 시 과거 메시지 재응답 금지. 기존 추적 중인 티켓은 미처리분만 복구한다.
@@ -542,14 +622,6 @@ class Operations(Commands):
                     self.center.tick()
                     await self.bump()
                     await self.auto_review()
-                    mins = self.cfg.get("refresh")
-                    if (
-                        mins
-                        and time.monotonic() >= self.next_sync
-                        and not self.bot.traffic.paused()
-                    ):
-                        self.next_sync = time.monotonic() + mins * 60
-                        await self.kb.refresh(scheduled=True)
                     stale = await self.pool.fetch(
                         """UPDATE academy_events.jobs SET state='uncertain',rev=rev+1
                         WHERE guild=$1 AND state='running' AND updated<now()-interval '10 minutes' RETURNING *""",

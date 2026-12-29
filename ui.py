@@ -1,6 +1,7 @@
 """개인 응답 페이지와 관리실 설정 요약."""
 
 import discord
+from . import interval
 from service import NO_PINGS
 from ai import Notice
 from roleplay.event_ai import clip
@@ -70,7 +71,7 @@ def reader_text(o):
 
 
 GUIDE = """## 처음 사용하는 관리자
-**1　티켓**　/자동화 패널에서 문의 버튼을 게시해요. 카테고리를 바꿀 때는 아래에서 지정하고 ‘티켓 점검’을 눌러 주세요. /운영 자료에서 모두 읽을 수 있는 규정과 FAQ를 연결하면 근거가 있는 질문에 바로 답해요.
+**1　티켓**　/자동화 패널에서 문의 버튼을 게시해요. 카테고리를 바꿀 때는 아래에서 지정하고 ‘티켓 점검’을 눌러 주세요. /운영 자료에서 인증 역할 전용 규정과 FAQ도 연결하면 근거가 있는 질문에 바로 답해요.
 **2　제안**　공지 채널을 정한 뒤 /서버정보 제안 → 배경설명에 이번 주제를 적으세요. 제안 번호를 누르면 관리실에 검토판이 생겨요.
 **3　검토**　내용 수정은 문안, 조치·대상 설정은 실제 작업과 대상을 바꿔요. 결과와 전송할 문구를 함께 확인한 뒤 수락하세요.
 **4　진행 확인**　/운영 처리목록에서 티켓 또는 회의를 고르세요. 처리된 변경은 전체를 켜고 번호로 다시 열면 복구 가능한 작업을 취소할 수 있어요.
@@ -96,13 +97,13 @@ def settings(o, tab="기본"):
         )
     if tab == "자료":
         rows = [
-            f"<#{k}> · {v['label']} · {'관리 전용' if v['scope'] == 'admin' else '공개'} · {'최신 1건' if v['latest'] else '여러 건'}"
+            f"<#{k}> · {v['label']} · {'관리 전용' if v['scope'] == 'admin' else '원본 열람자'} · {'최신 1건' if v['latest'] else '여러 건'}"
             for k, v in cfg.get("sources", {}).items()
         ]
         return clip(
-            "## 검색 자료\n포럼은 포스트 첫 글 기준이에요. 이벤트와 유저이벤트는 각각 등록하세요.\n"
+            "## 검색 자료\n자동·공개는 원본 열람자만, 관리실은 운영진만 참고해요. 포럼은 첫 글 기준이에요. 유저사례는 통과방·관캐·공개 처벌 사례, 유저소통은 잡담·타주제, 기타는 파트너·이미지에 사용해요. 사례는 관리실 전용이에요.\n"
             + "\n".join(rows or ["등록된 채널 없음"])
-            + "\n/운영 자료 · 갱신 · 분석",
+            + f"\n갱신 간격 · {interval.display(cfg)} · /운영 갱신 주기",
             1800,
         )
     if tab == "권한":
@@ -118,7 +119,7 @@ def settings(o, tab="기본"):
     return (
         f"## 운영 설정 · 관리자 공유\n관리실 <#{o.staff}>　로그 {ch('logs', o.staff)}\n"
         f"티켓 카테고리 · {ch('category')}　공지 · {ch('announce')}\n"
-        f"자료 갱신 · {cfg.get('refresh', 0) or '수동'}{('분' if cfg.get('refresh') else '')}　범프 알림 · {'켜짐' if cfg.get('bump') else '꺼짐'}\n"
+        f"자료 갱신 · {interval.display(cfg)}　범프 알림 · {'켜짐' if cfg.get('bump') else '꺼짐'}\n"
         f"관리자 발언 시 티켓 중지 · {'켬' if cfg.get('pause_staff') else '끔'}\n"
         f"자료 정리 · {reader_text(o)}\n"
         "아래에서 채널을 고르면 바로 저장돼요. 다른 값은 /운영 설정에서 변경하세요.\n"

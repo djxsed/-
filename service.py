@@ -668,9 +668,11 @@ class Service:
             )
             # 모델 출력의 링크는 기존처럼 무효화하고 검증된 Discord 원문만 별도로 붙인다.
             if audience.member_refs:
-                result += "\n-# 회원 자료 참고 · " + " ".join(
-                    f"<{url}>" for url in audience.member_refs
-                )
+                for idx, url in enumerate(audience.member_refs):
+                    suffix = ("\n-# 회원 자료 참고 · " if not idx else " ") + f"<{url}>"
+                    if len((result + suffix).encode("utf-16-le")) > 3800:
+                        break
+                    result += suffix
             if not publish:
                 return result
             if private_input or sensitive(answer):

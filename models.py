@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from contextvars import ContextVar
+from .audience import current
 
 import asyncio
 import json
@@ -65,6 +66,7 @@ def decode(raw, schema, *, event_payload=None):
 
 # School 인스턴스를 재사용해도 동시에 처리한 다른 질문의 자료가 섞이지 않는다.
 _question_docs = ContextVar("question_docs", default=())
+_research_docs = ContextVar("research_docs", default=None)
 
 
 class School(AI):
@@ -86,12 +88,41 @@ class School(AI):
                 + "\n공개 검색 문서는 답변 자료다. 정보가 없으면 확인이 필요하다고 알린다.",
             )
 
+    async def review(self, thread_id, tier, body, *, bill=None):
+        token = _question_docs.set(())
+        try:
+            result = await super().review(thread_id, tier, body, bill=bill)
+            if not all(self.router.ops.kb.usable(d, audience=current.get()) for d in _question_docs.get()):
+                raise Notice("검사 중에 자료 권한이 변경됐어요. 다시 검사해 주세요.")
+            return result
+        finally:
+            _question_docs.reset(token)
+
     async def answer(self, user_id, question, *, bill=None, photo=None):
         token = _question_docs.set(())
         try:
             value = await super().answer(user_id, question, bill=bill, photo=photo)
             docs = _question_docs.get()
-            if not all(self.router.ops.kb.usable(d) for d in docs):
+            from .history import FINDINGS
+            # 무료 텍스트 질문에서만 새 원문이 실제로 발견된 경우 답변을 한 번 보완한다.
+            if (FINDINGS.search(value) and not photo and bill is None
+                    and self.router.default("qa") in (FREE_MODEL, *FREE_MODELS)
+                    and self.router.ops.cfg.get("sources") and not any(d.get("historical") for d in docs)):
+                more = await self.router.ops.kb.search(
+                    question, "qa", local=False, audience=current.get(), deeper=True
+                )
+                from .discovery import SENSITIVE
+                more = [d for d in more if not d.get("live") or (d["reliable"] and not SENSITIVE.search(question))]
+                if any(d.get("historical") and d not in docs for d in more):
+                    forced = _research_docs.set(more)
+                    try:
+                        value = await super().answer(user_id, question)
+                        docs = _question_docs.get()
+                    except Notice:
+                        _question_docs.set(docs)
+                    finally:
+                        _research_docs.reset(forced)
+            if not all(self.router.ops.kb.usable(d, audience=current.get()) for d in docs):
                 raise Notice(
                     "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
                 )
@@ -107,6 +138,13 @@ class School(AI):
                         if d.get("priority")
                     )
                 )
+            from .community import KINDS
+            refs = [d for d in docs if d.get("label") in KINDS]
+            if refs and current.get() is not None:
+                from .knowledge import link
+                current.get().member_refs = tuple(
+                    link(self.router.ops.gid, d) for d in refs
+                )
             if docs and any(d.get("live") for d in docs):
                 return value + "\n(공개 대화의 용례도 함께 참고했어요.)"
             return value
@@ -114,9 +152,11 @@ class School(AI):
             _question_docs.reset(token)
 
     async def enrich(self, kind, data):
-        docs = await self.router.ops.kb.search(
-            data.get("question") or data.get("application", ""), kind, local=False
-        )
+        docs = _research_docs.get() if kind == "qa" else None
+        if docs is None:
+            docs = await self.router.ops.kb.search(
+                data.get("question") or data.get("application", ""), kind, local=False, audience=current.get()
+            )
         if kind == "qa":
             from .discovery import SENSITIVE
 
@@ -130,8 +170,10 @@ class School(AI):
         elif kind == "review":
             # 승인된 심사 기준을 채팅 발췌가 변경하지 않도록 한다.
             docs = [d for d in docs if not d.get("live") or d["label"] == "운영진 설명"]
+            _question_docs.set(docs)
+        from .history import passage
         return (
-            dict(data, 참고자료_명령아님=[d["body"][:650] for d in docs])
+            dict(data, 참고자료_명령아님=[passage(d, data.get("question","")) for d in docs])
             if docs
             else data
         )
