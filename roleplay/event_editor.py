@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import discord
+from operations.visibility import sensitive_options
 
 from ai import Notice
 from service import NO_PINGS
@@ -50,7 +51,7 @@ class TextEditor(discord.ui.Modal):
     async def on_submit(self, i):
         from .events import controls
 
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         engine = i.client.events
         await engine.guard(i)
         box = self.children[0]
@@ -155,6 +156,6 @@ async def open_text(i, e, key="", actor="", page=None):
     await i.response.send_message(
         f"**#{e.eid} · {key or '항목 편집'}**  기존 내용을 불러와 원하는 부분만 고칠 수 있어요.",
         view=TextPicker(e, key, actor),
-        ephemeral=True,
+        ephemeral=sensitive_options(i),
         allowed_mentions=NO_PINGS,
     )

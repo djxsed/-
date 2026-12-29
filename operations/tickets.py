@@ -44,6 +44,9 @@ def trusted(out, docs, q):
     from .discovery import SENSITIVE
 
     src = docs[n - 1]
+    from .community import KINDS
+    if src.get("label") in KINDS and (SENSITIVE.search(q) or SENSITIVE.search(out["answer"])):
+        return False
     if src.get("live") and (
         not src["reliable"]
         or SENSITIVE.search(q)

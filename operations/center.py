@@ -13,7 +13,8 @@ from ai import Notice
 from roleplay.event_ai import clip
 from service import NO_PINGS
 from .daily import Daily
-from .moderation import Moderation, RULES, LABEL
+from .moderation import Moderation, LABEL
+from .policy import BOOK, RULES, choices, title, points
 from .publishing import Plans, endpoint, post, TASKS, PROMPTS
 from .support import Support
 from . import appearance as look
@@ -88,7 +89,7 @@ class Button(
                 raise Notice("서버와 운영 DB 연결을 확인해 주세요.")
             a = self.action
             if a != "edit":
-                await i.response.defer(ephemeral=True, thinking=True)
+                await i.response.defer(ephemeral=self.kind != "plan", thinking=True)
             if self.kind == "panel":
                 text = await h.support.open(i, a)
             elif self.kind == "ticket":
@@ -119,10 +120,15 @@ class Center(Daily):
         super().__init__(o)
         self.tasks = set()
         self.deleted = set()
+        from .quarantine import Quarantine
+
+        self.bin = Quarantine(o)
         self.mod = Moderation(self)
         self.support = Support(self)
         self.plans = Plans(self)
         self.worker = None
+        self.check_due = 0
+        self.maintenance_task = None
         g = ac.Group(
             name="자동화",
             description="티켓, 일일 운영, 공지와 경고 설정",
@@ -155,6 +161,11 @@ class Center(Daily):
                 "현재 프로세스의 Discord 요청 종류와 429 횟수를 확인해요",
                 self.traffic,
             ),
+            (
+                "채널정리",
+                "삭제 대기 목록 · 관리자 카테고리 이동 · 삭제 취소와 복구",
+                self.channels,
+            ),
             ("규칙", "규칙별 주의·즉시 경고·해제와 추가 판정 기준", self.rule),
             ("패널", "문의 패널과 배너 사진을 미리 보거나 게시해요", self.panel),
             ("디자인", "버튼 이름·이모지·색과 테마를 미리 보고 저장해요", self.design),
@@ -186,7 +197,7 @@ class Center(Daily):
         )(self.appeal)
         o.bot.tree.command(
             name="도움말",
-            description="처음 이용하기·사진 질문·문의·역극 방법을 나만 보는 안내에서 찾아요",
+            description="처음 이용하기·사진 질문·문의·역극 방법을 채널에서 함께 봐요",
             guild=o.bot.server,
         )(self.help)
         o.bot.add_dynamic_items(Button)
@@ -204,8 +215,55 @@ class Center(Daily):
         page = next((n for n, (name, _) in enumerate(PUBLIC) if name == 주제), 0)
         view = Pages(self.o, i.user, page=page)
         await i.response.send_message(
-            embed=view.embed(), view=view, ephemeral=True, allowed_mentions=NO_PINGS
+            embed=view.embed(), view=view, ephemeral=False, allowed_mentions=NO_PINGS
         )
+
+    @ac.describe(
+        보관일="새로 이동하는 채널의 삭제 유예 일수 · 기본 7일",
+        확인="삭제 대기 시 대상 채널의 이름을 한 번 더 입력",
+    )
+    async def channels(
+        self,
+        i: discord.Interaction,
+        처리: Literal["목록", "삭제대기", "복구"] = "목록",
+        채널: discord.TextChannel
+        | discord.ForumChannel
+        | discord.VoiceChannel
+        | discord.StageChannel
+        | None = None,
+        확인: str | None = None,
+        보관일: ac.Range[int, 1, 365] | None = None,
+    ):
+        o = self.o
+        await o.begin(i)
+        if 보관일 is not None:
+            await o.configure(i.user.id, {"trash_days": 보관일})
+        if 처리 == "목록":
+            rows = await o.pool.fetch(
+                "SELECT * FROM academy_events.channel_bin WHERE guild=$1 ORDER BY due LIMIT 20",
+                o.gid,
+            )
+            lines = [f"**삭제 대기 · 새 채널 {o.cfg.get('trash_days', 7)}일 보관**"]
+            for r in rows:
+                status = {
+                    "waiting": "삭제 예정",
+                    "held": "확인 필요",
+                    "moving": "이동 중",
+                    "deleting": "처리 확인",
+                }.get(r["state"], "보류")
+                lines.append(
+                    f"<#{r['channel']}> · {status} · <t:{int(r['due'].timestamp())}:f>"
+                )
+            return await answer(
+                i, "\n".join(lines) if rows else lines[0] + "\n대기 중인 채널이 없어요."
+            )
+        if not 채널:
+            raise Notice("대상 채널을 선택해 주세요.")
+        if 처리 == "복구":
+            return await answer(i, await self.bin.cancel(채널, i.user.id))
+        if 채널.name != 확인:
+            raise Notice("확인 칸에 대상 채널의 이름을 정확히 입력해 주세요.")
+        await answer(i, await self.bin.stage(채널, i.user.id))
 
     def spawn(self, coro):
         async def execute():
@@ -228,6 +286,17 @@ class Center(Daily):
         ]
 
     def tick(self):
+        # 긴 AI 작업이 진행 중이어도 만료된 소명과 삭제 대기를 점검한다.
+        if self.check_due <= time.monotonic() and (
+            not self.maintenance_task or self.maintenance_task.done()
+        ):
+            self.check_due = time.monotonic() + 300
+
+            async def housekeeping():
+                await self.mod.sweep()
+                await self.bin.sweep()
+
+            self.maintenance_task = self.spawn(housekeeping())
         if self.worker and not self.worker.done():
             return
 
@@ -381,17 +450,21 @@ class Center(Daily):
         )
 
     @ac.describe(
-        질문자동답변="지정 질문방의 일반 메시지에 답해요",
+        질문자동답변="기존 켜기/끄기 · 질의응답 모드를 지정하면 해당 모드 우선",
+        티켓="자동은 단순 문의 직접 응답, 허가는 관리실 검토, 끔은 AI 응답 중지",
+        질의응답="질문방 일반 채팅 처리 방식 · /질문은 별도로 유지",
         채팅사진="사진질문으로 시작한 채팅의 사진 한 장만 AI에 전달 · 기본 끔 · 사건 문의 제외",
         일반문의="패널의 일반 문의 열기 허용",
         사건문의="패널의 사건 문의 열기 허용",
         문의자동종료="본인이 해결 또는 종료 의사를 명확히 밝히면 일반 문의를 정리해요",
-        보관일="0은 삭제 안 함. 1 이상은 닫힌 일반 문의 채널을 해당 일수 후 자동 삭제",
+        보관일="0은 자동 정리 안 함. 1 이상은 닫힌 일반 문의를 해당 일수 후 삭제 대기로 이동",
     )
     async def contact(
         self,
         i: discord.Interaction,
         질문자동답변: bool | None = None,
+        티켓: Literal["자동", "허가", "끔"] | None = None,
+        질의응답: Literal["자동", "허가", "끔"] | None = None,
         채팅사진: bool | None = None,
         일반문의: bool | None = None,
         사건문의: bool | None = None,
@@ -402,6 +475,8 @@ class Center(Daily):
             i,
             page=1,
             질문자동답변=질문자동답변,
+            티켓=티켓,
+            질의응답=질의응답,
             채팅사진=채팅사진,
             일반문의=일반문의,
             사건문의=사건문의,
@@ -412,9 +487,10 @@ class Center(Daily):
     @ac.describe(
         시각="한국 시각 0~23시",
         채팅표본="일일 분석에 공개 채팅 일부 포함",
+        분쟁점검="매일 전날의 공개 대화 중 분쟁·위반 후보를 문맥과 함께 검토",
         이미지="공지·캠페인 기본 이미지 방식",
         사진번호="승인한 사진 ID. - 입력 시 기본 사진 해제",
-        소명시간="주의 후 이의를 기다릴 시간, 기본 24시간",
+        소명시간="주의 후 이의를 기다릴 시간, 기본 72시간",
         자동복구="허용 역할에 한해 최근 회수 또는 심사 통과 기록 검증 후 복구",
         복구담당봇="역할 회수 기록을 신뢰할 외부 역할 봇 한 명. 지정 시 기존 값 교체",
     )
@@ -423,6 +499,7 @@ class Center(Daily):
         i: discord.Interaction,
         시각: ac.Range[int, 0, 23] | None = None,
         채팅표본: bool | None = None,
+        분쟁점검: bool | None = None,
         이미지: Art | None = None,
         사진번호: str | None = None,
         소명시간: ac.Range[int, 1, 168] | None = None,
@@ -434,6 +511,7 @@ class Center(Daily):
             page=2,
             시각=시각,
             채팅표본=채팅표본,
+            분쟁점검=분쟁점검,
             이미지=이미지,
             사진번호=사진번호,
             소명시간=소명시간,
@@ -456,7 +534,10 @@ class Center(Daily):
         일일요약: bool | None = None,
         시각: ac.Range[int, 0, 23] | None = None,
         채팅표본: bool | None = None,
+        분쟁점검: bool | None = None,
         질문자동답변: bool | None = None,
+        티켓: Literal["자동", "허가", "끔"] | None = None,
+        질의응답: Literal["자동", "허가", "끔"] | None = None,
         자동복구: bool | None = None,
         복구담당봇: discord.Member | None = None,
         문의자동종료: bool | None = None,
@@ -492,7 +573,11 @@ class Center(Daily):
             daily=일일요약,
             hour=시각,
             sample=채팅표본,
-            qa_chat=질문자동답변,
+            disputes=분쟁점검,
+            qa_chat=질의응답 != "끔" if 질의응답 else 질문자동답변,
+            qa_approve=질의응답 == "허가" if 질의응답 else None,
+            ticket_chat=티켓 != "끔" if 티켓 else None,
+            ticket_approve=티켓 == "허가" if 티켓 else None,
             chat_photos=채팅사진,
             restore_roles=자동복구,
             restore_agents=[복구담당봇.id]
@@ -609,7 +694,7 @@ class Center(Daily):
         await answer(i, "\n".join(lines))
 
     @ac.describe(
-        알림시간="지정 시간 이상 대기한 건을 일일 요약에 표시해요. 기본 24시간, 0으로 알림 끄기"
+        알림시간="지정 시간 이상 대기한 건을 일일 요약에 표시해요. 기본 72시간, 0으로 알림 끄기"
     )
     async def backlog(
         self, i: discord.Interaction, 알림시간: ac.Range[int, 0, 720] | None = None
@@ -636,7 +721,7 @@ class Center(Daily):
             + f"\n서버 용어 검색 · 최근 대화로 해결 {d.counts['최근 기록']}회 · 캐시 재사용 {d.counts['재사용']}회",
         )
 
-    @ac.choices(항목=[ac.Choice(name=k, value=k) for k in RULES])
+    @ac.choices(항목=[ac.Choice(name=v, value=k) for k, v in choices()])
     @ac.describe(
         항목="변경할 규칙",
         방식="즉시는 소명 대기를 생략해요. 허가 모드라면 승인 필요",
@@ -667,8 +752,12 @@ class Center(Daily):
             i,
             "**경고 방식** · "
             + self.mod.mode()
+            + (f"\n**{title(항목)}** · {BOOK[항목][4]}" if 항목 in BOOK else "")
             + "\n"
-            + " · ".join(f"{k} {self.mod.policy(k)}" for k in RULES)
+            + "\n".join(
+                f"{label.rsplit(' · ', 1)[0]} · {self.mod.policy(k)}"
+                for k, label in choices()
+            )
             + "\n추가 감지어(쉼표 구분) · "
             + o.cfg.get("triggers", "")
             + "\n추가 기준 · "
@@ -682,7 +771,7 @@ class Center(Daily):
         안내="버튼 위 안내문",
         사진="버튼 위 배너 · 8MiB 이하 PNG, JPG, WebP",
         사진삭제="기존 배너를 제거해요",
-        미리보기="나만 보고 게시 또는 취소를 선택해요",
+        미리보기="관리 채널에서 함께 확인하고 작성자가 게시 또는 취소를 선택해요",
         새로게시="기존 버튼을 비활성화하고 새 메시지를 게시해요",
     )
     async def panel(
@@ -787,7 +876,7 @@ class Center(Daily):
         채널: discord.TextChannel,
         처리: Literal["열기", "닫기"],
     ):
-        await self.o.begin(i)
+        await self.o.begin(i, shared=False)
         await answer(i, await self.support.change(채널, i.user, 처리 == "열기"))
 
     @ac.describe(
@@ -878,18 +967,54 @@ class Center(Daily):
     @ac.describe(
         멤버="경고 내역을 조회할 사람",
         주의사유="입력하면 해당 멤버에게 주의 DM을 보내요. 조회만 하려면 비워 두세요",
+        횟수="직접 주의할 때의 예정 경고 수 또는 검토 중인 경고 수 조정",
+        검토번호="변동 규칙의 경고 수를 바꿀 검토 카드 번호",
     )
     async def warnings(
         self,
         i: discord.Interaction,
         멤버: discord.Member,
         주의사유: ac.Range[str, 1, 450] | None = None,
+        횟수: ac.Range[int, 1, 5] | None = None,
+        검토번호: ac.Range[int, 1, 9007199254740991] | None = None,
     ):
         o = self.o
-        await o.begin(i)
+        await o.begin(i, shared=False)
+        if 검토번호:
+            r = await self.fetch("case", 검토번호)
+            if (
+                not r
+                or r["uid"] != 멤버.id
+                or r["state"] not in ("review", "appeal")
+                or 주의사유
+            ):
+                raise Notice("해당 멤버의 검토·이의 대기 번호만 조정할 수 있어요.")
+            if not 횟수 or points(r["rule"], 횟수) != 횟수:
+                raise Notice("해당 규칙의 허용 범위 안에서 횟수를 지정해 주세요.")
+            updated = await o.pool.fetchrow(
+                """UPDATE academy_events.mod_cases SET weight=$4,remaining=$4,rev=rev+1
+                 WHERE guild=$1 AND id=$2 AND rev=$3 AND state IN ('review','appeal') RETURNING *""",
+                o.gid,
+                r["id"],
+                r["rev"],
+                횟수,
+            )
+            if not updated:
+                raise Notice("검토 내용이 달라졌어요. 최신 카드를 확인해 주세요.")
+            await o.audit(i.user.id, "검토 횟수 조정", {"번호": 검토번호, "경고": 횟수})
+            await self.mod.display(updated)
+        elif 횟수 and not 주의사유:
+            raise Notice("새 주의 사유 또는 검토번호가 필요해요.")
         if 주의사유:
             await self.mod.create(
-                멤버, "수동", 주의사유, "", f"manual:{i.id}", False, True
+                멤버,
+                "수동",
+                주의사유,
+                "",
+                f"manual:{i.id}",
+                False,
+                True,
+                weight=횟수 or 1,
             )
         async with o.db.tx() as c:
             score = await self.mod.account(c, 멤버.id)
@@ -902,7 +1027,8 @@ class Center(Daily):
             i,
             f"누적 경고 **{score}회**\n"
             + "\n".join(
-                f"#{r['id']} · {LABEL[r['state']]} · {r['reason'][:100]}" for r in rows
+                f"#{r['id']} · {title(r['rule'])} · {LABEL[r['state']]} · {r['remaining'] if r['state'] == 'applied' else r['weight']}회 · {r['reason'][:100]}"
+                for r in rows
             ),
         )
 
@@ -917,7 +1043,7 @@ class Center(Daily):
         번호: ac.Range[int, 1, None] | None = None,
     ):
         o = self.o
-        await o.begin(i)
+        await o.begin(i, shared=종류 != "경고")
         kind = "case" if 종류 == "경고" else "plan"
         if 번호:
             r = await self.fetch(kind, 번호)

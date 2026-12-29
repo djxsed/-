@@ -12,7 +12,7 @@ from roleplay.rates import MODELS, UNIT
 from roleplay.event_ai import clean, clip, pages
 from roleplay import recruitment
 from service import NO_PINGS
-from . import actions, records, knowledge, ui
+from . import actions, records, knowledge, ui, community
 from .models import FEATURES
 from .access import MANAGEMENT_CATEGORY
 
@@ -29,6 +29,9 @@ SourceKind = Literal[
     "세계관",
     "심사",
     "사례",
+    "유저사례",
+    "유저소통",
+    "기타",
     "회의",
     "이벤트",
     "유저이벤트",
@@ -82,8 +85,8 @@ class Commands:
                 self.test,
             ),
             ("사용량", "최근 7일 모델별 요청·오류·지연·토큰·추정 원가", self.metrics),
-            ("자료", "규정·FAQ·공지 등 수집 또는 제외 채널 지정", self.source),
-            ("갱신", "지정 채널에서 최신 운영진 문서 수집", self.sync),
+            ("자료", "규정·유저사례·유저소통·기타 등 채팅과 포럼 자료를 지정하거나 제외해요", self.source),
+            ("갱신", "등록한 자료를 다시 읽고 삭제된 채널을 확인해요", self.sync),
             ("분석", "서버 정보 질문과 운영 문제 분석", self.analysis),
             (
                 "채팅요약",
@@ -396,7 +399,7 @@ class Commands:
     @ac.describe(
         검색어="포럼·채팅 이름 검색 또는 채널 ID·링크 입력 · 포럼만 보려면 ‘포럼’ 입력",
         범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
-        최신한건="포럼은 기본 여러 게시글의 첫 글. 켜면 최신 한 게시글만 수집",
+        최신한건="포럼과 유저사례·유저소통·기타는 여러 건이 기본이에요. 켜면 최신 한 건만 읽어요",
     )
     async def source(
         self,
@@ -413,7 +416,7 @@ class Commands:
     @ac.describe(
         채널id="상위 포럼이나 채팅 채널의 숫자 ID 또는 채널 링크를 붙여 넣으세요",
         범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
-        최신한건="포럼은 기본 여러 게시글, 채팅은 기본 최신 한 건",
+        최신한건="포럼과 유저사례·유저소통·기타는 기본 여러 건, 나머지 채팅은 최신 한 건",
     )
     async def source_id(
         self,
@@ -454,17 +457,17 @@ class Commands:
         d = dict(self.cfg.get("sources", {}))
         key = str(채널.id)
         if 최신한건 is None:
-            최신한건 = not isinstance(채널, discord.ForumChannel)
+            최신한건 = 유형 not in community.KINDS and not isinstance(채널, discord.ForumChannel)
         if (
             유형 != "제외"
-            and isinstance(채널, discord.ForumChannel)
+            and (isinstance(채널, discord.ForumChannel) or 유형 in community.KINDS)
             and (
                 채널.nsfw is True
                 or self.cfg.get("discovery_channels", {}).get(key) == "제외"
             )
         ):
             raise Notice(
-                "수위 포럼이나 검색 제외 포럼은 수집하지 않아요. /자동화 검색의 제외 설정을 확인하세요."
+                "수위 채널이나 검색 제외 채널은 수집하지 않아요. /자동화 검색의 제외 설정을 확인하세요."
             )
         if 범위 == "자동":
             private = (
@@ -492,7 +495,7 @@ class Commands:
                     raise Notice(f"<#{채널.id}>에서 봇에 {' · '.join(missing)} 권한이 필요해요.")
                 raise Notice("현재 서버의 채팅 채널이나 포럼을 선택해 주세요.")
             if 유형 in ("사례", "회의") and scope == "public":
-                raise Notice("사례와 회의는 관리실 범위로만 등록하세요.")
+                raise Notice("사례와 회의는 관리실 전용이에요. 회원에게 공개된 기록은 유저사례를 선택해 주세요.")
             d[key] = {"scope": scope, "label": 유형, "latest": 최신한건}
         removed = set(self.cfg.get("source_removed", []))
         if 유형 == "제외":
@@ -502,16 +505,14 @@ class Commands:
         await self.configure(
             user.id, {"sources": d, "source_removed": sorted(removed)}
         )
-        if 유형 == "제외":
-            await self.pool.execute(
-                "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2",
-                self.gid,
-                채널.id,
-            )
-        else:
-            self.kb.forums.archives.pop(채널.id, None)
+        self.kb.forums.drop(채널.id)
+        self.kb.checked.pop(채널.id, None)
+        self.pending_sources.discard(채널.id)
+        if 유형 != "제외":
             count = await self.kb.refresh(채널.id)
         self.kb.invalidate()
+        if 유형 != "제외" and key not in self.cfg.get("sources", {}):
+            return "등록 중 채널이 삭제돼 자료 목록에서 정리했어요."
         info = (
             "검색에서 제외했어요."
             if 유형 == "제외"
@@ -550,7 +551,7 @@ class Commands:
     ):
         from .chat_summary import summarize
 
-        await self.begin(i, "server")
+        await self.begin(i, "server", shared=False)
         report = await summarize(self, i, 채널, 시작, 종료, 최근개수, 초점, 봇포함)
         await ui.paginate(i, list(pages(report)))
 
@@ -686,7 +687,7 @@ class Commands:
         전체: bool = False,
     ):
         kind = "ticket" if 대상 == "티켓" else "meeting"
-        await self.begin(i, kind)
+        await self.begin(i, kind, shared=kind != "ticket")
         if 번호:
             j = actions.unpack(
                 await self.pool.fetchrow(
@@ -719,7 +720,7 @@ class Commands:
         )
 
     async def history(self, i: discord.Interaction, 번호: ID | None = None):
-        await self.begin(i)
+        await self.begin(i, shared=False)
         rows = await self.pool.fetch(
             "SELECT * FROM academy_events.audit WHERE guild=$1 AND ($2::bigint IS NULL OR job=$2) ORDER BY created DESC LIMIT 300",
             self.gid,

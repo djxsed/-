@@ -71,6 +71,7 @@ class Audience:
     channel: object
     personal: bool = False
     private_reply: bool = False
+    member_refs: tuple[str, ...] = ()
 
 
 def readable(ch, audience=None, *, final=False):

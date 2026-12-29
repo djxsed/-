@@ -147,7 +147,7 @@ class AcademyBot(discord.Client):
         )(self.inspect_post)
         self.tree.command(
             name="질문",
-            description="서버와 봇에 대해 질문해요. 질의응답방에서만 공개돼요",
+            description="질문과 답변을 현재 채널에 공유해요. 개인 답변은 공개를 꺼 주세요",
             guild=self.server,
         )(self.ask)
         self.rp = rp
@@ -171,6 +171,13 @@ class AcademyBot(discord.Client):
             raise
         finally:
             self.traffic.logging_in = False
+
+    async def on_raw_thread_delete(self, payload):
+        # 캐시 밖의 보관 포스트는 on_thread_delete가 따로 오지 않는다.
+        if payload.guild_id != self.server.id or payload.thread is not None:
+            return
+        self.ops.kb.forums.forget(payload.thread_id, True)
+        await self.ops.changed(payload.parent_id, mids={payload.thread_id})
 
     async def on_thread_delete(self, thread):
         self.ops.kb.forums.forget(thread.id,True)
@@ -210,7 +217,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R21 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R21.5 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -313,8 +320,10 @@ class AcademyBot(discord.Client):
             await self.check_post_change(thread)
 
     async def on_guild_channel_delete(self, channel):
-        self.ops.kb.discovery.reset()
-        if channel.guild.id==self.server.id and getattr(channel,"category_id",None)==1480156101122199754:
+        if channel.guild.id != self.server.id:
+            return
+        await self.ops.kb.channel_deleted(channel.id)
+        if getattr(channel, "category_id", None) == 1480156101122199754:
             await self.ops.center.bin.forget(channel.id)
             if self.ops.pool:
                 await self.ops.center.support.removed(channel.id)
@@ -373,7 +382,11 @@ class AcademyBot(discord.Client):
             log.warning("오리진 승인 확인 실패 (%s)", exc.code)
 
     async def on_raw_message_edit(self, payload):
-        if payload.guild_id == self.server.id and "content" in payload.data:
+        extra = self.ops.cfg.get("sources", {}).get(str(payload.channel_id), {}).get("label")
+        if payload.guild_id == self.server.id and (
+            "content" in payload.data
+            or (extra in ("기타", "유저사례") and any(k in payload.data for k in ("attachments", "embeds")))
+        ):
             self.events.idle_reads.pop(payload.channel_id, None)
             self.ops.kb.discovery.discard({payload.message_id})
             if payload.message_id == payload.channel_id:
@@ -381,7 +394,7 @@ class AcademyBot(discord.Client):
                 thread=self.get_channel(payload.channel_id)
                 if isinstance(thread,discord.Thread):
                     await self.ops.changed(thread.parent_id)
-            await self.ops.changed(payload.channel_id)
+            await self.ops.changed(payload.channel_id, mids={payload.message_id})
         if "content" not in payload.data:
             return
         thread = self.forum_thread(payload.guild_id, payload.channel_id)
@@ -403,7 +416,7 @@ class AcademyBot(discord.Client):
             return
         if payload.channel_id in deleted:
             self.ops.kb.forums.forget(payload.channel_id,True)
-        await self.ops.changed(payload.channel_id)
+        await self.ops.changed(payload.channel_id, mids=deleted)
         self.events.idle_reads.pop(payload.channel_id, None)
         self.ops.kb.discovery.discard(deleted)
         self.ops.tickets.deleted(deleted)
@@ -450,7 +463,7 @@ class AcademyBot(discord.Client):
     @app_commands.describe(
         question="궁금한 점을 적어 주세요. 사진이 있다면 볼 부분도 알려 주세요.",
         사진="AI가 확인할 사진 1장 · 기본 비공개 · 개인정보는 가려 주세요 (8MiB 이하)",
-        공개="질의응답방에서만 공개 가능 · 사진이 있으면 사진과 답변을 함께 공개해요",
+        공개="글은 현재 채널에 기본 공유 · 끄면 나만 보기 · 사진은 켜야 함께 게시돼요",
     )
     async def ask(
         self,
@@ -469,12 +482,6 @@ class AcademyBot(discord.Client):
             self.service.quota.check(interaction.user.id, "qa")
         except Notice as exc:
             return await respond(interaction, str(exc), personal=True)
-        if 공개 and interaction.channel_id != self.service.cfg.qa:
-            return await respond(
-                interaction,
-                "다른 채널에선 본인만 답변을 볼 수 있어요. 공개를 끄거나 질의응답방에서 질문해 주세요.",
-                personal=True,
-            )
         await self.ops.school(
             interaction,
             question=question,
@@ -614,7 +621,7 @@ async def main():
             await runner.setup()
             try:
                 await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-                log.info("Discord R21 · 로그인 시작 · 예약 없이 1회")
+                log.info("Discord R21.5 · 로그인 시작 · 예약 없이 1회")
                 await run_discord(bot, cfg.token)
             finally:
                 await bot.events.close()

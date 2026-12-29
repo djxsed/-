@@ -118,6 +118,13 @@ class School(AI):
                         if d.get("priority")
                     )
                 )
+            from .community import KINDS
+            refs = [d for d in docs if d.get("label") in KINDS]
+            if refs and current.get() is not None:
+                from .knowledge import link
+                current.get().member_refs = tuple(
+                    link(self.router.ops.gid, d) for d in refs[:2]
+                )
             if docs and any(d.get("live") for d in docs):
                 return value + "\n(공개 대화의 용례도 함께 참고했어요.)"
             return value

@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass, replace
 
 import discord
+from operations.visibility import sensitive_options
 
 from ai import Notice, digest
 from service import NO_PINGS, plain
@@ -412,7 +413,7 @@ class Editor(discord.ui.Modal):
         self.add_item(self.box)
 
     async def on_submit(self, i):
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         engine = i.client.events
         result = await save_post(engine, i, self.target, self.box.value)
         await engine.ok(i, result)

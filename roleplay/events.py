@@ -15,6 +15,8 @@ from discord import app_commands as ac
 
 from ai import Notice, digest
 from operations.access import in_management
+from operations.visibility import sensitive_options
+from operations.audience import Audience, readable
 from service import NO_PINGS, plain, review_roles
 
 from . import event_acting, event_ai, event_continuity, event_format, event_scene
@@ -485,7 +487,7 @@ class SettingsEditor(discord.ui.Modal):
 
     async def on_submit(self, i):
         engine = i.client.events
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await engine.guard(i)
         changes = {}
         for (key, _, _), box in zip(self.fields, self.children):
@@ -601,7 +603,7 @@ class Editor(discord.ui.Modal):
 
     async def on_submit(self, i):
         engine = i.client.events
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await engine.guard(i)
         keys = (
             self.date_keys
@@ -895,7 +897,7 @@ class Events(Engine):
     async def edit_post(
         self, i: discord.Interaction, 메시지링크: str, 번호: Number | None = None
     ):
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await self.guard(i, admin=True)
         thread, mid = parse_link(메시지링크, i.guild_id)
         owner = await self.db.owner(thread)
@@ -1072,7 +1074,7 @@ class Events(Engine):
             )
             for chunk in chunks[1:]:
                 await detail.followup.send(
-                    chunk, ephemeral=True, allowed_mentions=NO_PINGS
+                    chunk, ephemeral=sensitive_options(detail), allowed_mentions=NO_PINGS
                 )
             return
         if e.state == "live":
@@ -1553,7 +1555,7 @@ class Events(Engine):
         선작성: bool = True,
     ):
         cfg, _ = await self.guard(i, admin=True)
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         fields = {}
         from_file = 원고 is not None
         notes = []
@@ -1775,7 +1777,7 @@ class Events(Engine):
     async def click(self, i, eid, rev, action):
         popup = action in ("edit", "fields", "dates", *SETTINGS)
         if not popup:
-            await i.response.defer(thinking=True, ephemeral=True)
+            await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
             await self.guard(i)
             e = await self.db.get(eid)
         else:
@@ -1791,7 +1793,7 @@ class Events(Engine):
             try:
                 ready, _ = await asyncio.wait([request], timeout=1.65)
                 if not ready:
-                    await i.response.defer(thinking=True, ephemeral=True)
+                    await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
                 e = await request
             finally:
                 if not request.done():
@@ -1956,7 +1958,7 @@ class Events(Engine):
         지문양식: Literal["기본", "자동", "직접"] | None = None,
         들여쓰기: ac.Range[int, 0, 8] | None = None,
     ):
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await self.guard(i)
         # 재배포 직후 구버전 파일이 섞였을 때 적용 완료로 오인하지 않도록 한다.
         from . import event_engine, event_style
@@ -2085,7 +2087,7 @@ class Events(Engine):
             for k, v in locals().items()
             if k not in ("self", "i", "번호") and v is not None
         }
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await self.guard(i)
         if not opts:
             e = await self.db.get(번호)
@@ -2133,7 +2135,7 @@ class Events(Engine):
             raise Notice("이름은 인물설정 항목과 함께 사용해 주세요.")
         popup = 항목 and not 파일 and 내용 is None
         if not popup:
-            await i.response.defer(thinking=True, ephemeral=True)
+            await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         e = await self.db.get(번호)
         writable(e)
         if not 항목:
@@ -2572,7 +2574,7 @@ class Events(Engine):
     )
     @ac.choices(모델=EVENT_MODELS)
     async def change_model(self, i: discord.Interaction, 번호: Number, 모델: str):
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await self.guard(i, admin=True)
         async with self.edit_claim(번호) as (e, save):
             writable(e)
@@ -2592,7 +2594,7 @@ class Events(Engine):
 
     @ac.describe(번호="회차·신청자·미처리 지문을 보존하고 시계를 정지할 번호")
     async def pause(self, i: discord.Interaction, 번호: Number):
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await self.guard(i, admin=True)
         async with self.db.claim(번호) as (e, save):
             if e.state != "live" or e.closing or stopped(e):
@@ -2643,7 +2645,7 @@ class Events(Engine):
         포럼: discord.ForumChannel | None = None,
         삭제확인: bool = False,
     ):
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await self.guard(i, admin=True)
         async with self.db.claim(번호) as (e, save):
             if e.state not in ("live", "scheduled", "missed") or e.closing:
@@ -2899,7 +2901,7 @@ class Events(Engine):
         parts = [p for p in pages(text) if p.strip()]
         await self.ok(i, parts[0])
         for part in parts[1:]:
-            if private:
+            if private or sensitive_options(i):
                 await i.followup.send(part, ephemeral=True, allowed_mentions=NO_PINGS)
             else:
                 await i.channel.send(part, allowed_mentions=NO_PINGS)
@@ -2940,7 +2942,7 @@ class Events(Engine):
             "**자동화**  `/이미지 설정`에서 장면 사진 범위와 간격을 정해요. 지문사진에 자동·Pillow·혼합·허가·없음·종류·승인 번호·등록 주소를 쓸 수 있어요. Pillow는 검색 없이 매 지정 턴에 효과나 분위기 컷만 그려요. `/서버정보 설정`에서 회의 요약과 제안 수를 지정하세요.\n"
             "**기록 찾기**  `/이벤트 찾기`로 번호를 찾고 `/이벤트 요약`으로 장소별 내용을 읽어요. "
             "참여자는 `/역극조회`로 게시된 기록을 검색해요. `/이벤트 삭제`는 종료 건을 휴지통에 넣어요. /운영 공고수정으로 기존 공고를 갱신해요.",
-            ephemeral=True,
+            ephemeral=False,
             allowed_mentions=NO_PINGS,
         )
 
@@ -2958,7 +2960,7 @@ class Events(Engine):
         페이지: Number = 1,
     ):
         await self.guard(i)
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         rows = await self.db.search_runs(검색어.strip(), 상태, (페이지 - 1) * 8)
         lines = [f"## 이벤트 찾기 · {페이지}쪽"]
         for row in rows[:8]:
@@ -2995,7 +2997,7 @@ class Events(Engine):
     )
     async def delete(self, i: discord.Interaction, 번호: Number, 확인: str = ""):
         await self.guard(i, admin=True)
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         from operations.records import remove
 
         await remove(self.bot.ops, i, 번호, "이벤트 기록 정리", 확인, event_only=True)
@@ -3046,7 +3048,7 @@ class Events(Engine):
         self, i: discord.Interaction, 번호: Number, 회차: Number = 1
     ):
         self.admin_room(i)
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await self.db.retry_post(번호, 회차)
         await self.ok(
             i, f"역극 #{번호} · {회차}화 중 보내지 못한 부분의 게시를 다시 예약했어요."
@@ -3068,7 +3070,8 @@ class Events(Engine):
     ):
         if i.guild_id != self.api.cfg.guild:
             raise Notice("이 서버에서만 기록을 확인할 수 있어요.")
-        await i.response.defer(thinking=True, ephemeral=True)
+        private = sensitive_options(i)
+        await i.response.defer(thinking=True, ephemeral=private)
         lines = []
         query = 캐릭터.strip()
         scene = self.rp.engine.scenes.get(i.channel_id)
@@ -3108,9 +3111,10 @@ class Events(Engine):
         allowed = None
         if not staff:
             allowed = []
+            audience = Audience(i.user, i.channel, personal=private)
             for ch in i.guild.text_channels:
                 p = ch.permissions_for(i.user)
-                if p.view_channel and p.read_message_history:
+                if p.view_channel and p.read_message_history and readable(ch, audience):
                     allowed.append(ch.id)
         rows = await self.db.lookup(번호, 회차, query, allowed, (페이지 - 1) * 8)
         detail = len(rows) == 1 and (번호 or 회차)
@@ -3144,7 +3148,7 @@ class Events(Engine):
                 "-# 번호와 회차를 함께 입력하면 당시 명단 전체와 요약을 볼 수 있어요."
             )
         await self.send_pages(
-            i, f"## 역극 기록 · {페이지}쪽\n" + "\n\n".join(lines), private=True
+            i, f"## 역극 기록 · {페이지}쪽\n" + "\n\n".join(lines), private=private
         )
 
     @ac.describe(

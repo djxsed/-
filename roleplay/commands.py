@@ -109,7 +109,7 @@ class Roleplay:
         heading = (
             f"**{tier} 검사** · 신청서 본문과 작성자 댓글을 전송해요. 결과는 이 글에 공개돼요."
             if tier
-            else "**세계관 질문** · 질문을 전송하고 질문과 답변을 질의응답방에 공개해요."
+            else "**세계관 질문** · 질문을 전송하고 질문과 답변을 이 채널에 공유해요."
         )
 
         async def run(i, model, length):

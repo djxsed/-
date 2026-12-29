@@ -6,6 +6,7 @@ import re
 from datetime import datetime
 
 import discord
+from operations.visibility import sensitive_options
 
 from ai import Notice
 from service import NO_PINGS, plain
@@ -385,7 +386,7 @@ class Part(discord.ui.Modal):
 
     async def on_submit(self, i):
         engine = i.client.events
-        await i.response.defer(thinking=True, ephemeral=True)
+        await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
         await engine.guard(i, admin=True)
         if self.name == "일정":
             fields = {"시작": self.children[0].value, "종료": self.children[1].value}
@@ -475,7 +476,7 @@ class Writer(discord.ui.View):
         engine = i.client.events
         await engine.guard(i, admin=True)
         if name == "done":
-            await i.response.defer(thinking=True, ephemeral=True)
+            await i.response.defer(thinking=True, ephemeral=sensitive_options(i))
             return await engine.finish_writing(i, self.eid, self.rev)
         e = await engine.db.get(self.eid)
         if e.version != self.rev or e.state != "draft":

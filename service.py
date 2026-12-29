@@ -17,6 +17,11 @@ import discord
 from ai import AI, Notice, Verdict, digest
 from rules import CHECK, TIERS
 from operations.audience import reading
+from operations.visibility import sensitive
+
+class PublishedAnswer(str):
+    """채널에 게시를 마친 질문. 원래의 임시 응답은 정리할 수 있다."""
+
 
 NO_PINGS = discord.AllowedMentions.none()
 log = logging.getLogger("academy")
@@ -643,8 +648,12 @@ class Service:
             if attachment:
                 from operations.photos import prepare
                 image = await prepare(attachment)
+            # 공개 질문에는 처음부터 이 채널에서 함께 읽을 수 있는 출처만 넣는다.
+            private_input = sensitive(question)
+            channel = getattr(interaction, "channel", None)
+            share = publish and not private_input and channel is not None
             try:
-                with reading(interaction.user, getattr(interaction, "channel", None), personal=True) as audience:
+                with reading(interaction.user, channel, personal=not share) as audience:
                     answer = await (ai or self.ai).answer(
                         interaction.user.id, question, bill=bill,
                         **({"photo":image} if image else {}),
@@ -657,11 +666,17 @@ class Service:
             result = (
                 f"**질문**  {plain(question, 405)}\n\n**답변**  {plain(answer, 1050)}"
             )
-            if not publish or interaction.channel_id != self.cfg.qa:
+            # 모델 출력의 링크는 기존처럼 무효화하고 검증된 Discord 원문만 별도로 붙인다.
+            if audience.member_refs:
+                result += "\n-# 회원 자료 참고 · " + " ".join(
+                    f"<{url}>" for url in audience.member_refs
+                )
+            if not publish:
                 return result
-
-            if audience.private_reply:
-                return result + "\n\n-# 원본 채널의 열람 범위에 맞춰 이 답변은 본인에게만 보여요."
+            if private_input or sensitive(answer):
+                return result + "\n\n-# 개인정보가 포함됐을 수 있어 본인에게만 보여요."
+            if not share or audience.private_reply:
+                return result + "\n\n-# 원본 자료의 열람 범위에 맞춰 본인에게만 보여요."
 
             async def announce():
                 if image:
@@ -675,5 +690,8 @@ class Service:
             if bill is not None:
                 await bill.deliver(announce)
             else:
-                await announce()
-            return "질문과 답변을 질의응답방에 공개했어요."
+                try:
+                    await announce()
+                except (discord.Forbidden, discord.NotFound):
+                    return result + "\n\n-# 이 채널에 게시할 수 없어 본인에게만 답변을 보내요."
+            return PublishedAnswer("질문과 답변을 이 채널에 공유했어요.")

@@ -79,7 +79,7 @@ class Interface(EventCase):
         tree = self.bot.tree
         group = tree.get_command("자동화", guild=self.bot.server).to_dict(tree)
         names = {c["name"]: len(c.get("options", [])) for c in group["options"]}
-        self.assertEqual((names["설정"], names["기타"], names["문의설정"]), (7, 7, 6))
+        self.assertEqual((names["설정"], names["기타"], names["문의설정"]), (7, 8, 8))
         self.assertLessEqual(len(names), 25)
         self.assertTrue(tree.get_command("도움말", guild=self.bot.server))
         await self.h.other(self.i, 시각=0, 채팅표본=False, 소명시간=1)
@@ -173,7 +173,7 @@ class Interface(EventCase):
         self.news.permissions_for.return_value = discord.Permissions.none()
         await self.h.help(self.i)
         args = self.i.response.send_message.call_args.kwargs
-        self.assertTrue(args["ephemeral"])
+        self.assertFalse(args["ephemeral"])
         self.assertEqual(len(args["view"].children), 4)
         self.news.permissions_for.return_value = discord.Permissions.all()
         view = Pages(self.o, self.i.user)

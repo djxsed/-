@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 import asyncio
+import logging
+from . import community
 import re
 import time
 import json
@@ -49,6 +51,9 @@ class Knowledge:
         self.lock = asyncio.Lock()
         self.rev = 0
         self.checked = {}
+        self.missing = {}
+        self.deleted = set()
+        self.probe_after = 0.0
         self.cache = {}
         from .discovery import Discovery
         from .forums import Forums
@@ -68,6 +73,7 @@ class Knowledge:
         if (
             not isinstance(ch, (discord.TextChannel, discord.ForumChannel))
             or ch.guild.id != o.gid
+            or ch.id in self.deleted
             or ch.category_id in (1480156101122199754, 1366194804802715728)
         ):
             return False
@@ -77,21 +83,155 @@ class Knowledge:
             o.cfg.get("category") and ch.category_id == o.cfg["category"]
         ):
             return False
+        if o.cfg.get("sources", {}).get(str(ch.id), {}).get("label") in community.KINDS and (
+            getattr(ch, "nsfw", False) is True or o.cfg.get("discovery_channels", {}).get(str(ch.id)) == "제외"
+        ):
+            return False
         p = ch.permissions_for(ch.guild.me)
         # 등록·색인은 봇의 권한으로, 답변은 실제 열람자와 전달 위치로 판단한다.
         return bool(p.view_channel and p.read_message_history)
+
+    async def channel_deleted(self, cid):
+        """게이트웨이의 채널 삭제 이벤트. 포스트 하나의 삭제와 구별한다."""
+        if str(cid) not in self.ops.cfg.get("sources", {}):
+            self.discovery.reset()
+            return
+        self.deleted.add(cid)
+        self.invalidate()
+        async with self.lock:
+            await self._retire(cid)
+
+    async def _retire(self, cid):
+        o = self.ops
+        self.deleted.add(cid)
+        self.checked.pop(cid, None)
+        self.missing.pop(cid, None)
+        o.pending_sources.discard(cid)
+        self.forums.drop(cid)
+        self.invalidate()
+        if not o.pool:
+            return
+        key = str(cid)
+        if key in o.cfg.get("sources", {}):
+            sources = dict(o.cfg["sources"])
+            sources.pop(key)
+            await o.configure(o.bot.user.id, {"sources": sources})
+            logging.getLogger("academy").info("삭제된 운영 자료 등록 해제 · %s", cid)
+        self.deleted.discard(cid)
+
+    async def _gone(self, cid):
+        # 오프라인 동안 사라진 등록만 제한적으로 확인한다. 캐시 누락/403은 삭제 증거가 아니다.
+        o = self.ops
+        t = time.monotonic()
+        if (not o.guild or getattr(o.guild, "unavailable", False) is True or not o.bot.is_ready()
+                or o.bot.traffic.paused() or self.probe_after > t
+                or self.missing.get(cid, 0) > t):
+            return False
+        self.missing[cid] = t + 1800
+        try:
+            await o.guild.fetch_channel(cid)
+        except discord.NotFound as exc:
+            return exc.code == 10003
+        except (discord.RateLimited, discord.HTTPException, OSError, discord.InvalidData) as exc:
+            if isinstance(exc, discord.RateLimited) or getattr(exc, "status", 0) == 429:
+                self.probe_after = t + max(60, getattr(exc, "retry_after", 0) or 0)
+        return False
+
+    async def _collect(self, ch, config, members):
+        o = self.ops
+        cid = ch.id
+        rows = []
+        label = config["label"]
+        if label in community.KINDS and isinstance(ch, discord.TextChannel):
+            async for m in ch.history(limit=40 if config.get("latest") else 100):
+                text = community.extract(m, label)
+                if not text:
+                    continue
+                stamp = int((m.edited_at or m.created_at).timestamp() * 1_000_000)
+                rows.append((o.gid, cid, m.id, config["scope"], label,
+                             community.prefix(label) + text, stamp))
+                if config.get("latest"):
+                    break
+        elif isinstance(ch, discord.ForumChannel):
+            rows = await self.forums.collect(ch, config)
+        else:
+            async for m in ch.history(
+                limit=40 if config.get("latest") else 150
+            ):
+                if m.webhook_id or m.author.bot or not m.content:
+                    continue
+                author = m.author
+                if not isinstance(author, discord.Member):
+                    uid = author.id
+                    if uid not in members:
+                        try:
+                            members[uid] = await ch.guild.fetch_member(uid)
+                        except discord.HTTPException as exc:
+                            if exc.status == 429:
+                                raise
+                            members[uid] = None
+                    author = members[uid]
+                    if author is None:
+                        continue
+                if not (
+                    author.guild_permissions.administrator
+                    or author.guild_permissions.manage_guild
+                    or ch.permissions_for(author).manage_messages
+                ):
+                    continue
+                if m.content.lstrip().startswith(("[폐기]", "[구버전]")):
+                    if config.get("latest"):
+                        break
+                    continue
+                if m.content.lstrip().startswith(("//", "!", "/")):
+                    continue
+                text = sanitized(m.content, 1900)
+                if not text:
+                    if config.get("latest"):
+                        break
+                    continue
+                stamp = int(
+                    (m.edited_at or m.created_at).timestamp() * 1000000
+                )
+                rows.append(
+                    (
+                        o.gid,
+                        cid,
+                        m.id,
+                        config["scope"],
+                        config["label"],
+                        text,
+                        stamp,
+                    )
+                )
+                if config.get("latest"):
+                    break
+        return rows
 
     async def refresh(self, only=None, *, scheduled=False):
         o = self.ops
         async with self.lock:
             count = 0
+            probes = 0
             # 메시지 기록에는 Member 대신 User가 올 수 있다. 이번 동기화에만 조회 결과를 공유한다.
             members = {}
             for k, config in list(o.cfg.get("sources", {}).items()):
                 cid = int(k)
                 if only is not None and only != cid:
                     continue
+                if not o.guild or getattr(o.guild, "unavailable", False) is True:
+                    break
                 ch = o.guild.get_channel(cid)
+                if cid in self.deleted:
+                    await self._retire(cid)
+                    continue
+                if ch:
+                    self.missing.pop(cid, None)
+                elif probes < 4 and self.missing.get(cid, 0) <= time.monotonic():
+                    probes += 1
+                    if await self._gone(cid):
+                        await self._retire(cid)
+                        continue
                 rows = []
                 tail = getattr(ch, "last_message_id", None)
                 marker = (
@@ -101,6 +241,7 @@ class Knowledge:
                     config.get("latest"),
                 )
                 previous = self.checked.get(cid)
+                collected = False
                 if self.allowed(ch, config["scope"]):
                     if (
                         scheduled
@@ -112,76 +253,51 @@ class Knowledge:
                     ):
                         count += previous[2]
                         continue
-                    if isinstance(ch, discord.ForumChannel):
-                        rows = await self.forums.collect(ch, config)
-                    else:
-                        async for m in ch.history(
-                            limit=40 if config.get("latest") else 150
-                        ):
-                            if m.webhook_id or m.author.bot or not m.content:
-                                continue
-                            author = m.author
-                            if not isinstance(author, discord.Member):
-                                uid = author.id
-                                if uid not in members:
-                                    try:
-                                        members[uid] = await ch.guild.fetch_member(uid)
-                                    except discord.HTTPException as exc:
-                                        if exc.status == 429:
-                                            raise
-                                        members[uid] = None
-                                author = members[uid]
-                                if author is None:
-                                    continue
-                            if not (
-                                author.guild_permissions.administrator
-                                or author.guild_permissions.manage_guild
-                                or ch.permissions_for(author).manage_messages
-                            ):
-                                continue
-                            if m.content.lstrip().startswith(("[폐기]", "[구버전]")):
-                                if config.get("latest"):
-                                    break
-                                continue
-                            if m.content.lstrip().startswith(("//", "!", "/")):
-                                continue
-                            text = sanitized(m.content, 1900)
-                            if not text:
-                                if config.get("latest"):
-                                    break
-                                continue
-                            stamp = int(
-                                (m.edited_at or m.created_at).timestamp() * 1000000
-                            )
-                            rows.append(
-                                (
-                                    o.gid,
-                                    cid,
-                                    m.id,
-                                    config["scope"],
-                                    config["label"],
-                                    text,
-                                    stamp,
-                                )
-                            )
-                            if config.get("latest"):
-                                break
+                    try:
+                        rows = await self._collect(ch, config, members)
+                        collected = True
+                    except discord.NotFound as exc:
+                        if exc.code == 10003:
+                            await self._retire(cid)
+                            continue
+                        self.checked.pop(cid, None)
+                    except discord.Forbidden:
+                        # 권한 상실은 등록이나 과거 이력을 제거하지 않는다.
+                        self.checked.pop(cid, None)
+                    except discord.HTTPException as exc:
+                        if exc.status == 429:
+                            raise
+                        logging.getLogger("academy").warning("자료 수집 생략 · %s · HTTP %s", cid, exc.status)
+                        continue
+                if cid in self.deleted:
+                    await self._retire(cid)
+                    continue
                 if config != o.cfg.get("sources", {}).get(k):
                     continue
                 async with o.db.tx() as c:
-                    await c.execute(
-                        "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current",
-                        o.gid,
-                        cid,
-                    )
+                    if rows and config["label"] in community.KINDS:
+                        await c.execute(
+                            """UPDATE academy_events.docs AS d SET current=false
+                               WHERE guild=$1 AND source=$2 AND current
+                               AND NOT EXISTS (SELECT 1 FROM unnest($3::bigint[], $4::bigint[]) AS x(mid,stamp)
+                                   WHERE x.mid=d.mid AND x.stamp=d.stamp)""",
+                            o.gid, cid, [r[2] for r in rows], [r[6] for r in rows],
+                        )
+                    else:
+                        await c.execute(
+                            "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current",
+                            o.gid, cid,
+                        )
                     if rows:
                         await c.executemany(
-                            """INSERT INTO academy_events.docs(guild,source,mid,scope,label,body,stamp)
+                            """INSERT INTO academy_events.docs AS d(guild,source,mid,scope,label,body,stamp)
                            VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(guild,source,mid,stamp)
-                           DO UPDATE SET current=true,scope=excluded.scope,label=excluded.label,body=excluded.body""",
+                           DO UPDATE SET current=true,scope=excluded.scope,label=excluded.label,body=excluded.body
+                           WHERE NOT d.current OR (d.scope,d.label,d.body) IS DISTINCT FROM
+                               (excluded.scope,excluded.label,excluded.body)""",
                             rows,
                         )
-                if self.allowed(ch, config["scope"]) and cid not in o.pending_sources:
+                if collected and cid not in o.pending_sources:
                     self.checked[cid] = (marker, time.monotonic(), len(rows))
                 else:
                     self.checked.pop(cid, None)
@@ -200,7 +316,8 @@ class Knowledge:
             return rows
         for row in await o.pool.fetch(
             """SELECT source,mid,scope,label,body,stamp FROM academy_events.docs
-                  WHERE guild=$1 AND current AND ($2 OR scope='public') ORDER BY stamp DESC LIMIT 1500""",
+                  WHERE guild=$1 AND current AND ($2 OR scope='public')
+                  ORDER BY (label IN ('유저소통','유저사례','기타')), stamp DESC LIMIT 2500""",
             o.gid,
             admin,
         ):
@@ -210,6 +327,7 @@ class Knowledge:
                 if (
                     not cfg
                     or cfg["scope"] != row["scope"]
+                    or cfg["label"] != row["label"]
                     or not self.allowed(o.guild.get_channel(cid), row["scope"])
                 ):
                     continue
@@ -272,6 +390,10 @@ class Knowledge:
         ch = self.ops.guild.get_channel(d["source"])
         if not readable(ch, audience, final=True):
             return False
+        if d.get("label") in community.KINDS:
+            cfg = self.ops.cfg.get("sources", {}).get(str(d["source"]), {})
+            if cfg.get("label") != d["label"] or cfg.get("scope") != "public":
+                return False
         if d.get("forum"):
             if not d.get("priority") and str(d["source"]) not in self.ops.cfg.get(
                 "sources", {}
@@ -310,6 +432,7 @@ class Knowledge:
                     )
         query = tokens(q)
         scores = []
+        member_hits = []
         access = {}
         for i, row in enumerate(rows):
             if row["source"] > 0:
@@ -317,7 +440,7 @@ class Knowledge:
                 if not self.allowed(ch, row.get("scope", "public")):
                     continue
                 cfg = o.cfg.get("sources", {}).get(str(ch.id), {})
-                if "scope" in row and cfg.get("scope") != row["scope"]:
+                if "scope" in row and (cfg.get("scope") != row["scope"] or cfg.get("label") != row["label"]):
                     continue
                 if not admin:
                     if cfg.get("scope") == "admin" or ch.id in o.cfg.get("source_removed", []):
@@ -336,13 +459,26 @@ class Knowledge:
                 for p in priority
             ):
                 continue
+            if row["label"] in community.KINDS:
+                channel_name = ch.name if row["source"] > 0 else ""
+                score = community.rank(row, q, kind, query, channel_name)
+                if score:
+                    member_hits.append((score, -i, row))
+                continue
             hit = tokens(row["label"] + " " + row["body"]) & query
             if hit:
                 scores.append((sum(min(10, len(w)) for w in hit), -i, row))
-        best = [x[2] for x in sorted(scores, reverse=True)[:n]]
+        # 대화가 정식 문서를 밀어내지 않도록 질문당 참고 자료를 두 건으로 제한한다.
+        ranked = sorted(scores, reverse=True)
+        extra = sorted(member_hits, reverse=True)[:2]
+        if ranked and not any(h.search(q) for h in community.HINTS.values()):
+            ranked = ranked[:1] + sorted(ranked[1:] + extra, reverse=True)
+        else:
+            ranked = sorted(ranked + extra, reverse=True)
+        best = [x[2] for x in ranked[:n]]
         if priority:
             return (priority + best)[:n]
-        if not history or not o.pool or not q.strip():
+        if not history or not o.pool or not q.strip() or (best and best[0]["label"] in community.KINDS):
             return best
         # 질문 본문·규칙·공개 문서에 이미 있는 단어는 Discord에 다시 요청하지 않는다.
         known = "\n".join(

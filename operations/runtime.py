@@ -21,7 +21,7 @@ from .commands import Commands
 from .models import Router
 from .knowledge import Knowledge
 from .tickets import Tickets
-from . import actions
+from . import actions, community
 
 log = logging.getLogger("academy")
 BUMP = 1360220346942226465
@@ -158,6 +158,7 @@ class Operations(Commands):
             return
         if patch.get("category") in (MANAGEMENT_CATEGORY, 1480156101122199754):
             raise Notice("관리 카테고리와 티켓 전용 카테고리를 구분하세요.")
+        previous_sources = self.cfg.get("sources", {})
         async with self.config_lock:
             async with self.db.tx() as c:
                 raw = await c.fetchval(
@@ -165,10 +166,19 @@ class Operations(Commands):
                     self.gid,
                 )
                 current = json.loads(raw)
-                if any(self.cfg.get(k) != current.get(k) for k in patch):
+                if (("sources" in patch and previous_sources != current.get("sources", {}))
+                        or any(self.cfg.get(k) != current.get(k) for k in patch)):
                     self.cfg = current
                     raise Notice("다른 관리자가 설정을 바꿨어요. 최신 값을 확인하세요.")
                 result = {**current, **patch}
+                if "sources" in patch:
+                    # 등록 해제와 문서 비활성화를 같은 트랜잭션에서 처리한다.
+                    removed = set(current.get("sources", {})) - set(result["sources"])
+                    for cid in removed:
+                        await c.execute(
+                            "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current",
+                            self.gid, int(cid),
+                        )
                 await c.execute(
                     "UPDATE academy_events.ops SET config=$2,bump_due=CASE WHEN $3 THEN $4 ELSE bump_due END WHERE guild=$1",
                     self.gid,
@@ -302,7 +312,7 @@ class Operations(Commands):
                 if len(parts) < 3:
                     raise Notice(
                         "사용법 · `!자료등록 채널ID 유형` 또는 `!자료등록 채널ID 유형 관리실`\n"
-                        "채널ID 자리에 채널 링크도 가능해요. 유형 예시 · 이벤트, 유저이벤트, 역극, 공지, 신청서"
+                        "채널ID 자리에 채널 링크도 가능해요. 유형 예시 · 유저사례, 유저소통, 기타, 이벤트, 유저이벤트, 역극, 공지, 신청서"
                     )
                 label = "".join(parts[2:])
                 if label == "제외":
@@ -326,6 +336,10 @@ class Operations(Commands):
         if await self.tickets.accept(m):
             return True
         if m.author.bot or m.webhook_id:
+            if m.author.bot and not m.webhook_id and self.cfg.get("sources", {}).get(
+                str(m.channel.id), {}
+            ).get("label") == "유저사례":
+                await self.changed(m.channel.id, new=True)
             return False
         if (
             m.channel.id != self.staff
@@ -341,12 +355,25 @@ class Operations(Commands):
         if isinstance(m.channel, discord.Thread) and m.channel.id == m.id:
             await self.changed(m.channel.parent_id)
         else:
-            await self.changed(m.channel.id)
+            await self.changed(m.channel.id, new=True)
         return False
 
-    async def changed(self, cid):
+    async def changed(self, cid, *, new=False, mids=None):
         if self.pool and str(cid) in self.cfg.get("sources", {}):
             self.kb.checked.pop(cid, None)
+            cfg = self.cfg["sources"][str(cid)]
+            if cfg["label"] in community.KINDS and (new or mids):
+                # 새 대화는 묶어서 한 번만 읽고 수정·삭제된 원문은 즉시 검색에서 뺀다.
+                if mids:
+                    await self.pool.execute(
+                        "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current AND mid=ANY($3::bigint[])",
+                        self.gid, cid, list(mids),
+                    )
+                    self.kb.invalidate()
+                self.pending_sources.add(cid)
+                if cid not in self.source_batches:
+                    self.source_batches[cid] = asyncio.create_task(self.refresh_batch(cid, delay=60))
+                return
             if cid in self.pending_sources:
                 return
             await self.pool.execute(
@@ -361,12 +388,19 @@ class Operations(Commands):
                 self.source_batches[cid] = asyncio.create_task(self.refresh_batch(cid))
             await asyncio.shield(self.source_batches[cid])
 
-    async def refresh_batch(self, cid):
+    async def refresh_batch(self, cid, delay=0.8):
         try:
             while cid in self.pending_sources:
-                await asyncio.sleep(0.8)
+                await asyncio.sleep(delay)
+                if cid not in self.pending_sources:
+                    break
                 self.pending_sources.discard(cid)
-                await self.kb.refresh(cid)
+                try:
+                    await self.kb.refresh(cid)
+                except Exception as exc:
+                    if delay < 1:
+                        raise
+                    log.warning("운영 자료 갱신 보류 · %s · %s", cid, type(exc).__name__)
         finally:
             self.source_batches.pop(cid, None)
 
