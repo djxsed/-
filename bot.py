@@ -19,19 +19,132 @@ from discord import app_commands
 APP_ROOT = Path(__file__).resolve().parent
 BUILD_MODE = "모듈형"
 # ACADEMY_READY
+# R21.8 호환 경로. 정상적인 operations 폴더의 수정본에는 손대지 않는다.
+# 값은 배포한 R21.8 파일 지문과 교체 가능한 R21.7 기본 파일 지문이다.
+_MODULES = {
+    "actions.py": ("bd28d857af4a9250706378a0e16c66cf24b1b31c716894239a725e9d95537f2b", '89bff2cfe25dc772d2a30f41ea5a5546801f64f07a1328a609451d3d1de57a3f'),
+    "answer_sources.py": ("f21b278cd5e31337b51b87db92eb3dbc1df81ee6dc29bec7fde5c4ab87caf110", None),
+    "audience.py": ("bf310a79a7f6ccf6dce3a594bfc3fdd0e656660f0921e44518131606362f50c0", 'b3e859d6c9886089acd74e0187f0336f7e5842183c3a0666cb5ff7375a0ab449'),
+    "center.py": ("b51de817de9e98561d48fa4a510cbb94ac25a775c26463c2df8c7e8a4522d3ef", '94e11d800579343bc80037a88450412af635050dd4fda796b5714146ce676eae'),
+    "commands.py": ("b87bfe9d5e915cbf0f2522b86fdb8e645816996fc581d9e1359a92b228598fb3", 'f8c9d893a2332b60a0d01ee99dfd448e5dc9b446a0927b6c89105b5ea9b64d5b'),
+    "community.py": ("8af744645537abe011f73ea504c8516c5a3a59ebba5d69ea7662904c32fe1b21", '47af33c7dead18c6563f784f1f1bb9113024f37494e57e7809ff949c4326e85d'),
+    "discovery.py": ("8850d19faf55887b365c237085ae8f1fdbba5f39694d6421583e090034f5d7bc", '8161f8cc1d26de597fd1a6a744ee5ffe4d6475c2dd0a0fa8b48c70d6404d1c87'),
+    "forums.py": ("6f95a4f168d7cc524533ad075a8c52c6fb8af6284ba7da72c6447709eb40af8a", '1dcb4ad92457085359505f976d8846198c7990341d32ab864168be965dab7a30'),
+    "handbook.py": ("a0f04fbdb849151d00a1bd1b6fe3d45f7c154633d8b5aefcd9e68d6ae2b1120d", '492cb5641dc8cc6b5a0d967bdc080354f18dfc2eb01237902f6647b02959a02a'),
+    "history.py": ("8a0031291d2c32daec4dc10ba946a4a91331d61876598787930d04e14e327dec", '3f298cfaae50352a8b2a33bf649edcd226b2d349e8af4c0884d8967f4da960f1'),
+    "knowledge.py": ("7b329cadcf93023ee5933154a70adf89b90684e1909627bbeaceae9b7e86b7ff", 'ec4684b8f6aeeb1a364cd96dd85ff1c14b5ef8e8669d48abea33e038fdb62248'),
+    "models.py": ("4373d0208da60114ca8720cd0a7270769f2cb0a569f54f176358ee7bdec99366", '62e76a9642805ae67f24a63f54b2336de3ac3f9d1f0785cee69bc50f3c426960'),
+    "policy.py": ("cb28f5cf777c8b4c0780a360f1fedeac91175fcffb157237221ac5d74003608e", None),
+    "quarantine.py": ("802c5bf67ead30f00994554f436289e44bb1696b7ed56f59d7c71b2354f01fbc", None),
+    "relevance.py": ("28314e69606daa40278d88ce63ec98392fb52339dd188edb8943d7d80fea3ef7", None),
+    "runtime.py": ("6fcc78de8919d836b0133971200d3d3ced2bb83fb7be80b566b864c5e6825e5e", '13ec63e9b2d68d62313616a1e5dd6e48d11276f78be0a54c2933d49d4f9114b6'),
+    "support.py": ("2aa3e286a02591a9f73b47afef26ac34ddae544215ca77e0bf9f8c050b6c8335", '6c9b566b635d7be00d609f59e7f1b6f646f556c0f6935b6b811975bbebe20ee4'),
+    "thread_search.py": ("7d5490a6b5ed19035853ac9cb6eaffbd14255dfd21bce26834dfd3dbf814cfb3", None),
+    "topics.py": ("9c07ada87edefeceb841f58ee6c34f65048b03d012fc828d2f33ed9158e5de1c", '5192aa65aaf49d00833cb5ae8daa3c4662ae8e879d4d6765877adf8a44262211'),
+}
+
+
+def _prepare_operations():
+    """배포 때 폴더가 중복되거나 평탄화된 경우 검증된 모듈만 보조 경로로 연결한다."""
+    from hashlib import sha256
+    from tempfile import TemporaryDirectory
+    from zipfile import BadZipFile, ZipFile
+    from zlib import error as ZlibError
+
+    def digest(raw):
+        clean = raw.removeprefix(b"\xef\xbb\xbf").replace(b"\r\n", b"\n").rstrip(b"\n")
+        return sha256(clean).hexdigest()
+
+    origin = APP_ROOT / "operations"
+    need = set()
+    for name, (_, previous) in _MODULES.items():
+        src = origin / name
+        if not src.is_file() or not src.stat().st_size:
+            need.add(name)
+        elif previous and digest(src.read_bytes()) == previous:
+            need.add(name)
+    if not need:
+        return None, set()
+
+    recovered = {}
+    locations = {}
+    def consider(name, raw, location):
+        if digest(raw) == _MODULES[name][0]:
+            recovered[name] = raw
+            locations[name] = location
+            need.discard(name)
+
+    # 저장소 전체를 import 경로에 추가하지 않는다. 숨은 폴더·가상환경·외부 경로는 제외한다.
+    def directories(directory, depth=0):
+        yield directory
+        if depth >= 3:
+            return
+        for item in sorted(directory.iterdir()):
+            if item.is_symlink() or not item.is_dir():
+                continue
+            if item.name.casefold().startswith(("operations", "academy_r21_8", "r21_8", "src")):
+                yield from directories(item, depth+1)
+
+    import re
+    archives = []
+    for directory in directories(APP_ROOT):
+        if not need:
+            break
+        for item in sorted(directory.iterdir()):
+            if item.is_symlink() or not item.is_file():
+                continue
+            local = re.sub(r"\s*\(\d+\)(?=\.py$)", "", item.name.casefold())
+            if local in need and item.stat().st_size <= 128*1024:
+                consider(local, item.read_bytes(), item.relative_to(APP_ROOT))
+            elif local.startswith("academy_r21_8") and local.endswith(".zip"):
+                archives.append(item)
+
+    # ZIP이 풀리지 않은 채 올라간 경우에도 지정된 파이썬 파일만 읽는다.
+    for archive in archives:
+        if not need:
+            break
+        if archive.stat().st_size > 4*1024*1024:
+            continue
+        try:
+            with ZipFile(archive) as z:
+                for info in z.infolist():
+                    local = info.filename.rsplit("/",1)[-1].casefold()
+                    if local in need and info.file_size <= 128*1024:
+                        consider(local, z.read(info), archive.relative_to(APP_ROOT))
+        except (BadZipFile, OSError, RuntimeError, EOFError, ValueError, ZlibError):
+            continue
+    if not recovered:
+        return None, set()
+
+    import operations
+    holder = TemporaryDirectory(prefix="academy-operations-")
+    for name, raw in recovered.items():
+        (Path(holder.name)/name).write_bytes(raw)
+        print(f"INFO academy 모듈 위치 보완 · {locations[name]} → operations/{name}", flush=True)
+    # 기존 operations 패키지 안의 상대 import와 지연 import도 같은 경로를 사용한다.
+    operations.__path__ = [holder.name, *operations.__path__]
+    return holder, set(recovered)
+
+
 if __name__ == "__main__":
     commit = os.getenv("RENDER_GIT_COMMIT", "")
     suffix = f" · 커밋 {commit[:8]}" if commit and all(c in "0123456789abcdefABCDEF" for c in commit) else ""
-    print(f"INFO academy Academy R21.8 · {BUILD_MODE} 시작{suffix}", flush=True)
-    required = ("operations/relevance.py", "operations/thread_search.py", "operations/answer_sources.py",
-                "operations/policy.py", "operations/moderation.py", "operations/quarantine.py",
-                "operations/interval.py", "operations/history.py", "operations/schema.sql",
-                "roleplay/schema.sql", "prompts/npc.txt", "prompts/qa-example.txt",
-                "prompts/qa.txt", "prompts/review.txt")
+    print(f"INFO academy Academy R21.8.1 · {BUILD_MODE} 시작{suffix}", flush=True)
+
+_module_dir, _recovered = _prepare_operations()
+if __name__ == "__main__":
+    required = ("operations/moderation.py", "operations/interval.py", "operations/schema.sql", "roleplay/schema.sql",
+                "prompts/npc.txt", "prompts/qa-example.txt", "prompts/qa.txt", "prompts/review.txt")
     missing = [p for p in required if not (APP_ROOT / p).is_file()]
+    for name in _MODULES.keys() - _recovered:
+        path = APP_ROOT / "operations" / name
+        if not path.is_file() or not path.stat().st_size:
+            missing.append("operations/" + name)
     if missing:
-        sys.exit("Academy R21.8 · 배포 파일 누락 · " + ", ".join(missing) +
-                 " · 패치의 전체 폴더를 bot.py와 같은 위치에 복원하세요.")
+        sys.exit("Academy R21.8.1 · 파일 없음 또는 대체본 불일치 · " + ", ".join(sorted(missing)) +
+                 " · 현재 실행 중인 bot.py 옆에 패치의 operations 폴더를 합쳐 주세요.")
+    if not _recovered:
+        print("INFO academy 운영 모듈 · 기본 경로 확인 완료", flush=True)
 
 from ai import AI, Notice
 from discord_traffic import DiscordTraffic
@@ -238,7 +351,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R21.8 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R21.8.1 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -640,6 +753,9 @@ async def run_discord(bot, token):
 async def offline_check():
     """실제 토큰, 외부 API, DB를 사용하지 않고 동일한 초기화 경로를 확인한다."""
     from discord_traffic import _source_schema
+    from operations import answer_sources, thread_search, relevance
+    if not all(callable(fn) for fn in (answer_sources.references, thread_search.inspect_thread, relevance.focus_words)):
+        raise ValueError("질문 검색 모듈 경로를 확인해 주세요.")
     from operations.policy import BOOK, RULES
     from operations.quarantine import Quarantine
     cfg = Config("offline", "", 1, 2, 3, 4, openrouter_key="offline")
@@ -652,9 +768,9 @@ async def offline_check():
                 if not BOOK or not RULES or not isinstance(bot.ops.center.bin, Quarantine):
                     raise ValueError("운영 규정·삭제 대기 모듈 확인 실패")
                 if not _source_schema(commands) or not {"운영", "자동화", "질문", "엘라시온"} <= {cmd["name"] for cmd in commands}:
-                    raise ValueError("명령어 버전이 일치하지 않아요. R21.8 파일 구성을 확인하세요.")
+                    raise ValueError("명령어 버전이 일치하지 않아요. R21.8.1 파일 구성을 확인하세요.")
                 make_web(bot)
-                log.info("Academy R21.8 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
+                log.info("Academy R21.8.1 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
         finally:
             await rp.close()
 
@@ -683,7 +799,7 @@ async def main():
             stack.push_async_callback(bot.events.close)
             await runner.setup()
             await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-            log.info("Discord R21.8 · 로그인 시작 · 예약 없이 1회")
+            log.info("Discord R21.8.1 · 로그인 시작 · 예약 없이 1회")
             await run_discord(bot, cfg.token)
 
 
