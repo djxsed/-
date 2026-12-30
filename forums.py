@@ -52,19 +52,25 @@ class Forums:
         self.kb = kb
         self.o = kb.ops
         self.archives = {}
+        self.archive_errors = set()
         self.cache = OrderedDict()
         self.removed = set()
+        self.reading = {}
         self.lock = asyncio.Lock()
         self.budget = []
         self.pause = 0
 
     def drop(self, cid):
         self.archives.pop(cid, None)
+        self.archive_errors.discard(cid)
         for mid, item in list(self.cache.items()):
             if item[3] == cid:
                 self.cache.pop(mid, None)
 
     def forget(self, mid, deleted=False):
+        self.kb.history.thread_change(mid, modified=True)
+        for pending in self.reading.get(mid, ()):
+            pending.set()
         self.cache.pop(mid, None)
         if deleted:
             self.removed.add(mid)
@@ -87,9 +93,10 @@ class Forums:
 
     def valid(self, d, scope="public"):
         parent = self.o.guild.get_channel(d["source"])
-        if d["mid"] in self.removed or not self.visible(parent, scope):
+        tid = d.get("thread", d["mid"])
+        if tid in self.removed or not self.visible(parent, scope):
             return False
-        t = getattr(self.o.guild, "get_thread", lambda _: None)(d["mid"])
+        t = getattr(self.o.guild, "get_thread", lambda _: None)(tid)
         return not isinstance(t, discord.Thread) or (
             t.parent_id == parent.id
             and not t.is_private()
@@ -105,8 +112,13 @@ class Forums:
         self.budget.append(now)
         return True
 
+    def incomplete(self, cid):
+        # 조회 예산이나 일시 오류로 빠진 포럼은 마지막 글이 같아도 다음 설정 주기에 확인한다.
+        if str(cid) in self.o.cfg.get("sources", {}):
+            self.o.pending_sources.add(cid)
+
     def failed(self, exc):
-        if getattr(exc, "status", 0) == 429:
+        if isinstance(exc, discord.RateLimited) or getattr(exc, "status", 0) == 429:
             self.pause = time.monotonic() + max(60, getattr(exc, "retry_after", 0) or 0)
 
     async def threads(self, forum, archived):
@@ -117,9 +129,15 @@ class Forums:
                 try:
                     older = [t async for t in forum.archived_threads(limit=80)]
                     self.archives[forum.id] = (time.monotonic() + 900, older)
+                    self.archive_errors.discard(forum.id)
                 except (discord.HTTPException, OSError, discord.RateLimited) as exc:
                     self.failed(exc)
                     self.archives[forum.id] = (time.monotonic() + 120, older)
+                    self.archive_errors.add(forum.id)
+            elif deadline < time.monotonic():
+                self.incomplete(forum.id)
+            if forum.id in self.archive_errors:
+                self.incomplete(forum.id)
             for t in older:
                 active.setdefault(t.id, t)
         return [
@@ -133,12 +151,26 @@ class Forums:
         ]
 
     async def read(self, t):
+        if t.id in self.removed:
+            return None
+        changed = asyncio.Event()
+        running = self.reading.setdefault(t.id, set())
+        running.add(changed)
+        try:
+            return await self._read(t, changed)
+        finally:
+            running.discard(changed)
+            if not running:
+                self.reading.pop(t.id, None)
+
+    async def _read(self, t, changed):
         now = time.monotonic()
         old = self.cache.get(t.id)
         label = self.o.cfg.get("sources", {}).get(str(t.parent_id), {}).get("label")
         if old and old[0] > now and old[1] == t.name and old[4] == label:
             return old[2]
         if not self.available():
+            self.incomplete(t.parent_id)
             return None
         try:
             m = await t.fetch_message(t.id)
@@ -147,6 +179,8 @@ class Forums:
             return None
         except (discord.HTTPException, OSError, discord.RateLimited) as exc:
             self.failed(exc)
+            if not isinstance(exc, discord.Forbidden):
+                self.incomplete(t.parent_id)
             return None
         if (
             m.id != t.id
@@ -154,7 +188,7 @@ class Forums:
             or (m.author.bot and m.author.id != self.o.bot.user.id and label != "유저사례")
         ):
             return None
-        if HIDDEN.search(m.content[:45]) or m.content.lstrip().startswith(
+        if community.HIDE.search(m.content) or HIDDEN.search(m.content[:45]) or m.content.lstrip().startswith(
             ("//", "!", "/")
         ):
             return None
@@ -208,6 +242,9 @@ class Forums:
         )
         stamp = int((m.edited_at or m.created_at).timestamp() * 1_000_000)
         val = (f"{t.name[:95]}\n{body}", stamp, staff)
+        # Discord 응답을 기다리던 중 수정·삭제 신호가 온 본문은 다시 저장하지 않는다.
+        if changed.is_set():
+            return None
         self.cache[t.id] = (now + 600, t.name, val, t.parent_id, label)
         if len(self.cache) > 300:
             self.cache.popitem(last=False)
@@ -246,10 +283,13 @@ class Forums:
             or not self.o.guild
         ):
             return []
-        keys = terms(q)
+        from .relevance import category, focus_words
+        team, char = bool(TEAM.search(q)), bool(CHAR.search(q))
+        if category(q) or not (team or char):
+            return []
+        keys = [word for word in focus_words(q) if word not in GENERIC]
         if not keys:
             return []
-        team, char = bool(TEAM.search(q)), bool(CHAR.search(q))
         ids = (GROUP, CAST) if team else (CAST, GROUP)
         found = []
         async with self.lock:

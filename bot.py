@@ -22,15 +22,16 @@ BUILD_MODE = "모듈형"
 if __name__ == "__main__":
     commit = os.getenv("RENDER_GIT_COMMIT", "")
     suffix = f" · 커밋 {commit[:8]}" if commit and all(c in "0123456789abcdefABCDEF" for c in commit) else ""
-    print(f"INFO academy Academy R21.7 · {BUILD_MODE} 시작{suffix}", flush=True)
-    required = ("operations/policy.py", "operations/moderation.py", "operations/quarantine.py",
+    print(f"INFO academy Academy R21.8 · {BUILD_MODE} 시작{suffix}", flush=True)
+    required = ("operations/relevance.py", "operations/thread_search.py", "operations/answer_sources.py",
+                "operations/policy.py", "operations/moderation.py", "operations/quarantine.py",
                 "operations/interval.py", "operations/history.py", "operations/schema.sql",
                 "roleplay/schema.sql", "prompts/npc.txt", "prompts/qa-example.txt",
                 "prompts/qa.txt", "prompts/review.txt")
     missing = [p for p in required if not (APP_ROOT / p).is_file()]
     if missing:
-        sys.exit("Academy R21.7 · 배포 파일 누락 · " + ", ".join(missing) +
-                 " · 루트 bot.py와 같은 위치에 전체 폴더를 복원하거나 단일 파일판을 사용하세요.")
+        sys.exit("Academy R21.8 · 배포 파일 누락 · " + ", ".join(missing) +
+                 " · 패치의 전체 폴더를 bot.py와 같은 위치에 복원하세요.")
 
 from ai import AI, Notice
 from discord_traffic import DiscordTraffic
@@ -237,7 +238,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R21.7 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R21.8 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -415,6 +416,7 @@ class AcademyBot(discord.Client):
     async def on_raw_message_edit(self, payload):
         if payload.guild_id != self.server.id:
             return
+        self.ops.kb.history.thread_change(payload.channel_id, modified=True)
         source = self.source_for_message(payload.channel_id, payload.message_id)
         extra = self.ops.cfg.get("sources", {}).get(str(source), {}).get("label")
         if (
@@ -445,6 +447,7 @@ class AcademyBot(discord.Client):
     async def check_post_deletion(self, payload, deleted):
         if payload.guild_id != self.service.cfg.guild:
             return
+        self.ops.kb.history.thread_change(payload.channel_id, modified=True)
         source = payload.channel_id
         if payload.channel_id in deleted:
             source = self.source_for_message(payload.channel_id, payload.channel_id)
@@ -648,10 +651,10 @@ async def offline_check():
                 commands = [cmd.to_dict(bot.tree) for cmd in bot.tree.get_commands(guild=bot.server)]
                 if not BOOK or not RULES or not isinstance(bot.ops.center.bin, Quarantine):
                     raise ValueError("운영 규정·삭제 대기 모듈 확인 실패")
-                if not _source_schema(commands) or not {"운영", "자동화", "질문"} <= {cmd["name"] for cmd in commands}:
-                    raise ValueError("명령어 버전이 일치하지 않아요. R21.7 파일 구성을 확인하세요.")
+                if not _source_schema(commands) or not {"운영", "자동화", "질문", "엘라시온"} <= {cmd["name"] for cmd in commands}:
+                    raise ValueError("명령어 버전이 일치하지 않아요. R21.8 파일 구성을 확인하세요.")
                 make_web(bot)
-                log.info("Academy R21.7 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
+                log.info("Academy R21.8 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
         finally:
             await rp.close()
 
@@ -680,7 +683,7 @@ async def main():
             stack.push_async_callback(bot.events.close)
             await runner.setup()
             await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-            log.info("Discord R21.7 · 로그인 시작 · 예약 없이 1회")
+            log.info("Discord R21.8 · 로그인 시작 · 예약 없이 1회")
             await run_discord(bot, cfg.token)
 
 

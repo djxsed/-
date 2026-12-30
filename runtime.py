@@ -257,6 +257,7 @@ class Operations(Commands):
                     question,
                     publish=publish,
                     ai=client,
+                    review=self.center.support.review_command,
                     **({"attachment": attachment} if attachment else {}),
                 )
         except Notice as exc:
@@ -331,6 +332,8 @@ class Operations(Commands):
             return True
         if not self.pool:
             return False
+        if isinstance(m.channel, discord.Thread):
+            self.kb.history.thread_change(m.channel.id, parent=m.channel.parent_id)
         self.kb.discovery.observe(m)
         if await self.center.observe(m):
             self.hits[m.channel.id] += 1
@@ -363,15 +366,18 @@ class Operations(Commands):
     async def changed(self, cid, *, new=False, mids=None):
         if self.pool and str(cid) in self.cfg.get("sources", {}):
             self.kb.checked.pop(cid, None)
-            cfg = self.cfg["sources"][str(cid)]
             # 메시지마다 예약하지 않는다. 수정·삭제된 내용은 주기와 무관하게 즉시 제외한다.
             if new or mids or isinstance(self.guild.get_channel(cid), discord.ForumChannel):
                 if mids:
-                    await self.pool.execute(
-                        "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current AND mid=ANY($3::bigint[])",
-                        self.gid, cid, list(mids),
-                    )
+                    # 앞서 읽기 시작한 갱신이 수정·삭제 이전 본문을 다시 활성화하지 못하게 한다.
                     self.kb.invalidate()
+                    async with self.kb.lock:
+                        await self.pool.execute(
+                            "UPDATE academy_events.docs SET current=false WHERE guild=$1 AND source=$2 AND current AND mid=ANY($3::bigint[])",
+                            self.gid, cid, list(mids),
+                        )
+                        self.kb.checked.pop(cid, None)
+                        self.kb.invalidate()
                 self.pending_sources.add(cid)
                 return
             if cid in self.pending_sources:

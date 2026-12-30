@@ -10,6 +10,7 @@ import logging
 import time
 
 import aiohttp
+import discord
 
 from ai import AI, Notice, digest, obj
 from request_budget import GPT_OUTPUT
@@ -108,9 +109,13 @@ class School(AI):
             if (FINDINGS.search(value) and not photo and bill is None
                     and self.router.default("qa") in (FREE_MODEL, *FREE_MODELS)
                     and self.router.ops.cfg.get("sources") and not any(d.get("historical") for d in docs)):
-                more = await self.router.ops.kb.search(
-                    question, "qa", local=False, audience=current.get(), deeper=True
-                )
+                try:
+                    more = await self.router.ops.kb.search(
+                        question, "qa", local=False, audience=current.get(), deeper=True
+                    )
+                except (Notice, OSError, aiohttp.ClientError, discord.HTTPException, discord.RateLimited) as exc:
+                    logging.getLogger("academy").info("보충 검색 생략 · %s", type(exc).__name__)
+                    more = []
                 from .discovery import SENSITIVE
                 more = [d for d in more if not d.get("live") or (d["reliable"] and not SENSITIVE.search(question))]
                 if any(d.get("historical") and d not in docs for d in more):
@@ -126,27 +131,12 @@ class School(AI):
                 raise Notice(
                     "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
                 )
-            if docs and any(d.get("priority") for d in docs):
-                from .knowledge import link
-
-                return (
-                    value
-                    + "\n신청서 참고 · "
-                    + " ".join(
-                        f"<{link(self.router.ops.gid, d)}>"
-                        for d in docs
-                        if d.get("priority")
-                    )
-                )
-            from .community import KINDS
-            refs = [d for d in docs if d.get("label") in KINDS]
-            if refs and current.get() is not None:
-                from .knowledge import link
-                current.get().member_refs = tuple(
-                    link(self.router.ops.gid, d) for d in refs
-                )
-            if docs and any(d.get("live") for d in docs):
-                return value + "\n(공개 대화의 용례도 함께 참고했어요.)"
+            audience = current.get()
+            if audience is not None:
+                from .answer_sources import references, descriptors
+                audience.links = references(self.router.ops.gid, docs, question)
+                audience.evidence = descriptors(docs)
+            # URL은 모델이 작성한 본문을 정리한 뒤 별도로 렌더링한다.
             return value
         finally:
             _question_docs.reset(token)
@@ -166,6 +156,10 @@ class School(AI):
                 if not d.get("live")
                 or (d["reliable"] and not SENSITIVE.search(data["question"]))
             ]
+            from .answer_sources import references, descriptors
+            if current.get() is not None:
+                current.get().links = references(self.router.ops.gid, docs, data["question"])
+                current.get().evidence = descriptors(docs)
             _question_docs.set(docs)
         elif kind == "review":
             # 승인된 심사 기준을 채팅 발췌가 변경하지 않도록 한다.

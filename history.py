@@ -10,9 +10,10 @@ import discord
 
 from . import community
 from .audience import readable
-from .discovery import terms, norm, DEF, DOUBT, FORBID
+from .discovery import norm, DEF, DOUBT, FORBID
 from .forums import SPECIAL, HIDDEN, MEMBER, TEAM, CHAR
 from .visibility import sensitive
+from .relevance import category, focus_words, channel_weight, match_score, descriptive, specific
 
 OLD = re.compile(r"예전|옛날|당시|과거|이전|지난|오래전|작년|재작년|그때|20\d\d년|초창기|최초")
 IGNORE = {"어떻게", "어디서", "무슨", "무엇", "설명", "기록", "과거", "관련", "포스트", "질문", "이벤트", "알려줄", "대해서", "다시", "어땠", "그때", "말해", "당시", "예전", "시절", "있었어", "찾아", "그거", "최근", "이전", "지난번", "포럼", "알려줘요", "했어", "뭐였어", "어땠어", "뭐였지", "났어", "어떻게"}
@@ -36,12 +37,15 @@ class Evidence:
     """키워드가 단지 언급됐는지, 물어본 내용까지 설명하는지를 구분한다."""
     def __init__(self, question):
         self.q = norm(question)
-        raw = terms(question, limit=8)
+        self.category = category(question)
+        raw = focus_words(question)
         self.facets = [re.compile(f) for f in FACETS if re.search(f, self.q)]
         self.words = [w for w in raw if w not in IGNORE and not OLD.fullmatch(w)
                       and not any(f.search(w) for f in self.facets)]
         self.words = self.words or [w for w in raw if not OLD.fullmatch(w) and w not in IGNORE]
         self.historical = bool(OLD.search(self.q))
+        self.named = self.category in ("event", "species") and bool(self.words)
+        self.thread_hits = set()
         self.rows = []
         self.seen = set()
         self.literals = set()
@@ -50,6 +54,8 @@ class Evidence:
         self.old_match = False
 
     def add(self, doc, *, older=False):
+        if self.named and not specific(self.words, doc["body"]):
+            return
         key = identity(doc)
         if key in self.seen and key[0] > 0:
             return
@@ -63,12 +69,17 @@ class Evidence:
         # 질문을 그대로 인용한 글, 단순 언급, 모른다는 답은 탐색을 끝낼 근거가 아니다.
         clear = bool(hits and len(body.strip()) >= 8 and not FINDINGS.search(body)
                      and (not DOUBT.search(body) or DEF.search(body) and not body.endswith(("?", "？"))))
+        clear = clear and descriptive(self.q, body, self.words)
         if clear and (DEF.search(body) or facets or len(body) >= 24):
             self.explained.update(hits)
             self.covered.update(facets)
             self.old_match |= older
         value = (bool(doc.get("priority")), bool(clear and facets), bool(clear and older and self.historical),
                  bool(clear), len(hits), bool(DEF.search(body)), len(facets))
+        if self.named:
+            value = (bool(clear and facets), bool(clear and doc.get("thread")),
+                     bool(clear and doc.get("forum")), bool(clear), len(hits),
+                     channel_weight(self.q,doc["label"],""), match_score(self.words,body))
         self.rows.append((value, doc))
 
     def enough(self):
@@ -99,9 +110,22 @@ class History:
         # 제한으로 끊긴 탐색은 같은 키워드에서 다음 페이지부터 계속한다.
         self.positions = OrderedDict()
         self.cache = OrderedDict()
+        self.thread_versions = OrderedDict()
 
     def reset(self):
         self.cache.clear()
+
+    def thread_change(self, tid, *, modified=False, parent=None):
+        # 인용 중인 댓글과 같은 포스트의 검색 결과만 버린다.
+        for key, (_, docs, _) in list(self.cache.items()):
+            if ((not docs and parent and any(cid==parent for cid,_,_ in key[2]))
+                    or any(d.get("thread")==tid or d.get("forum") and d["mid"]==tid for d in docs)):
+                self.cache.pop(key, None)
+        if modified:
+            self.thread_versions[tid] = time.monotonic_ns()
+            self.thread_versions.move_to_end(tid)
+            if len(self.thread_versions)>2048:
+                self.thread_versions.popitem(last=False)
 
     def remember(self, key, position):
         self.positions[key] = position
@@ -114,10 +138,12 @@ class History:
         admin = kind in ("server", "meeting", "analysis")
         sources = dict(o.cfg.get("sources", {}))
         for cid, name in SPECIAL.items():
-            if (TEAM if "집단" in name else CHAR).search(ev.q):
+            if not ev.category and (TEAM if "집단" in name else CHAR).search(ev.q):
                 sources.setdefault(str(cid), dict(label=name, scope="public", latest=False))
         for key, cfg in sources.items():
             cid = int(key)
+            if cid in SPECIAL and ev.category:
+                continue
             if (cfg.get("latest") or cid in o.cfg.get("source_removed", [])
                     or o.cfg.get("discovery_channels", {}).get(key) == "제외"):
                 continue
@@ -147,7 +173,7 @@ class History:
             if ev.enough():
                 return
 
-    async def find(self, ev, kind, audience, *, force=False):
+    async def find(self, ev, kind, audience, *, force=False, follow=False):
         o = self.o
         if (not o.pool or not o.guild or not ev.words or kind not in
                 {"qa", "ticket", "public", "meeting", "analysis", "server"}
@@ -165,7 +191,7 @@ class History:
         def order(pair):
             ch, cfg = pair
             hint = community.HINTS.get(cfg["label"])
-            return (ch.id in SPECIAL, any(w in norm(ch.name) for w in ev.words),
+            return (channel_weight(ev.q,cfg["label"],ch.name), ch.id in SPECIAL, any(w in norm(ch.name) for w in ev.words),
                     bool(hint and hint.search(ev.q)), isinstance(ch, discord.ForumChannel))
         channels.sort(key=order, reverse=True)
         key = (kind, ev.q, tuple((ch.id, cfg["scope"], cfg["label"]) for ch,cfg in channels))
@@ -180,8 +206,21 @@ class History:
             rev = self.kb.rev
             old = len(ev.rows)
             sources = {ch.id:(ch,cfg) for ch,cfg in channels}
+            # 제목·이미 선택된 첫 글과 관련된 스레드를 조회한 뒤 DB와 오래된 기록으로 확장한다.
+            from .thread_search import candidates
+            await candidates(self, ev, sources, force or follow)
+            if ev.enough() and not force:
+                # 충분한 근거가 있으면 다른 포럼의 보관 목록이나 DB 전체 검색을 건너뛴다.
+                fresh = [d for _,d in ev.rows[old:]]
+                if rev == self.kb.rev:
+                    self.cache[key] = (time.monotonic()+120,fresh,True)
+                    if len(self.cache)>64:
+                        self.cache.popitem(last=False)
+                else:
+                    del ev.rows[old:]
+                return
             # 이전 버전과 삭제된 글의 본문은 모델에 주지 않는다. 최신 원문만 재확인한다.
-            hints = await o.pool.fetch(
+            hints = [] if (ev.enough() and len(ev.rows)>old) else await o.pool.fetch(
                 """SELECT source,mid,max(stamp) AS ts FROM academy_events.docs
                     WHERE guild=$1 AND source=ANY($2::bigint[])
                     AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS x(word)
@@ -252,6 +291,10 @@ class History:
         if (thread.parent_id != ch.id or thread.is_private() or thread.id in f.removed
                 or HIDDEN.search(thread.name) or any(HIDDEN.search(t.name) for t in thread.applied_tags)):
             return
+        from .thread_search import inspect_thread
+        await inspect_thread(self,ev,ch,cfg,thread)
+        if not isinstance(ch,discord.ForumChannel) or thread.id in ev.thread_hits:
+            return
         data = await f.read(thread)
         if not data:
             return
@@ -276,7 +319,9 @@ class History:
         tasks = []
         fallback = []
         for ch, cfg in sources.values():
-            if isinstance(ch,discord.ForumChannel):
+            if isinstance(ch,discord.ForumChannel) or (
+                isinstance(ch,discord.TextChannel) and (ev.named or getattr(ch,"threads",None)
+                or re.search(r"스레드|댓글|포스트",ev.q))):
                 tasks.append(self.forum_pages(ev,ch,cfg,attempted,found))
         if text:
             tasks.append(self.keyword_pages(ev,text,sources,attempted,found,fallback))
@@ -339,12 +384,11 @@ class History:
                                 continue
                             if posts is not None:
                                 thread = posts[cid]
-                                post_key = (thread.parent_id, thread.id)
-                                if post_key not in attempted:
-                                    attempted.add(post_key)
-                                    await self.post(ev, *sources[thread.parent_id], thread)
-                                    if found():
-                                        return
+                                from .thread_search import inspect_thread
+                                attempted.add((cid,mid))
+                                await inspect_thread(self,ev,*sources[thread.parent_id],thread,mid=mid)
+                                if found():
+                                    return
                                 continue
                             if not d.available():
                                 return
@@ -395,25 +439,25 @@ class History:
         key = ("posts",ch.id,tuple(ev.words))
         before = self.positions.get(key)
         # 제목 검색은 이미 메모리에 있는 모든 활성 글을 대상으로 한다.
-        active = list(ch.threads)
+        active = list(getattr(ch,"threads",()))
         pending = []
         def score(t):
-            return sum(len(w) for w in ev.words if w in norm(t.name))
+            return match_score(ev.words,t.name)
         while True:
             if active is not None:
                 batch,active = active,None
                 archived = False
             else:
-                if not f.available():
-                    return
+                if not hasattr(ch, "archived_threads") or not f.available():
+                    break
                 batch = [t async for t in ch.archived_threads(limit=100,before=before)]
                 archived = True
             for t in sorted(batch,key=score,reverse=True):
-                if ((ch.id,t.id) in attempted or t.parent_id!=ch.id or t.is_private()
+                if (t.id in ev.thread_hits or t.parent_id!=ch.id or t.is_private()
                         or t.id in f.removed or HIDDEN.search(t.name)
                         or any(HIDDEN.search(tag.name) for tag in t.applied_tags)):
                     continue
-                if not score(t):
+                if not score(t) or (ev.named and not specific(ev.words,t.name)):
                     pending.append(t)
                     continue
                 attempted.add((ch.id,t.id))
@@ -441,13 +485,15 @@ class History:
             yield
         if found():
             return
-        if fallback:
+        if ids:
             # 기한이 지난 임시 오류로 매번 같은 첫 글만 읽지 않도록 순서를 이어 간다.
             offset_key = ("bodies",ch.id,tuple(ev.words))
             start = self.positions.get(offset_key,0) % len(ids)
             for idx in range(start,start+len(ids)):
+                if not self.kb.discovery.room():
+                    return
                 t = by_id[ids[idx%len(ids)]]
-                if (ch.id,t.id) in attempted:
+                if t.id in ev.thread_hits:
                     continue
                 if (len([v for v in f.budget if time.monotonic()-v<60])>=24
                         or f.pause>time.monotonic() or self.o.bot.traffic.paused()):

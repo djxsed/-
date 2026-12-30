@@ -426,7 +426,7 @@ class Discovery:
             return
         return self.line(m.channel.id, m.id, m.author.id, m.content, term)
 
-    def available(self):
+    def room(self):
         traffic = getattr(self.o.bot, "traffic", None)
         if traffic and traffic.paused():
             self.status = "Discord 요청 제한 대기"
@@ -437,7 +437,12 @@ class Discovery:
         if len(self.calls) >= 22 or self.pause > now:
             self.status = "호출 대기"
             return False
-        self.calls.append(now)
+        return True
+
+    def available(self):
+        if not self.room():
+            return False
+        self.calls.append(time.monotonic())
         self.counts["조회"] += 1
         return True
 

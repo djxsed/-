@@ -36,6 +36,8 @@ def sanitized(s, n=1200):
 
 
 def link(gid, d):
+    if d.get("thread"):
+        return f"https://discord.com/channels/{gid}/{d['thread']}/{d['mid']}"
     if d.get("forum"):
         return f"https://discord.com/channels/{gid}/{d['mid']}/{d['mid']}"
     return (
@@ -244,10 +246,12 @@ class Knowledge:
                     except discord.Forbidden:
                         # 권한 상실은 등록이나 과거 이력을 제거하지 않는다.
                         self.checked.pop(cid, None)
-                    except discord.HTTPException as exc:
-                        if exc.status == 429:
+                    except (discord.HTTPException, discord.RateLimited, OSError) as exc:
+                        # 다음 주기에 같은 마지막 메시지 ID라도 실패했던 채널은 다시 읽는다.
+                        self.checked.pop(cid, None)
+                        if isinstance(exc, discord.RateLimited) or getattr(exc, "status", 0) == 429:
                             raise
-                        logging.getLogger("academy").warning("자료 수집 생략 · %s · HTTP %s", cid, exc.status)
+                        logging.getLogger("academy").warning("자료 수집 생략 · %s · %s", cid, getattr(exc, "status", type(exc).__name__))
                         continue
                 if cid in self.deleted:
                     await self._retire(cid)
@@ -368,6 +372,10 @@ class Knowledge:
         if d["source"] <= 0:
             return True
         ch = self.ops.guild.get_channel(d["source"])
+        if d.get("thread"):
+            from .thread_search import valid
+            if not valid(self,d,ch):
+                return False
         if not readable(ch, audience, final=True):
             return False
         if d.get("label") in community.KINDS:
@@ -410,6 +418,9 @@ class Knowledge:
                     rows.append(
                         dict(source=0, mid=0, label=label, body=value[j : j + 780])
                     )
+        from .relevance import match_score, channel_weight, specific
+        from .history import Evidence
+        ev = Evidence(q)
         query = tokens(q)
         scores = []
         member_hits = []
@@ -439,18 +450,28 @@ class Knowledge:
                 for p in priority
             ):
                 continue
+            if ev.category and (row.get("priority") or row.get("source") in (1358058080926957618,1359473034418847744)):
+                continue
+            if ev.category=="bot" and row["label"] not in {"FAQ","질문 기준","공지","규정"}:
+                continue
+            if ev.named and not specific(ev.words,row["body"]):
+                continue
+            bonus = 0
+            if ev.category:
+                bonus = 10*channel_weight(q,row["label"],ch.name if row["source"]>0 else "")
+                bonus += match_score(ev.words,row["body"])
             if row["label"] in community.KINDS:
                 channel_name = ch.name if row["source"] > 0 else ""
                 score = community.rank(row, q, kind, query, channel_name)
                 if score:
-                    member_hits.append((score, -i, row))
+                    member_hits.append((score+bonus, -i, row))
                 continue
             hit = tokens(row["label"] + " " + row["body"]) & query
             if hit:
-                scores.append((sum(min(10, len(w)) for w in hit), -i, row))
+                scores.append((bonus+sum(min(10, len(w)) for w in hit), -i, row))
         ranked = sorted(scores, reverse=True)
         extra = sorted(member_hits, reverse=True)
-        if ranked and not any(h.search(q) for h in community.HINTS.values()):
+        if ranked and not ev.category and not any(h.search(q) for h in community.HINTS.values()):
             ranked = ranked[:1] + sorted(ranked[1:] + extra, reverse=True)
         else:
             ranked = sorted(ranked + extra, reverse=True)
@@ -458,8 +479,6 @@ class Knowledge:
         if not history or not o.pool or not q.strip() or n <= 0:
             return best
         if kind in ("qa", "ticket", "public", "meeting", "analysis", "server"):
-            from .history import Evidence
-            ev = Evidence(q)
             # n은 최종 전달 자료 수다. 검색은 처음 세 후보를 본 뒤 부족한 근거를 계속 찾는다.
             initial = [x[2] for x in extra[:3]]
             first = [item[2] for item in ranked if item[2]["label"] not in community.KINDS or item[2] in initial]
@@ -467,20 +486,23 @@ class Knowledge:
             if ev.words:
                 for doc in priority + initial + best:
                     ev.add(doc)
-                if not ev.enough() or deeper:
+                follow = bool(re.search("댓글|스레드|포스트|후속|이어",q)) or (
+                    ev.named and any(d.get("forum") for d in best))
+                if not ev.enough() or deeper or follow:
                     for _, _, doc in ranked:
                         ev.add(doc)
                         if ev.enough() and not deeper:
                             break
-                    if not ev.enough() or deeper:
+                    if not ev.enough() or deeper or follow:
                         try:
-                            await self.history.find(ev, kind, audience, force=deeper)
+                            if ev.category!="bot":
+                                await self.history.find(ev, kind, audience, force=deeper, follow=follow)
                         except (discord.HTTPException, discord.RateLimited, OSError) as exc:
                             self.history.failed(exc)
                             logging.getLogger("academy").info("과거 자료 조회 보류 · %s", type(exc).__name__)
                     best = ev.result(n)
                 if ev.enough():
-                    return best
+                    return ev.result(n) if ev.named else best
         elif priority:
             return best
         # 질문 본문·규칙·공개 문서에 이미 있는 단어는 Discord에 다시 요청하지 않는다.
@@ -496,7 +518,11 @@ class Knowledge:
                 ],
             ]
         )
+        if ev.category=="bot":
+            return best
         live = await self.discovery.find(q, known, kind)
+        if ev.named:
+            live = [d for d in live if specific(ev.words,d["body"])]
         if not live:
             return best
         if any(d.get("historical") or d.get("priority") for d in best):

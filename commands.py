@@ -518,7 +518,7 @@ class Commands:
             "검색에서 제외했어요."
             if 유형 == "제외"
             else f"이번에 등록한 자료 {count}건"
-            + (" · 포스트 첫 글 기준" if isinstance(채널, discord.ForumChannel) else "")
+            + (" · 첫 글 색인, 질문 시 관련 댓글 검색" if isinstance(채널, discord.ForumChannel) else "")
         )
         if 유형 == "제외":
             return info

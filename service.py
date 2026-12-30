@@ -632,7 +632,7 @@ class Service:
         )
 
     async def ask(
-        self, interaction, question: str, *, ai=None, bill=None, publish=False, attachment=None
+        self, interaction, question: str, *, ai=None, bill=None, publish=False, attachment=None, review=None
     ) -> str:
         if interaction.guild_id != self.cfg.guild:
             raise Notice("서버 안에서 질문해 주세요.")
@@ -667,12 +667,8 @@ class Service:
                 f"**질문**  {plain(question, 405)}\n\n**답변**  {plain(answer, 1050)}"
             )
             # 모델 출력의 링크는 기존처럼 무효화하고 검증된 Discord 원문만 별도로 붙인다.
-            if audience.member_refs:
-                for idx, url in enumerate(audience.member_refs):
-                    suffix = ("\n-# 회원 자료 참고 · " if not idx else " ") + f"<{url}>"
-                    if len((result + suffix).encode("utf-16-le")) > 3800:
-                        break
-                    result += suffix
+            from operations.answer_sources import attach_links
+            result = attach_links(result, audience.links)
             if not publish:
                 return result
             if private_input or sensitive(answer):
@@ -680,6 +676,8 @@ class Service:
             if not share or audience.private_reply:
                 return result + "\n\n-# 원본 자료의 열람 범위에 맞춰 본인에게만 보여요."
 
+            if review and await review(interaction, question, answer, audience, bool(image)):
+                return PublishedAnswer("질문을 접수했어요.")
             async def announce():
                 if image:
                     from operations.photos import file

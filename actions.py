@@ -10,6 +10,7 @@ from roleplay.event_engine import shuffle_time
 from roleplay.event_store import dump
 from service import NO_PINGS
 from .knowledge import sanitized, link
+from .answer_sources import attach_links, destination, verify
 
 INFO = {
     "답변": ("메시지 전송", "요청자에게 바로 보임"),
@@ -57,6 +58,8 @@ BUTTONS = {
 
 def available(j):
     state, b = j["state"], j["body"]
+    if state in ("pending", "approved", "hold") and b.get("qa"):
+        return (["run"] if state=="approved" else ["fast"]) + ["edit","hold","reject"]
     if state in ("pending", "approved", "hold"):
         tools = ["setup", "edit", "retry", "hold", "reject"] + (
             ["direct"] if j["kind"] == "ticket" else []
@@ -148,7 +151,7 @@ def card(j):
     b = j["body"]
     kind = "티켓" if j["kind"] == "ticket" else "회의"
     if b.get("qa"):
-        kind = "질의응답"
+        kind = "/질문" if b.get("slash") else "질의응답"
     if b.get("number"):
         kind = f"제안 {b['number']}번"
     emb = discord.Embed(
@@ -217,7 +220,9 @@ def card(j):
         desc += f"\n[문의 바로가기]({b['jump']})"
     emb.add_field(name="실행 미리보기", value=clip(desc, 1010), inline=False)
     if b.get("combined") and j["state"] in ("pending", "hold", "approved"):
-        if j["kind"] == "ticket" and a == "답변":
+        if b.get("qa"):
+            tip = "수락·답변을 누르면 원래 질문 채널에 한 번만 전송해요. 보류·반려는 이곳에만 표시돼요."
+        elif j["kind"] == "ticket" and a == "답변":
             tip = "수락·답변은 위 문안만 보냅니다. 서버 변경이 필요하면 조치안 작성 또는 조치·대상 설정을 누르세요."
         elif b.get("needs"):
             tip = "조치·대상 설정을 마쳐야 승인할 수 있어요."
@@ -511,14 +516,20 @@ async def apply(o, b, undo=False):
 async def send_text(o, b, key):
     if not b.get(key):
         raise Notice("전송 내용이 비어 있어요.")
-    ch = channel(o, b["dest"])
+    ch = destination(o,b) if b.get("qa") else channel(o,b["dest"])
     if b.get("qa"):
+        await verify(o,b,ch)
+        if b.get("slash"):
+            from service import plain
+            text = f"**질문**  {plain(b['question'],380)}\n\n**답변**  {clip(b[key],900)}"
+            msg = await ch.send(attach_links(text,b.get("links",())),allowed_mentions=NO_PINGS,suppress_embeds=True)
+            return msg.id
         if ch.id != o.bot.service.cfg.qa:
             raise Notice("질의응답방에서만 답할 수 있어요.")
         msg = await ch.send(
-            clip(b[key], 1600),
+            attach_links(clip(b[key], 1500),b.get("links",())),
             reference=ch.get_partial_message(b["reply_id"]).to_reference(
-                fail_if_not_exists=False
+                fail_if_not_exists=True
             ),
             allowed_mentions=NO_PINGS,
             suppress_embeds=True,
@@ -636,10 +647,11 @@ async def execute(o, j, user, op):
             elif op in ("run", "fast"):
                 deliver = op == "fast" or b["action"] not in REVERSIBLE
                 if deliver:
-                    dest = channel(o, b["dest"])
+                    dest = destination(o,b) if b.get("qa") else channel(o,b["dest"])
+                    perm = dest.permissions_for(o.guild.me)
                     if (
                         not b.get("text")
-                        or not dest.permissions_for(o.guild.me).send_messages
+                        or not (perm.send_messages_in_threads if isinstance(dest,discord.Thread) else perm.send_messages)
                     ):
                         raise Notice(
                             "전송할 문안과 봇의 메시지 보내기 권한을 확인하세요."
