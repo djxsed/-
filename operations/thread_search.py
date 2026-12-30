@@ -4,10 +4,10 @@ from __future__ import annotations
 import discord
 
 from . import community
-from .discovery import FORBID, SENSITIVE
+from .discovery import FORBID, SENSITIVE, DEF
 from .forums import HIDDEN, SPECIAL, PRIVATE_LINE
 from .knowledge import sanitized
-from .relevance import channel_weight, match_score, specific, DETAIL, compact
+from .relevance import channel_weight, match_score, specific, DETAIL, compact, unusable
 from .visibility import sensitive
 
 ERRORS = (discord.HTTPException, discord.RateLimited, OSError, discord.InvalidData)
@@ -32,7 +32,9 @@ def valid(kb, doc, parent):
     cfg = kb.ops.cfg.get("sources",{}).get(str(parent.id),{})
     if cfg and (cfg.get("scope")!="public" or cfg.get("label")!=doc["label"]):
         return False
-    if (not cfg and parent.id not in SPECIAL or parent.id in kb.ops.cfg.get("source_removed",[])
+    if doc.get("unlisted") and (cfg or not kb.discovery.allowed(parent)):
+        return False
+    if (not cfg and parent.id not in SPECIAL and not doc.get("unlisted") or parent.id in kb.ops.cfg.get("source_removed",[])
             or kb.ops.cfg.get("discovery_channels",{}).get(str(parent.id))=="제외"
             or getattr(parent,"nsfw",False) or not kb.allowed(parent,"public")):
         return False
@@ -40,14 +42,17 @@ def valid(kb, doc, parent):
     return t is None or eligible(kb,parent,t)
 
 
-def extract(m, label, channel_id, title, question):
-    if (m.webhook_id or m.author.bot or not m.content and not getattr(m, "embeds", None)
+def extract(m, label, channel_id, title, question, *, own_post=False):
+    if (m.webhook_id or (m.author.bot and not own_post) or not m.content and not getattr(m, "embeds", None)
             or label in {"규정","심사","FAQ","회의","사례"}
             or SENSITIVE.search(question) or sensitive(m.content)
             or community.HIDE.search(m.content) or HIDDEN.search(m.content[:45])
             or m.content.lstrip().startswith(("/", "!", "//"))):
         return ""
-    if channel_id in SPECIAL:
+    if own_post:
+        raw = "\n".join([m.content or ""] + [part for e in getattr(m,"embeds",())[:3]
+                                              for part in (e.title, e.description) if part])
+    elif channel_id in SPECIAL:
         if PRIVATE_LINE.search(title):
             return ""
         raw = "\n".join(v for v in m.content.splitlines() if not PRIVATE_LINE.search(v))
@@ -72,24 +77,29 @@ async def candidates(h, ev, sources, force):
             score = match_score(ev.words,t.name)
             if score and (not ev.named or specific(ev.words,t.name)):
                 ranked[t.id] = (weight+score,ch,cfg,t)
-    for _,doc in ev.rows[:8]:
+    # 색인에 남은 보관 글은 순위를 정한 뒤 필요한 시점에만 다시 연다.
+    for _,doc in ev.rows:
         if not doc.get("forum") or doc.get("thread") or doc["source"] not in sources:
             continue
         ch,cfg = sources[doc["source"]]
         tid = doc["mid"]
-        t = h.o.guild.get_thread(tid)
-        if t is None and tid not in ranked and h.kb.discovery.available():
-            try:
-                t = await h.o.guild.fetch_channel(tid)
-            except ERRORS as exc:
-                h.failed(exc)
-                continue
-        if isinstance(t,discord.Thread) and eligible(h.kb,ch,t):
-            ranked.setdefault(t.id,(channel_weight(ev.q,cfg["label"],ch.name),ch,cfg,t))
+        score = channel_weight(ev.q,cfg["label"],ch.name) + match_score(ev.words,doc["body"])
+        ranked.setdefault(tid,(score,ch,cfg,None))
     old = len(ev.rows)
-    for _,ch,cfg,t in sorted(ranked.values(),key=lambda r:r[0],reverse=True):
+    for tid,(_,ch,cfg,t) in sorted(ranked.items(),key=lambda item:item[1][0],reverse=True):
         if not h.kb.discovery.room():
+            ev.partial=True
             break
+        if t is None:
+            t = h.o.guild.get_thread(tid)
+            if t is None and h.kb.discovery.available():
+                try:
+                    t = await h.o.guild.fetch_channel(tid)
+                except ERRORS as exc:
+                    h.failed(exc)
+                    continue
+        if not isinstance(t,discord.Thread) or not eligible(h.kb,ch,t):
+            continue
         await inspect_thread(h,ev,ch,cfg,t)
         if ev.enough() and (not force or len(ev.rows)>old):
             break
@@ -113,29 +123,39 @@ async def inspect_thread(h, ev, ch, cfg, t, *, mid=None):
     before = h.positions.get(key)
     anchor = specific(ev.words,name)
     start_size = len(ev.rows)
+    subject = ""
 
     def add(m):
-        nonlocal anchor
-        if (m.id in h.o.center.deleted or getattr(m.channel,"id",None) not in (t.id,ch.id)
+        nonlocal anchor, subject
+        if (m.id in ev.excluded or m.id in h.o.center.deleted or getattr(m.channel,"id",None) not in (t.id,ch.id)
                 or h.thread_versions.get(t.id,0)!=version):
             return
-        body = extract(m,label,ch.id,name,ev.q)
-        if not body:
-            return
         starter = m.id==t.id
+        own = bool(starter and m.author.bot and m.author.id == h.o.bot.user.id
+                   and label in {"이벤트","유저이벤트","공지"})
+        body = extract(m,label,ch.id,name,ev.q,own_post=own)
+        if not body or unusable(ev.q,body):
+            return
         matches = bool(match_score(ev.words,body))
-        if starter and specific(ev.words, body):
+        if starter and specific(ev.words,body):
             anchor = True
+            if not specific(ev.words,name):
+                # 원문에 실제로 등장한 명칭만 짧게 보존한다. 검색어 자체를 근거로 넣지 않는다.
+                subject = next((line[:120] for line in body.splitlines()
+                                if specific(ev.words,line[:120])), "")
         author = getattr(t,"owner_id",None)==m.author.id
-        if not matches and not (anchor and (starter or author or DETAIL.search(body)
-                                           or any(f.search(body) for f in ev.facets))):
+        if not matches and not (anchor and (starter or DETAIL.search(body) or DEF.search(body)
+                                            or len(compact(body))>=12
+                                            or any(f.search(body) for f in ev.facets))):
             return
         if not starter and (len(compact(body))<5 or body.endswith(("?","？"))):
             return
         tag = "첫 글" if starter else "작성자 댓글" if author else "회원 댓글"
+        title = name if starter or not subject else name + " · " + subject
         doc = dict(source=ch.id, mid=m.id, thread=t.id, version=version, scope=cfg["scope"],
+                   title=title, text=body, author_id=m.author.id, unlisted=bool(cfg.get("unlisted")),
                    label=label, forum=is_forum, historical=True, member_note=True,
-                   priority=ch.id in SPECIAL, body=f"[{tag} 참고 · 규정이나 승인 근거 아님] {name}\n{body}")
+                   priority=ch.id in SPECIAL, body=f"[{tag} 참고 · 규정이나 승인 근거 아님] {title}\n{body}")
         ev.add(doc,older=True)
 
     try:
@@ -150,9 +170,13 @@ async def inspect_thread(h, ev, ch, cfg, t, *, mid=None):
             return
         ev.thread_hits.add(t.id)
         # 본문이 첫 색인의 길이 제한에 잘렸거나 댓글만 검색된 경우에도 원문을 확인한다.
-        if (ch.id,t.id) not in ev.seen and budget.available():
+        if (ch.id,t.id) not in ev.seen or not anchor:
             try:
-                m = t.starter_message if getattr(t,"starter_message",None) else (
+                cached = getattr(t,"starter_message",None)
+                if not cached and not budget.available():
+                    ev.partial=True
+                    return
+                m = cached or (
                     await t.fetch_message(t.id) if is_forum else await ch.fetch_message(t.id))
                 if m.id==t.id:
                     if community.HIDE.search(m.content) or HIDDEN.search(m.content[:45]):
@@ -164,24 +188,24 @@ async def inspect_thread(h, ev, ch, cfg, t, *, mid=None):
                     return
         if getattr(t,"last_message_id",None)==t.id:
             return
-        def rank(m):
-            return (match_score(ev.words,m.content or ""), sum(bool(f.search(m.content or "")) for f in ev.facets),
-                    bool(DETAIL.search(m.content or "")), m.author.id==getattr(t,"owner_id",None))
+        # 순위는 작성자 신분 대신 같은 페이지의 모든 설명과 세부 근거를 비교해서 정한다.
         while budget.available():
             batch = [m async for m in t.history(limit=100, before=discord.Object(id=before) if before else None)]
-            for m in sorted(batch,key=rank,reverse=True):
+            for m in batch:
                 if m.channel.id!=t.id or m.id==t.id:
                     continue
                 add(m)
-                if ev.enough() and len(ev.rows)>start_size+1:
-                    break
-            if (len(batch)<100 or ev.enough() or (before and batch[-1].id>=before)):
+            if (len(batch)<100 or (ev.enough() and len(ev.rows)>start_size)
+                    or (before and batch[-1].id>=before)):
                 h.positions.pop(key,None)
                 break
             before = batch[-1].id
             h.remember(key,before)
             # 키워드와 무관한 제목은 한 번에 한 페이지씩 순환한다.
             if not anchor:
+                ev.partial=True
                 break
+        else:
+            ev.partial=True
     except ERRORS as exc:
         h.failed(exc)

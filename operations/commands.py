@@ -400,7 +400,7 @@ class Commands:
     @ac.describe(
         검색어="포럼·채팅 이름 검색 또는 채널 ID·링크 입력 · 포럼만 보려면 ‘포럼’ 입력",
         범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
-        최신한건="포럼과 유저사례·유저소통·기타는 여러 건이 기본이에요. 켜면 최신 한 건만 읽어요",
+        최신한건="포럼·이벤트·역극·신청서·유저 자료·기타는 여러 건이 기본이에요. 켜면 최신 한 건만 읽어요",
     )
     async def source(
         self,
@@ -417,7 +417,7 @@ class Commands:
     @ac.describe(
         채널id="상위 포럼이나 채팅 채널의 숫자 ID 또는 채널 링크를 붙여 넣으세요",
         범위="자동은 원본 채널의 열람 권한을 따라요. 기존 관리실 전용 설정은 유지해요",
-        최신한건="포럼과 유저사례·유저소통·기타는 기본 여러 건, 나머지 채팅은 최신 한 건",
+        최신한건="포럼·이벤트·역극·신청서·유저 자료·기타는 여러 건, 나머지 채팅은 최신 한 건",
     )
     async def source_id(
         self,
@@ -458,7 +458,8 @@ class Commands:
         d = dict(self.cfg.get("sources", {}))
         key = str(채널.id)
         if 최신한건 is None:
-            최신한건 = 유형 not in community.KINDS and not isinstance(채널, discord.ForumChannel)
+            최신한건 = (유형 not in community.KINDS | {"이벤트", "유저이벤트", "역극", "신청서"}
+                       and not isinstance(채널, discord.ForumChannel))
         if (
             유형 != "제외"
             and (isinstance(채널, discord.ForumChannel) or 유형 in community.KINDS)
@@ -517,8 +518,8 @@ class Commands:
         info = (
             "검색에서 제외했어요."
             if 유형 == "제외"
-            else f"이번에 등록한 자료 {count}건"
-            + (" · 포스트 첫 글 기준" if isinstance(채널, discord.ForumChannel) else "")
+            else f"이번에 등록한 자료 {count}건" + (" · 최신 한 건만" if 최신한건 else " · 여러 건 검색")
+            + (" · 첫 글 색인, 질문 시 관련 댓글 검색" if isinstance(채널, discord.ForumChannel) and not 최신한건 else "")
         )
         if 유형 == "제외":
             return info

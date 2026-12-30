@@ -130,6 +130,10 @@ def card(o, page, admin):
         )
     elif page == 1:
         row(
+            "소식과 질문",
+            f"`/엘라시온 메시지`로 소식을 게시해요. 역할멘션으로 한 역할에만 알릴 수 있어요.\n`/엘라시온 질문설정` · 공개 /질문 {'허가' if cfg.get('qa_command_approve') else '자동'}",
+        )
+        row(
             "문의 접수",
             f"{channel('category')} · 일반 {flag('general')} · 사건 {flag('incident')}\n티켓 {'끔' if not cfg.get('ticket_chat', True) else '허가' if cfg.get('ticket_approve') else '자동'} · 질문 {'끔' if not cfg.get('qa_chat', True) else '허가' if cfg.get('qa_approve') else '자동'} · 채팅 사진 분석 {flag('chat_photos', False)}",
         )

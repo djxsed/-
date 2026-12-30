@@ -50,7 +50,7 @@ def attach_links(text, links):
 
 def descriptors(docs):
     # 관리실 검토 중에는 자료 본문을 복제하지 않고 권한 재검사에 필요한 정보만 저장한다.
-    keys = ("source","mid","scope","label","forum","thread","priority","version","live","ids","term","evidence")
+    keys = ("source","mid","scope","label","forum","thread","priority","version","unlisted","live","ids","term","evidence")
     return tuple({k:d[k] for k in keys if k in d} for d in docs if d["source"]>0)
 
 

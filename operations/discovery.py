@@ -212,10 +212,12 @@ class Discovery:
         # 봇 자체의 메시지 캐시는 꺼져 있다. 공개 검사를 통과한 짧은 용례만 별도 보관한다.
         self.recent = OrderedDict()
         self.unavailable = 0.0
+        self.progress = OrderedDict()
 
     def reset(self):
         self.rev += 1
         self.recent.clear()
+        self.progress.clear()
         self.cache.clear()
 
     def discard(self, ids):
@@ -426,7 +428,7 @@ class Discovery:
             return
         return self.line(m.channel.id, m.id, m.author.id, m.content, term)
 
-    def available(self):
+    def room(self):
         traffic = getattr(self.o.bot, "traffic", None)
         if traffic and traffic.paused():
             self.status = "Discord 요청 제한 대기"
@@ -437,7 +439,12 @@ class Discovery:
         if len(self.calls) >= 22 or self.pause > now:
             self.status = "호출 대기"
             return False
-        self.calls.append(now)
+        return True
+
+    def available(self):
+        if not self.room():
+            return False
+        self.calls.append(time.monotonic())
         self.counts["조회"] += 1
         return True
 
@@ -572,6 +579,12 @@ class Discovery:
             params=params,
         )
 
+    def remember(self, key, value):
+        self.progress[key] = value
+        self.progress.move_to_end(key)
+        if len(self.progress)>256:
+            self.progress.popitem(last=False)
+
     async def scan(self, term, kind, channels, budget):
         lines = []
         seen = set()
@@ -591,9 +604,8 @@ class Discovery:
             return result
         cidlist = [c.id for c in channels]
         fallback = self.unavailable > time.monotonic()
-        limited_fallback = fallback
-        cursor = None
-        pos = 0
+        key = ("query",term,tuple(cidlist))
+        pos, cursor = self.progress.get(key,(0,None))
         while (
             not fallback and pos < len(cidlist) and budget[0] > 0 and self.available()
         ):
@@ -633,6 +645,7 @@ class Discovery:
                     push(self.parse(x, term, ids))
             lines.sort(key=lambda v: v.mid, reverse=True)
             if result := self.compile(term, lines, kind):
+                self.progress.pop(key,None)
                 return result
             if (
                 mids
@@ -644,31 +657,54 @@ class Discovery:
                 )
             ):
                 cursor = min(mids)
+                self.remember(key,(pos,cursor))
                 continue
             pos += len(ids)
             cursor = None
-        if not lines and fallback:
-            # 권한 오류가 반복되는 동안에는 관련 채널만 보조 조회한다.
-            if limited_fallback:
-                channels = [
-                    ch
-                    for ch in channels
-                    if term in norm(str(ch.name))
-                    or self.o.cfg.get("discovery_channels", {}).get(str(ch.id))
-                    == "우선"
-                ]
-            for ch in channels[:2]:
-                if budget[0] <= 0 or not self.available():
+            if pos<len(cidlist):
+                self.remember(key,(pos,None))
+            else:
+                self.progress.pop(key,None)
+        if fallback and channels:
+            # 검색 API를 사용할 수 없는 서버에서도 같은 두 채널만 반복하지 않는다.
+            # 전체 본문은 저장하지 않고 다음 조회 위치만 짧게 유지한다.
+            scan_key = ("history", term, tuple(cidlist))
+            offset, cursors = self.progress.get(scan_key,(0,{}))
+            cursors = dict(cursors)
+            while budget[0]>0 and self.room():
+                index = offset % len(channels)
+                ch = channels[index]
+                offset += 1
+                if cursors.get(ch.id) == -1:
+                    if all(cursors.get(cid)==-1 for cid in cidlist):
+                        self.progress.pop(scan_key,None)
+                        break
+                    continue
+                if not self.available():
                     break
                 budget[0] -= 1
+                before = cursors.get(ch.id)
                 try:
-                    async for m in ch.history(limit=25):
-                        if term in norm(m.content):
-                            push(self.from_msg(m, term))
-                except discord.HTTPException:
-                    break
-                if result := self.compile(term, lines, kind):
+                    batch = [m async for m in ch.history(
+                        limit=100, before=discord.Object(id=before) if before else None)]
+                except discord.HTTPException as exc:
+                    if exc.status == 429:
+                        from discord_traffic import retry_seconds
+                        self.pause = time.monotonic()+max(1,retry_seconds(exc))
+                        break
+                    batch = []
+                for m in batch:
+                    if term in norm(m.content):
+                        push(self.from_msg(m,term))
+                cursors[ch.id] = (batch[-1].id if len(batch)>=100 and
+                                  (not before or batch[-1].id < before) else -1)
+                self.remember(scan_key,(offset,cursors))
+                if result := self.compile(term,lines,kind):
+                    self.progress.pop(scan_key,None)
                     return result
+                if all(cursors.get(cid)==-1 for cid in cidlist):
+                    self.progress.pop(scan_key,None)
+                    break
         # 주변 글은 같은 용어를 쓰거나 원문 질문에 직접 답한 경우만 발췌한다.
         if lines and budget[0] > 0 and self.available():
             anchor = next((v for v in lines if DOUBT.search(v.text)), lines[0])
@@ -706,7 +742,12 @@ class Discovery:
         o = self.o
         if not o.pool or o.cfg.get("discovery_mode") == "끔" or not o.guild:
             return []
-        words = terms(q, known, limit=1 if kind in ("npc", "event", "review") else 2)
+        from .relevance import focus_words, category, channel_weight, match_score
+        words = terms(q, known, limit=1 if kind in ("npc", "event", "review") else 4)
+        focused = focus_words(q)
+        if category(q) in {"event","species"} and focused and kind!="review":
+            phrase = " ".join(focused)
+            words = list(dict.fromkeys(([phrase] if len(phrase)<=32 else []) + focused + words))
         if (
             explicit
             and q.strip()
@@ -731,6 +772,13 @@ class Discovery:
                         if expiry <= now:
                             self.cache.pop(key, None)
                     channels = self.sources()
+                    def relevance(c):
+                        parent = c.parent if isinstance(c,discord.Thread) else c
+                        cfg = o.cfg.get("sources",{}).get(str(parent.id),{})
+                        return (channel_weight(q,cfg.get("label",""),parent.name),
+                                match_score(focused,c.name), isinstance(c,discord.Thread),
+                                o.cfg.get("discovery_channels",{}).get(str(parent.id))=="우선",c.id)
+                    channels.sort(key=relevance,reverse=True)
                     if not channels:
                         self.status = "허용된 공개 채널 없음"
                         return []
@@ -763,7 +811,8 @@ class Discovery:
                             batch = await self.scan(term, kind, channels, budget)
                             if version != self.rev:
                                 return []
-                            if batch or self.pause <= time.monotonic():
+                            pending = any(k[1]==term for k in self.progress)
+                            if (batch and batch[0]["reliable"]) or (not pending and self.pause<=time.monotonic()):
                                 self.cache[key] = (
                                     time.monotonic() + (150 if batch else 24),
                                     batch,
@@ -781,6 +830,7 @@ class Discovery:
                             )
                             if (
                                 batch[0]["reliable"]
+                                and (len(focused)<2 or any(match_score(focused,d["body"])>=24 for d in batch))
                                 and len(QUOTE.findall(q)) < 2
                                 and not re.search(
                                     "차이|비교|관계|각각|둘 다|또는|그리고", q

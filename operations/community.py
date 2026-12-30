@@ -12,7 +12,7 @@ PERSON = re.compile(r"^\s*(?:대상(?:자)?|처벌자|닉네임|유저명?|사�
 HIDE = re.compile(r"\[(?:비공개|제외|사담|대외비|폐기|구버전)\]|\|\|")
 
 
-def extract(message, label, *, title=""):
+def extract(message, label, *, title="", limit=None):
     from .knowledge import sanitized
     from .discovery import FORBID
     text = message.content or ""
@@ -49,7 +49,7 @@ def extract(message, label, *, title=""):
         raw = raw.replace("징계", "처벌")
     if sensitive(raw) or re.search(r"(?<!\d)\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}(?!\d)", raw):
         return ""
-    body = sanitized(raw, 480 if label == "유저소통" else 1700)
+    body = sanitized(raw, limit or (480 if label == "유저소통" else 1700))
     if not body or FORBID.search(body) or FORBID.search(title):
         return ""
     return body

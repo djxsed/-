@@ -257,6 +257,7 @@ class Operations(Commands):
                     question,
                     publish=publish,
                     ai=client,
+                    review=self.center.support.review_command,
                     **({"attachment": attachment} if attachment else {}),
                 )
         except Notice as exc:
@@ -331,6 +332,8 @@ class Operations(Commands):
             return True
         if not self.pool:
             return False
+        if isinstance(m.channel, discord.Thread):
+            self.kb.history.thread_change(m.channel.id, parent=m.channel.parent_id)
         self.kb.discovery.observe(m)
         if await self.center.observe(m):
             self.hits[m.channel.id] += 1

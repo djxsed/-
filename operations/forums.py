@@ -68,6 +68,7 @@ class Forums:
                 self.cache.pop(mid, None)
 
     def forget(self, mid, deleted=False):
+        self.kb.history.thread_change(mid, modified=True)
         for pending in self.reading.get(mid, ()):
             pending.set()
         self.cache.pop(mid, None)
@@ -92,9 +93,10 @@ class Forums:
 
     def valid(self, d, scope="public"):
         parent = self.o.guild.get_channel(d["source"])
-        if d["mid"] in self.removed or not self.visible(parent, scope):
+        tid = d.get("thread", d["mid"])
+        if tid in self.removed or not self.visible(parent, scope):
             return False
-        t = getattr(self.o.guild, "get_thread", lambda _: None)(d["mid"])
+        t = getattr(self.o.guild, "get_thread", lambda _: None)(tid)
         return not isinstance(t, discord.Thread) or (
             t.parent_id == parent.id
             and not t.is_private()
@@ -186,7 +188,7 @@ class Forums:
             or (m.author.bot and m.author.id != self.o.bot.user.id and label != "유저사례")
         ):
             return None
-        if HIDDEN.search(m.content[:45]) or m.content.lstrip().startswith(
+        if community.HIDE.search(m.content) or HIDDEN.search(m.content[:45]) or m.content.lstrip().startswith(
             ("//", "!", "/")
         ):
             return None
@@ -281,10 +283,13 @@ class Forums:
             or not self.o.guild
         ):
             return []
-        keys = terms(q)
+        from .relevance import category, focus_words
+        team, char = bool(TEAM.search(q)), bool(CHAR.search(q))
+        if category(q) or not (team or char):
+            return []
+        keys = [word for word in focus_words(q) if word not in GENERIC]
         if not keys:
             return []
-        team, char = bool(TEAM.search(q)), bool(CHAR.search(q))
         ids = (GROUP, CAST) if team else (CAST, GROUP)
         found = []
         async with self.lock:
@@ -311,8 +316,9 @@ class Forums:
                     return max((len(k) for k in keys if k in name), default=0)
 
                 ordered = sorted(ts, key=score, reverse=True)
-                for t in ordered[: (3 if direct else 2)]:
-                    if not score(t) and not direct:
+                for t in ordered:
+                    # 제목에 없는 정보는 공통 본문 검색에서 다룬다.
+                    if not score(t):
                         break
                     data = await self.read(t)
                     if not data or not any(k in data[0].casefold() for k in keys):

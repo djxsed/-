@@ -101,7 +101,16 @@ async def media(o, ch, text, mode, key="", attachment=None):
     raise Notice("공지 효과를 만들 수 없어요. 파일 첨부 권한을 확인해 주세요.")
 
 
-async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, edit=0):
+def checked_role(o, ch, rid):
+    role = o.guild.get_role(rid)
+    if role is None or role.guild.id != o.gid or role.is_default() or rid == o.gid:
+        raise Notice("전체 역할은 사용할 수 없어요. 서버에 있는 역할 하나를 골라 주세요.")
+    if not role.mentionable and not ch.permissions_for(o.guild.me).mention_everyone:
+        raise Notice("봇이 그 역할을 멘션할 수 없어요. 해당 역할과 채널의 멘션 권한을 확인해 주세요.")
+    return role
+
+
+async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, edit=0, *, mention_role_id=None):
     endpoint(o, ch.id)
     if not text.strip() or clip(text, 1900) != text:
         raise Notice("본문은 공백을 제외하고 1~1,900자까지 입력해 주세요.")
@@ -140,6 +149,13 @@ async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, e
     if edit:
         msg = await ch.get_partial_message(edit).edit(**opts)
     else:
+        if mention_role_id is not None:
+            # 이미지/문안 준비 도중 삭제된 역할도 확인한다. AI 출력에는 멘션 권한이 없다.
+            role = checked_role(o, endpoint(o, ch.id), mention_role_id)
+            opts["content"] = f"{role.mention}\n{discord.utils.escape_mentions(text)}"
+            opts["allowed_mentions"] = discord.AllowedMentions(
+                users=False, roles=[role], everyone=False, replied_user=False
+            )
         msg = await ch.send(opts.pop("content"), **opts)
         await o.pool.execute(
             "INSERT INTO academy_events.posts VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
@@ -149,7 +165,7 @@ async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, e
             kind,
         )
     await o.audit(
-        actor, kind + (" 수정" if edit else " 게시"), {"채널": ch.id, "게시": msg.id}
+        actor, kind + (" 수정" if edit else " 게시"), {"채널": ch.id, "게시": msg.id, **({"멘션역할": mention_role_id} if mention_role_id and not edit else {})}
     )
     return msg
 

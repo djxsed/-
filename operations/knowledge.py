@@ -36,6 +36,8 @@ def sanitized(s, n=1200):
 
 
 def link(gid, d):
+    if d.get("thread"):
+        return f"https://discord.com/channels/{gid}/{d['thread']}/{d['mid']}"
     if d.get("forum"):
         return f"https://discord.com/channels/{gid}/{d['mid']}/{d['mid']}"
     return (
@@ -141,7 +143,7 @@ class Knowledge:
         return False
 
     async def message_text(self, m, ch, label, members):
-        if label in community.KINDS:
+        if label in community.KINDS or label in {"유저이벤트", "역극", "신청서"}:
             text = community.extract(m, label)
             return (community.prefix(label) + text) if text else ""
         if m.webhook_id or m.author.bot or not m.content:
@@ -370,8 +372,19 @@ class Knowledge:
         if d["source"] <= 0:
             return True
         ch = self.ops.guild.get_channel(d["source"])
+        if not ch or d["source"] in self.ops.cfg.get("source_removed", []) or (
+                self.ops.cfg.get("discovery_channels", {}).get(str(d["source"]))=="제외"
+                or d.get("mid") in self.ops.center.deleted):
+            return False
+        if d.get("thread"):
+            from .thread_search import valid
+            if not valid(self,d,ch):
+                return False
         if not readable(ch, audience, final=True):
             return False
+        if d.get("unlisted"):
+            return bool(d.get("thread") and self.discovery.allowed(ch)
+                        and not self.ops.cfg.get("sources", {}).get(str(ch.id)))
         if d.get("label") in community.KINDS:
             cfg = self.ops.cfg.get("sources", {}).get(str(d["source"]), {})
             if cfg.get("label") != d["label"] or cfg.get("scope") != "public":
@@ -388,7 +401,8 @@ class Knowledge:
                 return False
         return self.allowed(ch, "public")
 
-    async def search(self, q, kind, local=True, n=5, *, history=True, audience=None, deeper=False):
+    async def search(self, q, kind, local=True, n=5, *, history=True, audience=None, deeper=False,
+                     exclude_mids=(), explicit=False):
         o = self.ops
         admin = kind in ("server", "meeting", "analysis")
         priority = (
@@ -412,15 +426,28 @@ class Knowledge:
                     rows.append(
                         dict(source=0, mid=0, label=label, body=value[j : j + 780])
                     )
+        from .relevance import match_score, specific, unusable
+        from .history import Evidence
+        ev = Evidence(q, excluded=exclude_mids)
+        extended = kind in ("qa", "ticket", "public", "meeting", "analysis", "server")
+        if kind in ("npc", "event") and ev.named:
+            extended = True
         query = tokens(q)
         scores = []
         member_hits = []
         access = {}
         for i, row in enumerate(rows):
+            if row.get("mid") in ev.excluded:
+                continue
             if row["source"] > 0:
                 ch = o.guild.get_channel(row["source"])
                 if not self.allowed(ch, row.get("scope", "public")):
                     continue
+                if (ch.id in o.cfg.get("source_removed", []) or
+                        o.cfg.get("discovery_channels", {}).get(str(ch.id)) == "제외"
+                        or row["mid"] in self.ops.center.deleted):
+                    continue
+                ev.channel_names[ch.id] = ch.name
                 cfg = o.cfg.get("sources", {}).get(str(ch.id), {})
                 if "scope" in row and (cfg.get("scope") != row["scope"] or cfg.get("label") != row["label"]):
                     continue
@@ -441,48 +468,51 @@ class Knowledge:
                 for p in priority
             ):
                 continue
+            if ev.category and (row.get("priority") or row.get("source") in (1358058080926957618,1359473034418847744)):
+                continue
+            if ev.category=="bot" and row["label"] not in {"FAQ","질문 기준","공지","규정"}:
+                continue
+            if ev.named and not specific(ev.words,row["body"]):
+                continue
+            if extended and unusable(q, row["body"]):
+                continue
+            bonus = 10 * ev.weight(row) + match_score(ev.words, row["body"])
+            exact = bool(ev.words and specific(ev.words, row["body"]))
             if row["label"] in community.KINDS:
                 channel_name = ch.name if row["source"] > 0 else ""
                 score = community.rank(row, q, kind, query, channel_name)
-                if score:
-                    member_hits.append((score, -i, row))
+                if score or (exact and extended):
+                    member_hits.append((score+bonus, -i, row))
                 continue
             hit = tokens(row["label"] + " " + row["body"]) & query
-            if hit:
-                scores.append((sum(min(10, len(w)) for w in hit), -i, row))
+            if hit or (exact and extended):
+                scores.append((bonus+sum(min(10, len(w)) for w in hit), -i, row))
         ranked = sorted(scores, reverse=True)
         extra = sorted(member_hits, reverse=True)
-        if ranked and not any(h.search(q) for h in community.HINTS.values()):
+        if ranked and not ev.category and not any(h.search(q) for h in community.HINTS.values()):
             ranked = ranked[:1] + sorted(ranked[1:] + extra, reverse=True)
         else:
             ranked = sorted(ranked + extra, reverse=True)
         best = (priority + [x[2] for x in ranked])[:n]
         if not history or not o.pool or not q.strip() or n <= 0:
             return best
-        if kind in ("qa", "ticket", "public", "meeting", "analysis", "server"):
-            from .history import Evidence
-            ev = Evidence(q)
-            # n은 최종 전달 자료 수다. 검색은 처음 세 후보를 본 뒤 부족한 근거를 계속 찾는다.
-            initial = [x[2] for x in extra[:3]]
-            first = [item[2] for item in ranked if item[2]["label"] not in community.KINDS or item[2] in initial]
-            best = (priority + first)[:n]
-            if ev.words:
-                for doc in priority + initial + best:
-                    ev.add(doc)
-                if not ev.enough() or deeper:
-                    for _, _, doc in ranked:
-                        ev.add(doc)
-                        if ev.enough() and not deeper:
-                            break
-                    if not ev.enough() or deeper:
-                        try:
-                            await self.history.find(ev, kind, audience, force=deeper)
-                        except (discord.HTTPException, discord.RateLimited, OSError) as exc:
-                            self.history.failed(exc)
-                            logging.getLogger("academy").info("과거 자료 조회 보류 · %s", type(exc).__name__)
-                    best = ev.result(n)
-                if ev.enough():
-                    return best
+        if extended and ev.words and ev.category != "bot":
+            # n은 모델에 전달할 개수다. 메모리 색인의 모든 일치 문서를 먼저 비교한다.
+            for doc in priority:
+                ev.add(doc)
+            for _, _, doc in ranked:
+                ev.add(doc)
+            follow = bool(re.search("댓글|스레드|포스트|후속|이어",q)) or (
+                ev.named and any(d.get("forum") for _,d in ev.rows))
+            if not ev.enough() or deeper or follow or ev.named:
+                try:
+                    await self.history.find(ev, kind, audience, force=deeper, follow=follow)
+                except (discord.HTTPException, discord.RateLimited, OSError) as exc:
+                    self.history.failed(exc)
+                    logging.getLogger("academy").info("과거 자료 조회 보류 · %s", type(exc).__name__)
+            best = ev.result(n)
+            if ev.enough() or (ev.named and any(d.get("thread") for d in best) and not ev.facets):
+                return best
         elif priority:
             return best
         # 질문 본문·규칙·공개 문서에 이미 있는 단어는 Discord에 다시 요청하지 않는다.
@@ -498,7 +528,17 @@ class Knowledge:
                 ],
             ]
         )
-        live = await self.discovery.find(q, known, kind)
+        if ev.category=="bot":
+            return best
+        if extended and ev.words and (ev.named or explicit):
+            # 목록이나 약한 일치가 공개 검색의 키워드를 지우지 않게 한다.
+            known = ""
+        live = await self.discovery.find(q, known, kind, **({"explicit": True} if explicit else {}))
+        if extended and ev.words:
+            for doc in live:
+                if not any(mid in ev.excluded for _,mid in doc.get("evidence", ())):
+                    ev.add(doc)
+            return ev.result(n)
         if not live:
             return best
         if any(d.get("historical") or d.get("priority") for d in best):

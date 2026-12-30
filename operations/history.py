@@ -10,9 +10,11 @@ import discord
 
 from . import community
 from .audience import readable
-from .discovery import terms, norm, DEF, DOUBT, FORBID
+from .discovery import norm, DEF, DOUBT, FORBID
 from .forums import SPECIAL, HIDDEN, MEMBER, TEAM, CHAR
 from .visibility import sensitive
+from .relevance import (category, focus_words, channel_weight, match_score, descriptive, specific,
+                        compact, content_only, unusable, DETAIL)
 
 OLD = re.compile(r"예전|옛날|당시|과거|이전|지난|오래전|작년|재작년|그때|20\d\d년|초창기|최초")
 IGNORE = {"어떻게", "어디서", "무슨", "무엇", "설명", "기록", "과거", "관련", "포스트", "질문", "이벤트", "알려줄", "대해서", "다시", "어땠", "그때", "말해", "당시", "예전", "시절", "있었어", "찾아", "그거", "최근", "이전", "지난번", "포럼", "알려줘요", "했어", "뭐였어", "어땠어", "뭐였지", "났어", "어떻게"}
@@ -23,7 +25,7 @@ FACETS = (
     r"장소|어디|위치",
     r"참여자|참가자|등장인물|주연|멤버",
 )
-FINDINGS = re.compile(r"모르|몰라|불명|알 수 없|확인되지 않|확인할 수 없|기억이 안|정보가 없|근거가 없")
+FINDINGS = re.compile(r"모르|몰라|불명|알 수 없|확인되지 않|확인할 수 없|기억이 안|정보가 없|근거가 없|확인하기 어려|확인하기 힘|설명되어 있지|설명이 없|소개글이 필요|자료가 부족|자료에는.{0,32}없")
 ERRORS = (discord.HTTPException, discord.RateLimited, OSError, discord.InvalidData)
 log = logging.getLogger("academy")
 
@@ -33,63 +35,116 @@ def identity(doc):
 
 
 class Evidence:
-    """키워드가 단지 언급됐는지, 물어본 내용까지 설명하는지를 구분한다."""
-    def __init__(self, question):
+    """검색 중단 기준과 모델에 넘길 자료 수를 분리한다."""
+    def __init__(self, question, *, excluded=()):
         self.q = norm(question)
-        raw = terms(question, limit=8)
+        self.category = category(question)
+        raw = focus_words(question)
         self.facets = [re.compile(f) for f in FACETS if re.search(f, self.q)]
         self.words = [w for w in raw if w not in IGNORE and not OLD.fullmatch(w)
                       and not any(f.search(w) for f in self.facets)]
         self.words = self.words or [w for w in raw if not OLD.fullmatch(w) and w not in IGNORE]
         self.historical = bool(OLD.search(self.q))
+        self.named = self.category in ("event", "species") and bool(self.words)
+        self.thread_hits = set()
         self.rows = []
         self.seen = set()
-        self.literals = set()
         self.explained = set()
         self.covered = set()
         self.old_match = False
+        self.excluded = set(excluded)
+        self.channel_names = {}
+        self.want_chat = bool(community.HINTS["유저소통"].search(self.q))
+        self.targeted = False
+        self.partial = False
+
+    def weight(self, doc):
+        return channel_weight(self.q, doc["label"], self.channel_names.get(doc["source"], ""))
 
     def add(self, doc, *, older=False):
         key = identity(doc)
-        if key in self.seen and key[0] > 0:
+        if doc["mid"] in self.excluded:
+            return
+        if key in self.seen and key[0] > 0 and not doc.get("thread"):
+            return
+        body = content_only(doc["body"])
+        if unusable(self.q, body):
+            return
+        flat = compact(body)
+        hits = {w for w in self.words if compact(w) in flat}
+        if self.named and not specific(self.words, body):
+            return
+        if not hits and not doc.get("priority"):
             return
         self.seen.add(key)
-        body = norm(doc["body"]).removeprefix(norm(community.prefix(doc["label"])))
-        if body in self.literals:
-            return
-        self.literals.add(body)
-        hits = {w for w in self.words if w in body}
         facets = {x for x in self.facets if x.search(body)}
-        # 질문을 그대로 인용한 글, 단순 언급, 모른다는 답은 탐색을 끝낼 근거가 아니다.
-        clear = bool(hits and len(body.strip()) >= 8 and not FINDINGS.search(body)
-                     and (not DOUBT.search(body) or DEF.search(body) and not body.endswith(("?", "？"))))
-        if clear and (DEF.search(body) or facets or len(body) >= 24):
+        title = doc.get("title") or (body.split("\n", 1)[0] if doc.get("forum") else "")
+        post = bool(doc.get("thread") or doc.get("forum"))
+        matched_title = bool(title and specific(self.words, title))
+        weight = self.weight(doc)
+        # 문장 길이만으로 근거를 확정하지 않는다. 메타데이터/제목을 뺀 실제 본문도 확인한다.
+        content = content_only(doc.get("text") or (body.partition("\n")[2] if post and "\n" in body else body))
+        chat = doc["label"] == "유저소통" and not self.want_chat and not post
+        clear = bool(hits and content and not FINDINGS.search(content)
+                     and descriptive(self.q, body, self.words)
+                     and not unusable(self.q, content)
+                     and not (DOUBT.search(content) and not DEF.search(content) and not post)
+                     and (len(compact(content))>=6 or facets or DEF.search(content)))
+        if self.named and (not clear or (post and not specific(self.words,content) and
+                not (DETAIL.search(content) or DEF.search(content) or facets
+                     or re.search(r"목표|저지|임무|구출|협력|진행|탈출|출발|전투|보호|가담|잠입|파괴|추적|참여|시작|소속|서식|체질|생존|종족|이벤트", content)))):
+            return
+        if chat and (not clear or (self.named and not (
+                facets or DEF.search(content) or DETAIL.search(content) or
+                re.search("이벤트|종족|작전|행사|진행|도전|시작|종료", content)))):
+            return
+        # 일반 채팅은 보조 자료다. 전용 채널과 포스트를 보기 전에 검색이 끝나면 안 된다.
+        if clear and not chat and (post or DEF.search(body) or facets or len(flat)>=12 or weight):
             self.explained.update(hits)
             self.covered.update(facets)
             self.old_match |= older
-        value = (bool(doc.get("priority")), bool(clear and facets), bool(clear and older and self.historical),
-                 bool(clear), len(hits), bool(DEF.search(body)), len(facets))
+            self.targeted |= bool(weight or doc.get("priority") or matched_title)
+        value = (bool(clear), bool(clear and facets), bool(doc.get("priority")), not chat,
+                 len(hits), weight, matched_title, post, bool(older and self.historical),
+                 match_score(self.words, body), bool(DETAIL.search(content)), bool(DEF.search(content)),
+                 bool(doc.get("thread")), min(len(content), 320))
         self.rows.append((value, doc))
 
     def enough(self):
         return (bool(self.words) and self.explained.issuperset(self.words)
-                and self.covered.issuperset(self.facets) and (not self.historical or self.old_match))
+                and self.covered.issuperset(self.facets) and (not self.historical or self.old_match)
+                and (not self.named or self.targeted))
 
     def result(self, n):
-        # 서로 다른 키워드나 질문 부분을 설명하는 근거를 먼저 남긴다.
-        chosen, other = [], []
+        # 같은 글의 색인·원문·재인용은 한 번만, 동급의 잡담은 서로 다른 화자를 먼저.
+        chosen, rest, extra = [], [], []
         missing, details = set(self.words), set(self.facets)
+        keys, literals, authors = set(), set(), set()
         for value, doc in sorted(self.rows, key=lambda pair: pair[0], reverse=True):
-            body = norm(doc["body"])
-            hits = {word for word in missing if word in body}
-            covered = {facet for facet in details if facet.search(body)}
-            if doc.get("priority") or (value[3] and (hits or covered)):
+            body = content_only(doc["body"])
+            key = identity(doc)
+            text = compact(body)
+            if (key[0] > 0 and key in keys) or text in literals:
+                continue
+            if (not self.want_chat and doc["label"]=="유저소통" and
+                    not (doc.get("thread") or doc.get("forum")) and self.enough()):
+                continue
+            keys.add(key)
+            literals.add(text)
+            hits = {w for w in missing if compact(w) in text}
+            covered = {f for f in details if f.search(body)}
+            author = doc.get("author_id")
+            if doc.get("priority") or (value[0] and (hits or covered)):
                 chosen.append(doc)
                 missing.difference_update(hits)
                 details.difference_update(covered)
+            elif author and author in authors and not (doc.get("thread") or doc.get("forum")):
+                extra.append(doc)
             else:
-                other.append(doc)
-        return (chosen + other)[:n]
+                rest.append(doc)
+            if author:
+                authors.add(author)
+        return (chosen + rest + extra)[:n]
 
 
 class History:
@@ -99,9 +154,22 @@ class History:
         # 제한으로 끊긴 탐색은 같은 키워드에서 다음 페이지부터 계속한다.
         self.positions = OrderedDict()
         self.cache = OrderedDict()
+        self.thread_versions = OrderedDict()
 
     def reset(self):
         self.cache.clear()
+
+    def thread_change(self, tid, *, modified=False, parent=None):
+        # 인용 중인 댓글과 같은 포스트의 검색 결과만 버린다.
+        for key, (_, docs, _) in list(self.cache.items()):
+            if ((not docs and parent and any(cid==parent for cid,_,_ in key[2]))
+                    or any(d.get("thread")==tid or d.get("forum") and d["mid"]==tid for d in docs)):
+                self.cache.pop(key, None)
+        if modified:
+            self.thread_versions[tid] = time.monotonic_ns()
+            self.thread_versions.move_to_end(tid)
+            if len(self.thread_versions)>2048:
+                self.thread_versions.popitem(last=False)
 
     def remember(self, key, position):
         self.positions[key] = position
@@ -114,10 +182,23 @@ class History:
         admin = kind in ("server", "meeting", "analysis")
         sources = dict(o.cfg.get("sources", {}))
         for cid, name in SPECIAL.items():
-            if (TEAM if "집단" in name else CHAR).search(ev.q):
+            if not ev.category and (TEAM if "집단" in name else CHAR).search(ev.q):
                 sources.setdefault(str(cid), dict(label=name, scope="public", latest=False))
+        # 명시 등록이 없는 포럼은 공개 검색 설정과 열람 범위를 동시에 만족할 때만 보조로 쓴다.
+        if kind in {"qa","ticket","public","meeting","analysis","server"} and ev.words:
+            public_forums = getattr(o.guild,"forums",())
+            for ch in public_forums if isinstance(public_forums,(tuple,list)) else ():
+                if str(ch.id) in sources or ch.id in SPECIAL:
+                    continue
+                if (self.kb.discovery.allowed(ch) and readable(ch, audience) and
+                        (channel_weight(ev.q, "", ch.name) or match_score(ev.words, ch.name)
+                         or o.cfg.get("discovery_channels",{}).get(str(ch.id))=="우선"
+                         or any(specific(ev.words, t.name) for t in ch.threads))):
+                    sources[str(ch.id)] = dict(label="공개 포스트",scope="public",unlisted=True)
         for key, cfg in sources.items():
             cid = int(key)
+            if cid in SPECIAL and ev.category:
+                continue
             if (cfg.get("latest") or cid in o.cfg.get("source_removed", [])
                     or o.cfg.get("discovery_channels", {}).get(key) == "제외"):
                 continue
@@ -147,91 +228,133 @@ class History:
             if ev.enough():
                 return
 
-    async def find(self, ev, kind, audience, *, force=False):
+    async def find(self, ev, kind, audience, *, force=False, follow=False):
         o = self.o
         if (not o.pool or not o.guild or not ev.words or kind not in
-                {"qa", "ticket", "public", "meeting", "analysis", "server"}
+                {"qa", "ticket", "public", "meeting", "analysis", "server", "event", "npc"}
                 or sensitive(ev.q) or FORBID.search(ev.q)):
             return
         if kind == "server":
             await self.summaries(ev)
-            if ev.enough() and not force:
+            if ev.enough() and not force and not ev.named:
                 return
         if o.cfg.get("discovery_mode") == "끔":
             return
+
         channels = list(self.channels(ev, kind, audience))
         if not channels:
             return
+        ev.channel_names.update((ch.id, ch.name) for ch, _ in channels)
+
         def order(pair):
             ch, cfg = pair
             hint = community.HINTS.get(cfg["label"])
-            return (ch.id in SPECIAL, any(w in norm(ch.name) for w in ev.words),
-                    bool(hint and hint.search(ev.q)), isinstance(ch, discord.ForumChannel))
+            return (ch.id in SPECIAL, channel_weight(ev.q,cfg["label"],ch.name),
+                    match_score(ev.words, ch.name), bool(hint and hint.search(ev.q)),
+                    o.cfg.get("discovery_channels", {}).get(str(ch.id)) == "우선",
+                    isinstance(ch, discord.ForumChannel), not cfg.get("unlisted"),
+                    cfg["label"] != "유저소통")
         channels.sort(key=order, reverse=True)
         key = (kind, ev.q, tuple((ch.id, cfg["scope"], cfg["label"]) for ch,cfg in channels))
         async with self.lock:
             prior = self.cache.get(key)
             if prior and prior[0] > time.monotonic():
                 for doc in prior[1]:
-                    if kind in ("server", "meeting", "analysis") or self.kb.usable(doc, audience=audience):
-                        ev.add(doc, older=True)
-                if not force and (prior[2] or ev.enough()):
+                    if (doc["mid"] not in o.center.deleted and
+                        (kind in ("server","meeting","analysis") or self.kb.usable(doc,audience=audience))):
+                        ev.add(doc,older=True)
+                if not force and prior[2] and ev.enough():
                     return
-            rev = self.kb.rev
-            old = len(ev.rows)
-            sources = {ch.id:(ch,cfg) for ch,cfg in channels}
-            # 이전 버전과 삭제된 글의 본문은 모델에 주지 않는다. 최신 원문만 재확인한다.
-            hints = await o.pool.fetch(
-                """SELECT source,mid,max(stamp) AS ts FROM academy_events.docs
-                    WHERE guild=$1 AND source=ANY($2::bigint[])
-                    AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS x(word)
-                          WHERE strpos(lower(body),x.word)>0)
-                    GROUP BY source,mid ORDER BY ts DESC""", o.gid, list(sources), ev.words)
+            rev, old = self.kb.rev, len(ev.rows)
             attempted = set(ev.seen)
-            hint_key = ("db", tuple(sources), tuple(ev.words))
-            start = self.positions.get(hint_key, 0)
-            if start >= len(hints):
-                start = 0
-            for number, hint in enumerate(hints[start:], start):
-                if "source" not in hint or "mid" not in hint:
-                    continue
-                pair = sources.get(hint["source"])
-                if not pair or (hint["source"],hint["mid"]) in attempted:
-                    continue
-                if not self.kb.discovery.available():
-                    self.remember(hint_key, number)
-                    break
-                ch, cfg = pair
-                mid = hint["mid"]
-                attempted.add((ch.id, mid))
-                try:
-                    if isinstance(ch, discord.ForumChannel):
-                        t = o.guild.get_thread(mid) or await o.guild.fetch_channel(mid)
-                        if isinstance(t, discord.Thread) and t.parent_id == ch.id:
-                            await self.post(ev, ch, cfg, t)
-                    else:
-                        await self.message(ev, ch, cfg, await ch.fetch_message(mid))
-                except ERRORS as exc:
-                    self.failed(exc)
-                if ev.enough() and len(ev.rows)>old:
-                    self.positions.pop(hint_key, None)
-                    break
-            else:
-                self.positions.pop(hint_key, None)
+            before = self.kb.discovery.counts["조회"]
+            # 전용 채널을 선택한 뒤 그 안의 포스트와 보관 글부터 읽는다.
+            groups = ({}, {}, {})
+            for ch, cfg in channels:
+                special, weight, match, hint, selected, forum, *_ = order((ch,cfg))
+                primary = special or weight >= 5 or match or hint or selected
+                tier = 0 if primary else 1 if forum or cfg["label"]!="유저소통" else 2
+                groups[tier][ch.id] = (ch,cfg)
+            from .thread_search import candidates
 
             def found():
-                return ev.enough() and (not force or len(ev.rows) > old)
-            if not found():
+                return ev.enough() and (not (force or follow) or len(ev.rows)>old)
+
+            for sources in groups:
+                if not sources:
+                    continue
+                await candidates(self, ev, sources, force or follow)
+                if found():
+                    break
+                await self.hints(ev, sources, attempted, found)
+                if found():
+                    break
                 await self.probe(ev, sources, found, attempted)
+                if found() or not self.kb.discovery.room():
+                    break
             if rev != self.kb.rev:
                 del ev.rows[old:]
                 return
-            fresh = [d for _,d in ev.rows[old:]]
-            previous = prior[1] if prior and prior[0] > time.monotonic() else []
-            if fresh or found() or (self.kb.discovery.pause <= time.monotonic() and not self.positions):
-                self.cache[key] = (time.monotonic()+120, (previous+fresh), found() or not self.positions)
+            # 빈 결과와 미완료 페이지를 '검색 완료'로 캐시하지 않는다.
+            fresh = [d for d in ev.result(12) if d.get("historical") and d["source"]>0]
+            if fresh:
+                self.cache[key] = (time.monotonic()+120, fresh, found() and not ev.partial)
+                self.cache.move_to_end(key)
                 if len(self.cache)>64:
                     self.cache.popitem(last=False)
+            if self.kb.discovery.room():
+                count = self.kb.discovery.counts["조회"] - before
+                self.kb.discovery.status = f"관련 채널 {len(channels)}개 · 추가 조회 {count}회 · " + (
+                    "설명 확인" if found() else "추가 확인 필요")
+
+    async def hints(self, ev, sources, attempted, found):
+        """지난 색인은 위치 힌트로만 쓰고, 새 글 순서보다 제목 전체와 관련 채널을 우선한다."""
+        o = self.o
+        ids = [cid for cid, (_,cfg) in sources.items() if not cfg.get("unlisted")]
+        if not ids or not self.kb.discovery.room():
+            return
+        query = list(dict.fromkeys([*ev.words, *[p for w in ev.words for p in w.split() if len(p)>1]]))
+        hints = await o.pool.fetch(
+            """SELECT source,mid,max(stamp) AS ts FROM academy_events.docs
+               WHERE guild=$1 AND source=ANY($2::bigint[])
+               AND EXISTS (SELECT 1 FROM unnest($3::text[]) AS x(word)
+                           WHERE strpos(lower(body),x.word)>0)
+               GROUP BY source,mid ORDER BY bool_or(strpos(lower(body),$4)>0) DESC,
+                       array_position($2::bigint[],source),ts DESC,mid DESC""",
+            o.gid, ids, query, " ".join(ev.words))
+        key = ("db", tuple(ids), tuple(ev.words))
+        start = self.positions.get(key,0)
+        if start>=len(hints):
+            start=0
+        # 일반 대화의 같은 단어 수백 건이 포럼과 다른 채널의 조회 기회를 소진하지 않게 한다.
+        reads = 0
+        for number,hint in enumerate(hints[start:],start):
+            if "source" not in hint or "mid" not in hint:
+                continue
+            cid,mid = hint["source"],hint["mid"]
+            if (cid not in ids or (cid,mid) in attempted or mid in ev.excluded or mid in o.center.deleted):
+                continue
+            if reads>=4 or not self.kb.discovery.room():
+                self.remember(key,number)
+                ev.partial=True
+                return
+            ch,cfg = sources[cid]
+            attempted.add((cid,mid))
+            reads += 1
+            try:
+                if isinstance(ch,discord.ForumChannel):
+                    t = o.guild.get_thread(mid)
+                    if t is None and self.kb.discovery.available():
+                        t = await o.guild.fetch_channel(mid)
+                    if isinstance(t,discord.Thread) and t.parent_id == ch.id:
+                        await self.post(ev,ch,cfg,t)
+                elif self.kb.discovery.available():
+                    await self.message(ev,ch,cfg,await ch.fetch_message(mid))
+            except ERRORS as exc:
+                self.failed(exc)
+            if found():
+                break
+        self.positions.pop(key,None)
 
     def failed(self, exc):
         if isinstance(exc, discord.RateLimited) or getattr(exc,"status",None)==429:
@@ -240,17 +363,22 @@ class History:
             self.kb.forums.pause = self.kb.discovery.pause
 
     async def message(self, ev, ch, cfg, m):
-        if getattr(m,"channel",ch).id != ch.id or m.webhook_id:
+        if (getattr(m,"channel",ch).id != ch.id or m.webhook_id or m.id in ev.excluded
+                or m.id in self.o.center.deleted or (unusable(ev.q,m.content or "") and not getattr(m,"embeds",None))):
             return
         text = await self.kb.message_text(m, ch, cfg["label"], {})
-        if text and any(w in norm(text) for w in ev.words):
+        if text and match_score(ev.words,text):
             ev.add(dict(source=ch.id, mid=m.id, scope=cfg["scope"], label=cfg["label"],
-                        body=text, historical=True), older=True)
+                        body=text, author_id=m.author.id, historical=True), older=True)
 
     async def post(self, ev, ch, cfg, thread):
         f = self.kb.forums
         if (thread.parent_id != ch.id or thread.is_private() or thread.id in f.removed
                 or HIDDEN.search(thread.name) or any(HIDDEN.search(t.name) for t in thread.applied_tags)):
+            return
+        from .thread_search import inspect_thread
+        await inspect_thread(self,ev,ch,cfg,thread)
+        if cfg.get("unlisted") or not isinstance(ch,discord.ForumChannel) or thread.id in ev.thread_hits:
             return
         data = await f.read(thread)
         if not data:
@@ -259,7 +387,7 @@ class History:
         label = cfg["label"]
         if not staff and label not in MEMBER and ch.id not in SPECIAL:
             return
-        if not any(w in norm(text) for w in ev.words):
+        if not match_score(ev.words,text):
             return
         if label in community.KINDS:
             text = community.prefix(label)+text
@@ -276,11 +404,13 @@ class History:
         tasks = []
         fallback = []
         for ch, cfg in sources.values():
-            if isinstance(ch,discord.ForumChannel):
+            if isinstance(ch,discord.ForumChannel) or (
+                isinstance(ch,discord.TextChannel) and (ev.named or getattr(ch,"threads",None)
+                or re.search(r"스레드|댓글|포스트",ev.q))):
                 tasks.append(self.forum_pages(ev,ch,cfg,attempted,found))
         if text:
             tasks.append(self.keyword_pages(ev,text,sources,attempted,found,fallback))
-        while tasks and not found():
+        while tasks and not found() and self.kb.discovery.room():
             next_pass = []
             for stream in tasks:
                 if found():
@@ -304,7 +434,11 @@ class History:
             fallback.extend(ids)
             yield
             return
-        for word in ev.words:
+        verified = False
+        parts = [part for word in ev.words for part in word.split() if len(part)>=2]
+        phrase = " ".join(ev.words)
+        words = list(dict.fromkeys(([phrase] if len(phrase)<=48 else []) + ev.words + parts))
+        for word in words:
             for pos in range(0, len(ids), 72):
                 group = ids[pos:pos+72]
                 key = ("keyword",word,tuple(group))
@@ -325,38 +459,45 @@ class History:
                         d.pause = time.monotonic()+max(1,float(result.get("retry_after",2)))
                         return
                     mids = []
-                    for row in result.get("messages") or []:
-                        for item in row if isinstance(row,list) else [row]:
-                            try:
-                                cid,mid = int(item["channel_id"]),int(item["id"])
-                            except (TypeError,KeyError,ValueError):
-                                continue
-                            if cid not in group or (cursor and mid>=cursor):
-                                continue
-                            mids.append(mid)
-                            if ((cid,mid) in attempted or item.get("webhook_id") or
-                                    word not in norm(item.get("content") or "")):
-                                continue
-                            if posts is not None:
-                                thread = posts[cid]
-                                post_key = (thread.parent_id, thread.id)
-                                if post_key not in attempted:
-                                    attempted.add(post_key)
-                                    await self.post(ev, *sources[thread.parent_id], thread)
-                                    if found():
-                                        return
-                                continue
-                            if not d.available():
-                                return
+                    rows = [item for row in result.get("messages") or []
+                            for item in (row if isinstance(row, list) else [row]) if isinstance(item,dict)]
+                    # Discord의 시간순 응답 안에서도 완전 일치와 설명문을 먼저 검토한다.
+                    def rank(item):
+                        text = item.get("content") or ""
+                        return (specific(ev.words,text),match_score(ev.words,text),bool(DETAIL.search(text)))
+                    for item in sorted(rows,key=rank,reverse=True):
+                        try:
+                            cid,mid = int(item["channel_id"]),int(item["id"])
+                        except (TypeError,KeyError,ValueError):
+                            continue
+                        if cid not in group or (cursor and mid>=cursor):
+                            continue
+                        mids.append(mid)
+                        body = item.get("content") or ""
+                        if ((cid,mid) in attempted or item.get("webhook_id") or mid in ev.excluded
+                                or mid in self.o.center.deleted or unusable(ev.q,body)
+                                or not match_score(ev.words, body)
+                                or (posts is None and ev.named and not specific(ev.words,body))):
+                            continue
+                        verified = True
+                        if posts is not None:
+                            thread = posts[cid]
+                            from .thread_search import inspect_thread
                             attempted.add((cid,mid))
-                            ch,cfg = sources[cid]
-                            try:
-                                await self.message(ev,ch,cfg,await ch.fetch_message(mid))
-                            except discord.NotFound:
-                                continue
+                            await inspect_thread(self,ev,*sources[thread.parent_id],thread,mid=mid)
                             if found():
                                 return
-                            self.remember(key,mid)
+                            continue
+                        if not d.available():
+                            return
+                        attempted.add((cid,mid))
+                        ch,cfg = sources[cid]
+                        try:
+                            await self.message(ev,ch,cfg,await ch.fetch_message(mid))
+                        except discord.NotFound:
+                            continue
+                        if found():
+                            return
                     if not mids or (len(mids)<15 and int(result.get("total_results") or 0)<=len(mids)):
                         self.positions.pop(key,None)
                         break
@@ -365,19 +506,32 @@ class History:
                     yield
                 yield
 
+        # 어절 분리 때문에 검색 API가 빈 페이지를 반환하면 관련 채널 원문도 살핀다.
+        if posts is None and not verified and not found():
+            for cid in ids:
+                ch,cfg = sources[cid]
+                if (channel_weight(ev.q,cfg["label"],ch.name) or match_score(ev.words,ch.name)
+                        or (ev.named and cfg["label"]=="유저소통")):
+                    fallback.append(cid)
+            if fallback:
+                yield
+
     async def chat_pages(self, ev, ch, cfg, attempted, found):
         # 검색 API가 지원되지 않는 경우에도 before로 계속 이전 기록을 읽는다.
         key = ("chat",ch.id,tuple(ev.words))
         before = self.positions.get(key)
         while not found() and self.kb.discovery.available():
-            rows = [m async for m in ch.history(limit=100, before=discord.Object(id=before) if before else None)]
+            stream = ch.history(limit=100, before=discord.Object(id=before) if before else None)
+            if not hasattr(stream,"__aiter__"):
+                return
+            rows = [m async for m in stream]
             if not rows or (before and rows[-1].id>=before):
                 self.positions.pop(key,None)
                 return
             for m in rows:
                 if (ch.id,m.id) in attempted:
                     continue
-                if not any(w in norm(m.content or "") for w in ev.words) and cfg["label"] not in ("유저사례","기타"):
+                if not match_score(ev.words,m.content or "") and cfg["label"] not in ("유저사례","기타"):
                     continue
                 attempted.add((ch.id,m.id))
                 await self.message(ev,ch,cfg,m)
@@ -395,25 +549,26 @@ class History:
         key = ("posts",ch.id,tuple(ev.words))
         before = self.positions.get(key)
         # 제목 검색은 이미 메모리에 있는 모든 활성 글을 대상으로 한다.
-        active = list(ch.threads)
+        active = list(getattr(ch,"threads",()))
         pending = []
         def score(t):
-            return sum(len(w) for w in ev.words if w in norm(t.name))
+            return match_score(ev.words,t.name)
         while True:
             if active is not None:
                 batch,active = active,None
                 archived = False
             else:
-                if not f.available():
-                    return
+                if (not hasattr(ch, "archived_threads") or not self.kb.discovery.room()
+                        or not f.available() or not self.kb.discovery.available()):
+                    break
                 batch = [t async for t in ch.archived_threads(limit=100,before=before)]
                 archived = True
             for t in sorted(batch,key=score,reverse=True):
-                if ((ch.id,t.id) in attempted or t.parent_id!=ch.id or t.is_private()
+                if (t.id in ev.thread_hits or t.parent_id!=ch.id or t.is_private()
                         or t.id in f.removed or HIDDEN.search(t.name)
                         or any(HIDDEN.search(tag.name) for tag in t.applied_tags)):
                     continue
-                if not score(t):
+                if not score(t) or (ev.named and not specific(ev.words,t.name)):
                     pending.append(t)
                     continue
                 attempted.add((ch.id,t.id))
@@ -429,7 +584,8 @@ class History:
                     break
                 before = stamp
                 self.remember(key,before)
-            yield
+            if archived:
+                yield
         # 제목과 다른 키워드가 본문에만 있는 경우 포스트 ID를 묶어 검색한다.
         d = self.kb.discovery
         by_id = {t.id:t for t in pending}
@@ -441,13 +597,15 @@ class History:
             yield
         if found():
             return
-        if fallback:
+        if ids:
             # 기한이 지난 임시 오류로 매번 같은 첫 글만 읽지 않도록 순서를 이어 간다.
             offset_key = ("bodies",ch.id,tuple(ev.words))
             start = self.positions.get(offset_key,0) % len(ids)
             for idx in range(start,start+len(ids)):
+                if not self.kb.discovery.room():
+                    return
                 t = by_id[ids[idx%len(ids)]]
-                if (ch.id,t.id) in attempted:
+                if t.id in ev.thread_hits:
                     continue
                 if (len([v for v in f.budget if time.monotonic()-v<60])>=24
                         or f.pause>time.monotonic() or self.o.bot.traffic.paused()):
@@ -466,12 +624,15 @@ def passage(doc, question):
         return body[:650]
     ev = Evidence(question)
     text = norm(body)
-    positions = [text.find(w) for w in ev.words]
+    positions = [m.start() for w in ev.words for m in re.finditer(re.escape(w),text)]
     positions.extend(m.start() for f in ev.facets for m in f.finditer(text))
+    if ev.named:
+        positions.extend(m.start() for m in DETAIL.finditer(text))
     positions = [max(0, p-140) for p in positions if p>=0]
     def score(start):
         window = text[start:start+520]
-        return sum(w in window for w in ev.words)+2*sum(bool(f.search(window)) for f in ev.facets)
+        return (sum(bool(f.search(window)) for f in ev.facets), sum(w in window for w in ev.words),
+                min(4, len(DETAIL.findall(window))) if ev.named else 0)
     start = max([0, *positions], key=score)
     if start<100:
         return body[:650]

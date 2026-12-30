@@ -45,6 +45,15 @@ def _source_schema(commands):
     )
 
 
+def _notice_schema(commands):
+    group = next((c for c in commands if c.get("name") == "엘라시온"), {})
+    subs = {opt["name"]:opt for opt in group.get("options", ())}
+    return "질문설정" in subs and any(
+        opt["name"] == "역할멘션" and opt["type"] == 8 and not opt.get("required")
+        for opt in subs.get("메시지", {}).get("options", ())
+    )
+
+
 def _number(value):
     try:
         seconds = float(value)
@@ -265,7 +274,7 @@ class DiscordTraffic:
         if not patched:
             log.warning("자료 등록 패치 누락 · operations/commands.py 경로를 확인하세요.")
         else:
-            log.info("자료등록 R21.8 로드 · /운영 자료 검색어 · /자료등록 채널id")
+            log.info("자료등록 R21.9 로드 · /운영 자료 검색어 · /자료등록 채널id")
         signature = digest(str(bot.application_id), json.dumps(payload, sort_keys=True))
         db = self.db
         previous = None
@@ -288,17 +297,17 @@ class DiscordTraffic:
                 return
             live = await tree.fetch_commands(guild=guild)
             remote = [c.to_dict() for c in live]
-            el = next((c for c in remote if c["name"]=="엘라시온"), {})
-            if _source_schema(remote) and {"메시지","질문설정"} <= {opt["name"] for opt in el.get("options", [])}:
-                log.info("자료등록 R21.8 서버 확인 완료 · 재등록 생략")
+            if _source_schema(remote) and _notice_schema(remote):
+                log.info("자료등록 R21.9 서버 확인 완료 · 재등록 생략")
                 return
             log.warning("자료 등록 명령 누락 또는 이전 채널 형식 감지 · 서버 명령 갱신")
         result = await tree.sync(guild=guild)
         if patched:
-            if not _source_schema([c.to_dict() for c in result]):
-                log.error("자료 등록 형식 불일치 · 캐시 저장 생략 · 관리실에서 !자료등록을 사용하세요.")
+            saved = [c.to_dict() for c in result]
+            if not _source_schema(saved) or not _notice_schema(saved):
+                log.error("자료 등록 또는 역할멘션 형식 불일치 · 캐시 저장 생략")
                 return
-            log.info("자료등록 R21.8 서버 확인 완료 · 인증 역할 채널 지원")
+            log.info("자료등록 R21.9 서버 확인 완료 · 인증 역할 채널 지원")
         log.info("Discord 명령어 등록 완료")
         if db:
             try:
