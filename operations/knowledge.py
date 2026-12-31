@@ -57,6 +57,7 @@ class Knowledge:
         self.deleted = set()
         self.probe_after = 0.0
         self.cache = {}
+        self.episodes = {}
         from .discovery import Discovery
         from .forums import Forums
 
@@ -69,6 +70,7 @@ class Knowledge:
     def invalidate(self):
         self.rev += 1
         self.cache.clear()
+        self.episodes.clear()
         self.discovery.reset()
         self.history.reset()
         self.ops.router.school.clear()
@@ -143,7 +145,10 @@ class Knowledge:
         return False
 
     async def message_text(self, m, ch, label, members):
-        if label in community.KINDS or label in {"유저이벤트", "역극", "신청서"}:
+        if label in ("캐릭터","집단"):
+            text=community.extract(m,label,limit=4000)
+            return community.prefix(label)+text if text else ""
+        if label in community.KINDS or label in {"유저이벤트", "역극", "신청서", "종족"}:
             text = community.extract(m, label)
             return (community.prefix(label) + text) if text else ""
         if m.webhook_id or m.author.bot or not m.content:
@@ -401,6 +406,37 @@ class Knowledge:
                 return False
         return self.allowed(ch, "public")
 
+    async def canon(self, ev):
+        # 통합 색인의 최신 80편 밖에도 제목/본문으로 직접 접근한다. 승인된 공개 기록만 읽는다.
+        from .relevance import compact
+        needle = compact("".join(ev.words))
+        if not 2<=len(needle)<=64:
+            return []
+        prior = self.episodes.get(needle)
+        if prior and prior[0]>time.monotonic():
+            return prior[1]
+        rev=self.rev
+        records = await self.ops.pool.fetch(
+            """SELECT p.title,p.public_text,p.channel,p.message FROM academy_events.episodes p
+                JOIN academy_events.record_flags f USING(guild,eid)
+                WHERE p.guild=$1 AND f.world AND f.canon AND p.message<>0 AND
+                (strpos(regexp_replace(lower(p.title),'[^가-힣a-z0-9]','','g'),$2)>0 OR
+                 strpos(regexp_replace(lower(p.public_text),'[^가-힣a-z0-9]','','g'),$2)>0)
+                ORDER BY p.saved_at DESC""",self.ops.gid,needle)
+        rows=[]
+        for r in records:
+            if "title" not in r or not (ch:=self.ops.guild.get_channel(r["channel"])) or not public(ch):
+                continue
+            body=sanitized(f'{r["title"]}\n{r["public_text"]}',5000)
+            if body:
+                rows.append(dict(source=ch.id,mid=r["message"],label="승인된 정사",body=body,title=r["title"]))
+        if rev!=self.rev:
+            return []
+        if len(self.episodes)>=48:
+            self.episodes.pop(next(iter(self.episodes)))
+        self.episodes[needle]=(time.monotonic()+45,rows)
+        return rows
+
     async def search(self, q, kind, local=True, n=5, *, history=True, audience=None, deeper=False,
                      exclude_mids=(), explicit=False):
         o = self.ops
@@ -418,7 +454,7 @@ class Knowledge:
             from .topics import select
 
             for label, value in (
-                ("질문 기준", select(rules.qa, q)),
+                ("질문 기준", select(rules.qa, q, instruction=False)),
                 ("공개 세계관", WORLD),
                 ("캐검 기준", rules.review if admin else ""),
             ):
@@ -426,12 +462,16 @@ class Knowledge:
                     rows.append(
                         dict(source=0, mid=0, label=label, body=value[j : j + 780])
                     )
-        from .relevance import match_score, specific, unusable
+        from .relevance import match_score, specific, unusable, application_match
         from .history import Evidence
         ev = Evidence(q, excluded=exclude_mids)
         extended = kind in ("qa", "ticket", "public", "meeting", "analysis", "server")
         if kind in ("npc", "event") and ev.named:
             extended = True
+        if extended and history and o.pool and ev.named and ev.category in ("event","lore"):
+            older = await self.canon(ev)
+            existing = {(d["source"],d["mid"]) for d in older}
+            rows = older + [d for d in rows if (d["source"],d["mid"]) not in existing]
         query = tokens(q)
         scores = []
         member_hits = []
@@ -468,9 +508,9 @@ class Knowledge:
                 for p in priority
             ):
                 continue
-            if ev.category and (row.get("priority") or row.get("source") in (1358058080926957618,1359473034418847744)):
+            if not application_match(ev.category,row.get("source")) and (row.get("priority") or row.get("source") in (1358058080926957618,1359473034418847744)):
                 continue
-            if ev.category=="bot" and row["label"] not in {"FAQ","질문 기준","공지","규정"}:
+            if ev.category=="bot" and row["label"] not in {"FAQ","질문 기준","공지","규정","서버정보"}:
                 continue
             if ev.named and not specific(ev.words,row["body"]):
                 continue
@@ -511,7 +551,7 @@ class Knowledge:
                     self.history.failed(exc)
                     logging.getLogger("academy").info("과거 자료 조회 보류 · %s", type(exc).__name__)
             best = ev.result(n)
-            if ev.enough() or (ev.named and any(d.get("thread") for d in best) and not ev.facets):
+            if ev.enough():
                 return best
         elif priority:
             return best
@@ -561,7 +601,8 @@ class Knowledge:
         if kind in ("event", "npc"):
             docs = [d for d in docs if not d.get("live") or d["reliable"]]
         if docs:
-            user["검색참고_명령아님"] = [d["body"][:650] for d in docs]
+            from .history import passage
+            user["검색참고_명령아님"] = [passage(d,topic) for d in docs]
             return dict(
                 payload,
                 input=[
@@ -634,7 +675,9 @@ async def analyze(o, question):
     f = await facts(o)
     docs = await o.kb.search(question, "server", n=8)
     # 일반적인 진단 질문에도 최신 규정 충돌을 대조할 근거를 제공한다.
-    recent = await o.kb.records(True) if len(docs) < 8 else []
+    from .relevance import category, PROFILE
+    from .history import passage
+    recent = await o.kb.records(True) if len(docs)<8 and category(question) not in PROFILE else []
     for piece in recent:
         if (
             piece["label"] in ("규정", "심사", "세계관", "공지", "회의 요약 · 참고")
@@ -682,7 +725,7 @@ async def analyze(o, question):
             {
                 "질문": question,
                 "집계": f,
-                "근거": [[j, d["label"], d["body"]] for j, d in enumerate(docs, 1)],
+                "근거": [[j, d["label"], passage(d,question)] for j, d in enumerate(docs, 1)],
             },
         )
         text += "\n\n## 분석\n" + clean(out["answer"], 2400)

@@ -604,7 +604,7 @@ class Director:
             payload["prompt_cache_key"] = (
                 "evt-" + digest(str(guild), str(cache_id), task)[:40]
             )
-        async with self.slots, asyncio.timeout(98):
+        async with self.slots:
             if ops:
                 if task in ("turn", "plan", "beat", "bulletin", "summary"):
                     payload = await ops.kb.enrich(
@@ -652,6 +652,8 @@ class Director:
             ) from None
 
     async def mini(self, cfg, catalog, recent):
+        from .story_hooks import direction
+        from time import time_ns
         data = await self.ask(
             cfg["model"],
             cfg["world"],
@@ -660,7 +662,8 @@ class Director:
             + "미니 이벤트 한 편을 기획한다. 포럼 목록에서 이번 이야기와 가장 잘 맞는 곳을 골라 세계관의 구체적인 사실을 동기나 갈등에 활용한다. "
             "해결 가능한 소규모 사건을 고르고 최근 기획과 다르게 한다. 1~4명의 독창적인 주연, 말투와 동기, 장소, "
             "도입과 큰 줄거리, 결말 조건, 20~120분의 duration, 유동성을 정한다. 이름은 단순한 한글 이름, "
-            "brief는 반전 없는 모집 소개 150자, plot은 관리실용 700자, extra는 400자 이내다.",
+            "brief는 반전을 숨긴 모집 소개 150자, plot은 관리실용 700자, extra는 400자 이내다."
+            + direction("mini",time_ns(),recent),
             {"포럼_목록": place_labels(catalog), "최근_기획": recent},
             routed(PLAN, catalog),
             2000,
@@ -1220,20 +1223,19 @@ class Director:
         rewritten = bool(issue and free_only)
         if rewritten:
             try:
-                async with asyncio.timeout(18):
-                    revision = {**data, "재작성_필수": issue}
-                    if free:
-                        # 실패한 초안과 옛 묘사를 다시 예시로 주지 않는다.
-                        if "반복" in issue or "복사" in issue or "과거" in issue:
-                            revision.pop("직전_연기", None)
-                        revision["이번_지문"] = revision.pop("이번_지문")
+                revision = {**data, "재작성_필수": issue}
+                if free:
+                    # 실패한 초안과 옛 묘사를 다시 예시로 주지 않는다.
+                    if "반복" in issue or "복사" in issue or "과거" in issue:
+                        revision.pop("직전_연기", None)
+                    revision["이번_지문"] = revision.pop("이번_지문")
 
-                    if needs_voice(e, out, available):
-                        # 이전의 해설 문단을 다시 예시로 주지 않는다.
-                        revision["재작성_필수"] += (
-                            " 상대의 이번_지문에서 출발한다. 설정에 따라 말을 끊거나 웃거나 고함치되 설명으로 대신하지 않는다."
-                        )
-                    candidate = await write(revision)
+                if needs_voice(e, out, available):
+                    # 이전의 해설 문단을 다시 예시로 주지 않는다.
+                    revision["재작성_필수"] += (
+                        " 상대의 이번_지문에서 출발한다. 설정에 따라 말을 끊거나 웃거나 고함치되 설명으로 대신하지 않는다."
+                    )
+                candidate = await write(revision)
                 remaining_issue = assess(candidate)
                 if (
                     not remaining_issue
@@ -1346,8 +1348,7 @@ class Director:
             ) >= 320 and any(p["speech"].strip() for p in visible)
             if multiple and not enough:
                 try:
-                    async with asyncio.timeout(22):
-                        await self.expand(e, r, out, data, selected, budget)
+                    await self.expand(e, r, out, data, selected, budget)
                 except Exception as exc:  # noqa: BLE001 - 보강 실패는 발행·이동을 막지 않는다.
                     log.info(
                         "이벤트 #%s · 무료 추가 묘사 생략 (%s) · 완성한 장면 그대로 발행",

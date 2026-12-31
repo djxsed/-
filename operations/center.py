@@ -1,6 +1,7 @@
 """서버 관리 자동화. 재시작해도 카드의 ID와 DB 버전으로 권한과 중복 실행을 검증한다."""
 
 from __future__ import annotations
+from .replies import mode as reply_mode
 import asyncio
 import json
 import logging
@@ -456,7 +457,7 @@ class Center(Daily):
 
     @ac.describe(
         질문자동답변="기존 켜기/끄기 · 질의응답 모드를 지정하면 해당 모드 우선",
-        티켓="자동은 단순 문의 직접 응답, 허가는 관리실 검토, 끔은 AI 응답 중지",
+        티켓="일반 문의 · 허가는 전부 검토, 부분 자동은 어려울 때 검토, 자동은 직접 답변",
         질의응답="질문방 일반 채팅 처리 방식 · /질문은 별도로 유지",
         채팅사진="사진질문으로 시작한 채팅의 사진 한 장만 AI에 전달 · 기본 끔 · 사건 문의 제외",
         일반문의="패널의 일반 문의 열기 허용",
@@ -468,8 +469,8 @@ class Center(Daily):
         self,
         i: discord.Interaction,
         질문자동답변: bool | None = None,
-        티켓: Literal["자동", "허가", "끔"] | None = None,
-        질의응답: Literal["자동", "허가", "끔"] | None = None,
+        티켓: Literal["허가", "부분 자동", "자동", "끔"] | None = None,
+        질의응답: Literal["허가", "부분 자동", "자동", "끔"] | None = None,
         채팅사진: bool | None = None,
         일반문의: bool | None = None,
         사건문의: bool | None = None,
@@ -541,8 +542,8 @@ class Center(Daily):
         채팅표본: bool | None = None,
         분쟁점검: bool | None = None,
         질문자동답변: bool | None = None,
-        티켓: Literal["자동", "허가", "끔"] | None = None,
-        질의응답: Literal["자동", "허가", "끔"] | None = None,
+        티켓: Literal["허가", "부분 자동", "자동", "끔"] | None = None,
+        질의응답: Literal["허가", "부분 자동", "자동", "끔"] | None = None,
         자동복구: bool | None = None,
         복구담당봇: discord.Member | None = None,
         문의자동종료: bool | None = None,
@@ -580,6 +581,8 @@ class Center(Daily):
             sample=채팅표본,
             disputes=분쟁점검,
             qa_chat=질의응답 != "끔" if 질의응답 else 질문자동답변,
+            qa_mode=질의응답 if 질의응답!="끔" else None,
+            ticket_mode=티켓 if 티켓!="끔" else None,
             qa_approve=질의응답 == "허가" if 질의응답 else None,
             ticket_chat=티켓 != "끔" if 티켓 else None,
             ticket_approve=티켓 == "허가" if 티켓 else None,
@@ -622,6 +625,7 @@ class Center(Daily):
         )
 
     @ac.describe(
+        분야="키워드와 함께 선택하면 해당 질문으로 검색해요. 같은 제목의 공지와 이벤트를 구별할 수 있어요",
         키워드="진단할 용어 한 개. 문장 대신 고유명사를 넣어 주세요",
         범위="공개는 일반 공개 채널, 지정은 우선 채널과 공개 자료 채널, 끔은 추가 검색 중지",
         채널="검색할 텍스트 채널 또는 포럼",
@@ -633,6 +637,7 @@ class Center(Daily):
         self,
         i: discord.Interaction,
         키워드: ac.Range[str, 2, 32] | None = None,
+        분야: Literal["이벤트","모집 일정","캐릭터","집단","종족","서버정보","세계관","규정","역극"] | None = None,
         범위: Literal["공개", "지정", "끔"] | None = None,
         채널: discord.TextChannel | discord.ForumChannel | None = None,
         처리: Literal["우선", "제외", "기본"] | None = None,
@@ -642,6 +647,8 @@ class Center(Daily):
         o = self.o
         await o.begin(i)
         d = o.kb.discovery
+        if 분야 and not 키워드:
+            raise Notice("검색할 이름도 키워드에 적어 주세요.")
         if bool(채널) != bool(처리):
             raise Notice("채널과 처리 방식을 함께 선택해 주세요.")
         patch = {}
@@ -681,13 +688,16 @@ class Center(Daily):
                 raise Notice("개인정보와 ID를 빼고 짧은 용어를 입력해 주세요.")
             from .audience import Audience
             from .knowledge import link
-            rows = await o.kb.search(키워드.strip(), "public", local=False, n=5,
+            query = f"「{키워드.strip()}」 {분야}" if 분야 else 키워드.strip()
+            if 분야:
+                lines.append(f"**{분야}** · {키워드.strip()}")
+            rows = await o.kb.search(query, "public", local=False, n=5,
                                      audience=Audience(i.user, i.channel), explicit=True)
             rows = [row for row in rows if row["source"] > 0]
             if not rows:
                 lines.append("검색 결과가 없거나 지금 확인할 수 없어요.")
             for row in rows:
-                if o.kb.usable(row, audience=Audience(i.user, i.channel)):
+                if o.kb.usable(row, audience=Audience(i.user, i.channel)) and link(o.gid,row):
                     snippet = discord.utils.escape_markdown(row["body"][:235])
                     lines.append(
                         f"**{row['label']}** {snippet}\n<{link(o.gid, row)}>"
@@ -956,20 +966,23 @@ class Center(Daily):
     @ac.describe(명령어="공개 /질문 답변 방식 · 비공개 질문은 본인에게만 답해요",
                  질문방="질의응답방에서 명령어 없이 보낸 질문의 처리 방식")
     async def qa_options(self, i: discord.Interaction,
-                         명령어: Literal["자동","허가"] | None = None,
-                         질문방: Literal["자동","허가","끔"] | None = None):
+                         명령어: Literal["허가","부분 자동","자동"] | None = None,
+                         질문방: Literal["허가","부분 자동","자동","끔"] | None = None):
         o = self.o
         await o.begin(i)
         patch = {}
         if 명령어:
+            patch["qa_command_mode"] = 명령어
             patch["qa_command_approve"] = 명령어 == "허가"
         if 질문방:
+            if 질문방!="끔":
+                patch["qa_mode"] = 질문방
             patch.update(qa_chat=질문방!="끔", qa_approve=질문방=="허가")
         await o.configure(i.user.id, {k:v for k,v in patch.items() if o.cfg.get(k)!=v})
-        cmd = "허가" if o.cfg.get("qa_command_approve") else "자동"
-        room = "끔" if not o.cfg.get("qa_chat", True) else "허가" if o.cfg.get("qa_approve") else "자동"
+        cmd = reply_mode(o.cfg,"qa_command")
+        room = reply_mode(o.cfg,"qa")
         await answer(i, f"**공개 /질문** {cmd}　·　**질의응답방** {room}\n"
-                     "검토가 필요한 질문은 관리실에만 올려요. 비공개 질문에는 본인에게만 바로 답해요.")
+                     "허가 시 모두 검토하고 부분 자동은 근거가 부족할 때만 검토해요. 자동은 바로 답해요. 비공개 질문은 본인에게만 답해요.")
 
     @ac.describe(
         본문="1~1900자, 수정할 때는 교체할 전체 본문",

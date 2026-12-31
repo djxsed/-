@@ -11,7 +11,7 @@ import time
 
 import aiohttp
 
-from ai import AI, Notice
+from ai import AI, GENERATION_TIMEOUT, Notice
 from request_budget import catalog_limit, lower_limit
 
 from .event_format import EventFormatError, validate_event
@@ -47,12 +47,12 @@ READERS = (
     "recursive/flint-v1.1:free",
 )
 FREE_MODELS = (
-    "google/gemma-4-31b-it:free",
-    "google/gemma-4-26b-a4b-it:free",
-    "nvidia/nemotron-3-ultra-550b-a55b:free",
     "nvidia/nemotron-3.5-super-vl:free",
     "nvidia/nemotron-3.5-lightning:free",
     "z-ai/glm-5.3:free",
+    "google/gemma-4-31b-it:free",
+    "google/gemma-4-26b-a4b-it:free",
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
 )
 # 이 두 엔드포인트는 response_format 파라미터를 지원하지 않는다.
 _PROMPT_JSON_ONLY = {
@@ -61,7 +61,14 @@ _PROMPT_JSON_ONLY = {
 }
 _TEMPORARY = {404, 408, 500, 502, 503, 504}
 _REST_SECONDS = 30
-_TOTAL_SECONDS = 88
+
+
+def reserve_model(model):
+    """Google Gemma 계열과 Nemotron 3 Ultra만 예비 순위로 보낸다."""
+    return (
+        model.startswith("google/gemma-")
+        or model.partition(":")[0] == "nvidia/nemotron-3-ultra-550b-a55b"
+    )
 
 
 def chat_request(payload, model=FREE_MODELS[0]):
@@ -278,7 +285,7 @@ def repair_npc(data, schema):
 
 
 def normalize(
-    data, schema, *, event_format=None, request=None, reader=False, npc=False
+    data, schema, *, event_format=None, request=None, reader=False, npc=False, bulletin=False
 ):
     if not isinstance(data, dict):
         raise TypeError("bad response")
@@ -328,6 +335,13 @@ def normalize(
         text = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
     else:
         parsed = json.loads(text, object_pairs_hook=_unique)
+    if bulletin:
+        # 전체 JSON을 확인한 뒤 모호하지 않은 제안 목록의 포장만 보정한다.
+        if isinstance(parsed, list) and set(schema.get("properties", {})) == {"suggestions"}:
+            parsed = {"suggestions": parsed}
+        if isinstance(parsed, dict) and isinstance(parsed.get("suggestions"), str):
+            parsed["suggestions"] = [parsed["suggestions"]]
+        text = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
     if npc:
         parsed = repair_npc(parsed, schema)
     if event_format or npc:
@@ -470,8 +484,17 @@ class OpenRouter(AI):
         self._limits = {}
         self._available = frozenset()
 
+    def share_catalog(self, owner):
+        """같은 봇의 모델 고정 경로와 자동 선택 경로가 실패 기록·목록을 공유한다."""
+        if owner is not self and owner.key == self.key:
+            self._catalog_owner = owner
+            self._retry_at = owner._retry_at
+            self.clock = owner.clock
+
     async def available_order(self, priority):
         """키에서 보이는 무료 ID만 우선한다. 조회 실패는 생성 요청을 막지 않는다."""
+        if owner := getattr(self, "_catalog_owner", None):
+            return await owner.available_order(priority)
         if self.key and hasattr(self.session, "get"):
             async with self._catalog_lock:
                 if self._catalog_until <= self.clock():
@@ -569,7 +592,8 @@ class OpenRouter(AI):
 
     async def _post(self, payload, model):
         body = chat_request(payload, model)
-        if limit := self._limits.get(model):
+        catalog = getattr(self, "_catalog_owner", self)
+        if limit := catalog._limits.get(model):
             body["max_tokens"] = (
                 limit if payload.get("_event_max") else min(body["max_tokens"], limit)
             )
@@ -591,11 +615,10 @@ class OpenRouter(AI):
             OPENROUTER_URL,
             json=body,
             headers={"Authorization": "Bearer " + self.key},
-            timeout=aiohttp.ClientTimeout(total=42, connect=9),
+            timeout=GENERATION_TIMEOUT,
             allow_redirects=False,
         ) as response:
             status = response.status
-            log.info("OpenRouter 응답 HTTP %d · %s", status, model)
             try:
                 data = await response.json(content_type=None)
             except (ValueError, RecursionError):
@@ -611,6 +634,7 @@ class OpenRouter(AI):
         event = fmt["name"] in EVENT_FORMATS
         npc = fmt["name"] == "npc_scene"
         reader = fmt["name"] == "ops_reader"
+        bulletin = fmt["name"] == "event_bulletin"
         order = getattr(self, "order", FREE_MODELS)
         if isinstance(payload["input"][1]["content"], list):
             # 사진을 여러 후보로 순환 전송하지 않는다. 관리자가 고정한 모델은 바꾸지 않는다.
@@ -627,38 +651,34 @@ class OpenRouter(AI):
             available = await self.available_order(order)
             if fmt["name"] in POOL_FORMATS and not hasattr(self, "order"):
                 order = available
-        if event:
-            # 회차별 재시도도 첫 모델 한 곳에 몰리지 않게 한다. 다른 기능의 대기열에는 영향이 없다.
-            start = getattr(self, "_event_start", 0) % len(order)
-            order = order[start:] + order[:start]
+        # 관리자 지정은 한 모델만 유지한다. 자동 회전은 우선 후보 안에서만 한다.
+        order = tuple(dict.fromkeys(order))
+        primary = tuple(m for m in order if not reserve_model(m) and m != FREE_ROUTER)
+        start = 0
+        if event and primary:
+            start = getattr(self, "_event_start", 0) % len(primary)
+            primary = primary[start:] + primary[:start]
+        order = primary + tuple(m for m in order if m == FREE_ROUTER) + tuple(
+            m for m in order if reserve_model(m)
+        )
+        started = self.clock()
+        attempts = 0
         compact = fmt["name"] == "event_turn" and bool(request.get("현재_장소"))
         for position, model in enumerate(order, 1):
             if self._retry_at.get(model, 0) > self.clock():
                 continue
-            log.info(
-                "OpenRouter 요청 시작 · %s · %d/%d · %s",
-                operation,
-                position,
-                len(order),
-                model,
-            )
+            if not attempts:
+                log.info("OpenRouter 요청 시작 · %s · %s", operation, model)
+            attempts += 1
             try:
                 attempt = (
                     dict(payload, _compact_turn=True)
                     if compact and invalid
                     else payload
                 )
-                if reader:
-                    # 한 엔드포인트가 대체 후보의 시간까지 소모하지 않게 한다.
-                    async with asyncio.timeout(10):
-                        status, data, headers = await self._post(attempt, model)
-                else:
-                    status, data, headers = await self._post(attempt, model)
-            except TimeoutError:
-                log.info("OpenRouter 응답 대기 시간 초과 · %s", model)
-                status, data, headers = 504, {}, {}
+                status, data, headers = await self._post(attempt, model)
             except (ValueError, RecursionError):
-                if not (event or npc or reader):
+                if not (event or npc or reader or bulletin):
                     raise
                 status, data, headers = 200, {}, {}
             error = _response_error(data)
@@ -685,6 +705,7 @@ class OpenRouter(AI):
                             request=request,
                             reader=reader,
                             npc=npc,
+                            bulletin=bulletin,
                         )
                     except (
                         ValueError,
@@ -694,7 +715,7 @@ class OpenRouter(AI):
                         RecursionError,
                         Notice,
                     ) as exc:
-                        if not (event or npc or reader):
+                        if not (event or npc or reader or bulletin):
                             raise
                         # 단일 무료 모델 지정은 다른 공급 모델로 풀지 않는다.
                         why = (
@@ -703,6 +724,8 @@ class OpenRouter(AI):
                             else (
                                 "미완성·거절"
                                 if isinstance(exc, Notice)
+                                else "필드·개수 불일치"
+                                if str(exc) == "response schema mismatch"
                                 else "JSON 해석 불가"
                             )
                         )
@@ -713,7 +736,7 @@ class OpenRouter(AI):
                             why,
                         )
                         invalid.append(why)
-                        if event:
+                        if event and model in primary:
                             self._event_start = start + position
                         if len(invalid) >= 3 and not (compact or reader):
                             break
@@ -724,12 +747,15 @@ class OpenRouter(AI):
                         restored = json.loads(part["text"])
                         restored.update(branches=[], finished=False)
                         part["text"] = json.dumps(restored, ensure_ascii=False)
-                    log.info("무료 모델 응답 성공 · %s · %s", operation, model)
+                    log.info(
+                        "OpenRouter 완료 · %s · %s · %.1f초 · 시도 %d회",
+                        operation, model, self.clock() - started, attempts,
+                    )
                     result["_model"] = model
                     return result
                 status = _code(error)
 
-            if event:
+            if event and model in primary:
                 self._event_start = start + position
             # 폐기된 ID는 일부 공급처가 404 대신 400/422로 보낸다.
             if (
@@ -752,23 +778,25 @@ class OpenRouter(AI):
                     status = 404
             delay = _wait_seconds(headers, error)
             if not _can_advance(status, error, headers):
+                if status != 429:
+                    log.warning("OpenRouter 오류 %d · %s", status, model)
                 raise _failure(status, error, delay)
-            # 원인 불명의 429에 대기 시간이 명시되면 공통 제한일 가능성도 고려한다.
+            # 이 모델만 건너뛴다. 실행 중인 생성이나 다음 후보를 지연시키지 않는다.
+            rest = delay or _REST_SECONDS
+            if status == 404:
+                rest = max(rest, 1800)
+            elif status == 429 and reserve_model(model):
+                rest = max(rest, 300)
+            self._retry_at[model] = max(
+                self._retry_at.get(model, 0), self.clock() + rest
+            )
+            # 원인 불명의 명시적 제한은 공통 한도일 수 있다.
             if status == 429 and _limit_kind(error) == "원인 미표시" and delay:
                 if delay > 5:
                     raise _failure(status, error, delay)
                 await asyncio.sleep(delay)
-            rest = min(delay or _REST_SECONDS, 86400)
-            self._retry_at[model] = max(
-                self._retry_at.get(model, 0), self.clock() + rest
-            )
+            log.info("OpenRouter 오류 %d · %s", status, model)
             last_status = status
-            log.info(
-                "무료 모델 전환 · %s · 오류 %d · 해당 모델 %d초 대기",
-                model,
-                status,
-                rest,
-            )
         if invalid:
             raise Notice(
                 f"{fmt['name']} · 무료 응답 검증 실패 {len(invalid)}건 ({', '.join(dict.fromkeys(invalid))}). 원문은 게시하지 않았어요."
@@ -780,7 +808,12 @@ class OpenRouter(AI):
         if last_status in (408, 504):
             raise Notice(f"OpenRouter {last_status} · 무료 모델 응답 시간 초과예요.")
         # 대기 중이던 모델이 있더라도 한 요청 안에서 같은 모델을 반복하지 않는다.
-        wait = max(1, math.ceil(min(self._retry_at.values()) - self.clock()))
+        now = self.clock()
+        earliest = min(
+            (self._retry_at[m] for m in order if self._retry_at.get(m, 0) > now),
+            default=now + 1,
+        )
+        wait = max(1, math.ceil(earliest - now))
         code = f"OpenRouter {last_status} · " if last_status else ""
         raise Notice(
             f"{code}무료 모델 공급처가 모두 혼잡하거나 일시적으로 응답하지 않아요. "
@@ -794,7 +827,9 @@ class OpenRouter(AI):
             raise Notice("무료 요청에 사용할 수 없는 모델이에요.")
         name = payload["text"]["format"]["name"]
         operation = (
-            "이벤트"
+            "서버 요약·제안"
+            if name == "event_bulletin"
+            else "이벤트"
             if name.startswith("event_")
             else {
                 "npc_scene": "역극",
@@ -807,16 +842,14 @@ class OpenRouter(AI):
             }.get(name, "검사")
         )
         try:
-            # 기존 NPC 처리 제한(110초) 안에서 전체 전환을 끝낸다.
-            async with asyncio.timeout(_TOTAL_SECONDS):
-                return await self._route(payload, operation)
+            return await self._route(payload, operation)
         except (aiohttp.ClientError, TimeoutError, OSError) as exc:
             log.warning("OpenRouter 연결 실패 (%s)", type(exc).__name__)
             raise Notice(
-                "무료 모델 연결이 지연됐어요. 잠시 후 다시 시도해 주세요. 유료 전환은 없어요."
+                "무료 모델 연결이 끊겼어요. 잠시 후 다시 시도해 주세요. 유료 전환은 없어요."
             ) from None
-        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
-            log.warning("OpenRouter · 무료 모델 응답 형식 오류")
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+            log.warning("OpenRouter 형식 오류 · %s · %s", name, type(exc).__name__)
             raise Notice(
                 "무료 모델 응답에 빠진 항목이 있거나 형식이 맞지 않아 결과를 적용하지 않았어요. 다시 시도해 주세요."
             ) from None

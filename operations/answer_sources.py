@@ -22,7 +22,7 @@ def references(gid, docs, question=""):
             continue
         if words and not match_score(words,d["body"]):
             continue
-        if d.get("priority") and category(question):
+        if d.get("priority") and category(question) not in ("","character","group"):
             continue
         name = ("댓글" if d.get("thread") and d["thread"]!=d["mid"] else
                 "신청서" if d.get("priority") else "포스트" if d.get("forum") else

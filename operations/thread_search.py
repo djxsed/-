@@ -43,19 +43,20 @@ def valid(kb, doc, parent):
 
 
 def extract(m, label, channel_id, title, question, *, own_post=False):
+    profile = channel_id in SPECIAL or label in {"캐릭터","집단"}
     if (m.webhook_id or (m.author.bot and not own_post) or not m.content and not getattr(m, "embeds", None)
             or label in {"규정","심사","FAQ","회의","사례"}
-            or SENSITIVE.search(question) or sensitive(m.content)
+            or SENSITIVE.search(question) or (not profile and sensitive(m.content))
             or community.HIDE.search(m.content) or HIDDEN.search(m.content[:45])
             or m.content.lstrip().startswith(("/", "!", "//"))):
         return ""
     if own_post:
         raw = "\n".join([m.content or ""] + [part for e in getattr(m,"embeds",())[:3]
                                               for part in (e.title, e.description) if part])
-    elif channel_id in SPECIAL:
+    elif profile:
         if PRIVATE_LINE.search(title):
             return ""
-        raw = "\n".join(v for v in m.content.splitlines() if not PRIVATE_LINE.search(v))
+        raw = "\n".join(v for v in m.content.splitlines() if not PRIVATE_LINE.search(v) and not sensitive(v))
     elif label in community.KINDS:
         raw = community.extract(m,label,title=title,limit=4000)
     else:
@@ -76,14 +77,14 @@ async def candidates(h, ev, sources, force):
                 continue
             score = match_score(ev.words,t.name)
             if score and (not ev.named or specific(ev.words,t.name)):
-                ranked[t.id] = (weight+score,ch,cfg,t)
+                ranked[t.id] = ((weight,score),ch,cfg,t)
     # 색인에 남은 보관 글은 순위를 정한 뒤 필요한 시점에만 다시 연다.
     for _,doc in ev.rows:
         if not doc.get("forum") or doc.get("thread") or doc["source"] not in sources:
             continue
         ch,cfg = sources[doc["source"]]
         tid = doc["mid"]
-        score = channel_weight(ev.q,cfg["label"],ch.name) + match_score(ev.words,doc["body"])
+        score = (channel_weight(ev.q,cfg["label"],ch.name), match_score(ev.words,doc["body"]))
         ranked.setdefault(tid,(score,ch,cfg,None))
     old = len(ev.rows)
     for tid,(_,ch,cfg,t) in sorted(ranked.items(),key=lambda item:item[1][0],reverse=True):
@@ -170,7 +171,8 @@ async def inspect_thread(h, ev, ch, cfg, t, *, mid=None):
             return
         ev.thread_hits.add(t.id)
         # 본문이 첫 색인의 길이 제한에 잘렸거나 댓글만 검색된 경우에도 원문을 확인한다.
-        if (ch.id,t.id) not in ev.seen or not anchor:
+        if (ch.id,t.id) not in ev.seen or not anchor or any(
+                d["mid"]==t.id and len(d["body"])>=1700 for _,d in ev.rows):
             try:
                 cached = getattr(t,"starter_message",None)
                 if not cached and not budget.available():

@@ -16,19 +16,64 @@ def compact(s):
     return re.sub(r"[^가-힣0-9a-z]+", "", norm(s))
 
 
+SCHEDULE = re.compile(r"언제|몇\s*시|일정|신청|참[가여]\s*(?:법|방|하|할|해)|접수|모집|기한|공지|마감|링크|어디서")
+STORY = re.compile(r"줄거리|스토리|결말|사건|전개|내용|어떤\s*이벤트|엔딩|서사|배경|정체|왜|무슨\s*일")
+NARRATIVE = re.compile(r"겨루|줄거리|스토리|사건|전개|결말|배경|이야기|서사|작전|구출|추적|구조|탐사|탈출|저지|막아|벌어|전투|싸우|폭발|침공|전쟁|패배|승리|진실|수사|조사|실종|사라|수색|침입|격돌|최후|엔딩|미션|모험|생존|잠입|배신|공격|발견|추리|기억|정체|목표|시놉시스|임무|반전|대결")
+NOTICE = re.compile(r"모집|마감|개최\s*(?:안내|예정)|신청|정원|공지|접수|일정|참가자|시간표|알림|참여\s*방법|참가\s*방법")
+DETAIL = re.compile(DETAIL.pattern + "|" + NARRATIVE.pattern + "|인물|본인|목표|구성|소속|체질|관계|목적|조직|역할|성격|과거|약점|제약|한계|대가|특기|직책|비밀|기술|스킬|고유|창설|설립|출신|단체|대표|직업|특징|약점|무기|대장")
+PROFILE = ("character","group","species","event","lore")
+FIELDS = {
+    "character": ("소속|직책|역할|직업|학년|속해|소속된|출신", "성격|성향|태도|말투|성품", "기술|능력|스킬|특기|무기|다루|사용한다|조작", "제약|단점|한계|약점|대가|반동|제한|부작용", "과거|사연|배경|서사|이력|출생|태어", "목표|목적|동기", "관계|친구|가족|동료", "외형|생김새|모습"),
+    "group": ("목적|목표|임무|활동|역할", "본거지|위치|거점", "창설|설립|역사|기원|시작", "대표|조직|단원|수장|구성|구조|멤버", "갈등|관계|적대|동맹"),
+    "event": ("발단|계기|배경|시작|사건|실종", "목표|목적|임무|작전|탐사|저지|조사|구출", "전개|과정|전투|추적|전쟁|도중", "결말|결과|엔딩|종결|끝났|승리|패배|최후", "영향|여파|이후|변화"),
+    "species": ("외형|생김새", "기원|유래|탄생", "특징|특성|체질|능력", "약점|한계", "분포|서식|생태|사회"),
+    "lore": ("배경|기원|역사|유래|연표", "작동|원리|구조|특징", "영향|결과|변화|여파")
+}
+NOISE.update("캐야 캐인가 캐인가요 캐인지 캐야요 목표 성격 인물 특성 능력치 과거사 과거 이력 특징 소속 성향 직책 서사 한계 약점 제약 대가 기원 유래 역사 배경 활동 목적 관계 등장인물 참여자 구성 외형 기술 스킬 멤버 내용 일정 모집 참가 신청 기간 방법 알려 설명해 자세하게 구체적으로 전부 상세히 전체 자세한 알려주세요 요약해줘 종족 설정 세계관 정보 줄거리 스토리 엔딩 결말 정체 조직 중요한 포스트 댓글 스레드 관련 소식 알려줄래 대해선 언제 어디서 끝났 어떻게 어때".split())
+
+
 def category(q):
+    forced = re.fullmatch(r"「[^」]+」 (이벤트|모집 일정|캐릭터|집단|종족|서버정보|세계관|규정|역극)",q)
+    if forced:
+        return {"이벤트":"event","모집 일정":"schedule","캐릭터":"character","집단":"group",
+                "종족":"species","서버정보":"server","세계관":"lore","규정":"rule","역극":"rp"}[forced[1]]
     if BOT.search(q):
         return "bot"
+    if re.search(r"규칙|규정|금지|위반|경고|제재|허용|제한\s*횟수|신청\s*(?:양식|기준)|심사\s*기준", q):
+        return "rule"
+    if EVENT.search(q) or re.search(r"줄거리|엔딩|시놉시스|시즌.+결말",q):
+        return "schedule" if SCHEDULE.search(q) and not STORY.search(q) else "event"
+    if re.search("집단|세력|조직|동아리|길드|단체|진영",q) and not re.search("캐릭터|캐릭|캐신|프로필",q):
+        return "group"
+    if re.search("캐릭터|캐릭|캐신|프로필|과거사|인물|성격|누구|어떤 캐",q):
+        return "character"
     if SPECIES.search(q):
         return "species"
-    if EVENT.search(q):
-        return "event"
+    if re.search("집단|세력|조직|동아리|길드|단체|진영|협회",q):
+        return "group"
+    if re.search("능력|소속|약점|특기|직책|주연", q):
+        return "character"
+    if re.search("세계관|역사|연표|기원|시간선|시점|설정|유래|지명|시대", q):
+        return "lore"
+    if re.search("공지|발표|일정|모집|마감",q):
+        return "schedule"
+    if re.search("서버|인증|채널|이용법|입장|역할|문의|레벨|보상",q):
+        return "server"
+    if re.search("역극|지문|회차|턴제",q):
+        return "rp"
     return ""
+
+
+def application_match(topic, cid):
+    from .forums import CAST, GROUP
+    return not topic or (topic=="character" and cid==CAST) or (topic=="group" and cid==GROUP)
 
 
 def focus_words(q):
     if sensitive(q) or FORBID.search(q):
         return []
+    if re.fullmatch(r"「[^」]+」 (이벤트|모집 일정|캐릭터|집단|종족|서버정보|세계관|규정|역극)",q):
+        return [norm(q[1:q.index("」")])]
     raw = terms(q, limit=10)
     if not raw:
         return []
@@ -37,7 +82,16 @@ def focus_words(q):
         return quoted
     cleaned = [w for w in raw if w not in NOISE and not re.fullmatch(
         r"관련된|관련한|줄거리|스토리|시놉시스|설명글|배경|내용물|이야기|자세한|대해서|관한|관해|간단히|자세히|정리|요약|내용|소개|개요|정보|바탕|중심|추천|다루|어떤지|안건|무얼|뭐임|알려줘요|설명좀|찾아줘|대해선", w)]
-    if category(q) in {"event", "species"}:
+    topic = category(q)
+    if topic in PROFILE or (topic=="schedule" and EVENT.search(q)):
+        cleaned = [w for w in cleaned if not re.fullmatch(
+            r"(?:소속|능력|과거사|성격|관계|약점|목표|스킬|배경|특징|한계|기술|활동|기원|결말|일정|모집|참가|신청|기간|조건|방법|이야기|엔딩|줄거리|스토리|설정|집단|세력|조직|캐릭터|캐릭|인물|세계관|종족|누구|정보|댓글|포스트)(?:이랑|랑|이나|하고|까지|부터|도|과|와|은|는|이|가|에|에서|의|을|를|인지|인가요|야|인가|이야|지|였.*)?|(?:정리해|포함해|알려|궁금|자세히|설명해|구체적|어떻|어떤|무엇|뭔|뭐|어디|누구|열리|열려|끝나|끝났|어떡|참여하|모집하|신청하).*",w)]
+        # 명사 내부의 조사를 잘못 잘라낸 경우 원래 표기를 복원한다.
+        direct = re.search(r"([가-힣a-z0-9]{2,30}?)(?:이?라는|이?란|의)\s*(?:캐릭터|캐릭|인물|집단|단체|세력|이벤트|종족|능력|과거사|소속|성격|세계관|기원|약점|설정|줄거리|참가|모집)",norm(q))
+        if direct and direct[1] not in NOISE:
+            cleaned = [direct[1] if direct[1].startswith(w) else w for w in cleaned]
+            if not cleaned:
+                cleaned=[direct[1]]
         # 분류어와 시리즈 공통 접두사 대신 실제 제목을 우선한다.
         cleaned = [w for w in cleaned if not re.fullmatch(
             r"(?:이벤트|종족|캠페인|행사)(?:인가|인지|에요|예요|일까|이었|인가요|였.*|이었.*|라는|라던데|로|란)?|(?:어땠|알려|관해|소개해|궁금|되었|설명해|말해).*", w)]
@@ -47,7 +101,7 @@ def focus_words(q):
             if sub:
                 cleaned = sub
         # "제목이라는 이벤트"에서 뒷부분의 요청어를 검색 필수어로 만들지 않는다.
-        marker = re.search(r"(?:이?라는|이?란)\s*(?:이벤트|행사|캠페인|종족)", norm(q))
+        marker = re.search(r"(?:이?라는|이?란)\s*(?:이벤트|행사|캠페인|종족|캐릭터|집단|세력|조직|단체)", norm(q))
         if marker:
             names = [w for w in cleaned if w in norm(q)[:marker.start()]]
             if names:
@@ -61,11 +115,23 @@ def channel_weight(q, label, name):
     """분류어는 채널 선정에만 쓴다. 키워드가 없는 글에 점수를 주지 않는다."""
     kind = category(q)
     if kind == "event":
-        return 7 if label in ("이벤트","유저이벤트") else 6 if EVENT.search(name) else 4 if label in ("공지", "승인된 정사") else 0
-    if kind == "species":
-        return 7 if SPECIES.search(name) else 5 if label in ("세계관","유저사례") else 3 if "설정" in name else 0
-    if kind == "bot":
-        return 5 if label in ("FAQ","질문 기준") else 0
+        if label=="공지" or NOTICE.search(name):
+            return 1
+        return 10 if label in ("이벤트","유저이벤트") else 8 if EVENT.search(name) else 6 if label in ("승인된 정사","역극") else 0
+    routes = {
+        "schedule": (("공지","서버정보"), "공지|발표|일정|모집|소식", ("이벤트","유저이벤트")),
+        "character": (("캐릭터 신청서","캐릭터"), "캐신|캐릭터|관캐|통과방|인물|프로필", ("신청서","유저사례")),
+        "group": (("집단 개설 신청서","집단"), "집단|단체|조직|세력", ("신청서","세계관")),
+        "species": (("종족",), "종족|생물", ("세계관","유저사례")),
+        "lore": (("세계관","승인된 정사"), "설정|연표|세계관|역사", ("종족","역극")),
+        "server": (("서버정보","FAQ"), "필독|안내|인증|서버정보", ("규정","공지","질문 기준")),
+        "rule": (("규정","심사"), "규칙|규정|판정|필독", ("FAQ","질문 기준")),
+        "rp": (("역극","승인된 정사"), "역극|회차", ("이벤트","유저이벤트")),
+        "bot": (("FAQ","질문 기준"), "사용법|명령어", ("공지",)),
+    }
+    if kind in routes:
+        labels,rx,alternates = routes[kind]
+        return 10 if label in labels else 8 if re.search(rx,name) else 5 if label in alternates else 0
     for pattern, labels in (
         ("신청서|캐신|캐릭터|집단|소속|프로필", ("신청서","캐릭터 신청서","집단 개설 신청서")),
         ("규칙|규정|경고|처벌|금지|제재", ("규정","FAQ","심사")),
@@ -140,7 +206,9 @@ def descriptive(q, body, words):
         detail = detail.replace(compact(w), "")
     if REQUEST_ONLY.search(text) or (POINTER.search(text) and len(detail)<36):
         return False
-    if category(q) not in ("event","species") or not words:
+    if category(q)=="event" and NOTICE.search(text) and not NARRATIVE.search(text):
+        return False
+    if category(q) not in PROFILE or not words:
         return bool(detail)
     if not specific(words, text):
         return False

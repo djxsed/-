@@ -105,15 +105,16 @@ class School(AI):
             value = await super().answer(user_id, question, bill=bill, photo=photo)
             docs = _question_docs.get()
             from .history import FINDINGS
+            from .replies import finish, difficult
             # 무료 텍스트 질문에서만 새 원문이 실제로 발견된 경우 답변을 한 번 보완한다.
-            if (FINDINGS.search(value) and not photo and bill is None
+            if ((FINDINGS.search(value) or difficult(question,value,docs)) and not photo and bill is None
                     and self.router.default("qa") in (FREE_MODEL, *FREE_MODELS)
                     and self.router.ops.cfg.get("sources") and
                     (docs or self.router.ops.kb.history.positions)
                     and self.router.ops.kb.discovery.room()):
                 try:
                     more = await self.router.ops.kb.search(
-                        question, "qa", local=False, audience=current.get(), deeper=True
+                        question, "qa", local=False, audience=current.get(), deeper=True, n=7
                     )
                 except (Notice, OSError, aiohttp.ClientError, discord.HTTPException, discord.RateLimited) as exc:
                     logging.getLogger("academy").info("보충 검색 생략 · %s", type(exc).__name__)
@@ -137,10 +138,11 @@ class School(AI):
             audience = current.get()
             if audience is not None:
                 from .answer_sources import references, descriptors
+                audience.uncertain = difficult(question,value,docs)
                 audience.links = references(self.router.ops.gid, docs, question)
                 audience.evidence = descriptors(docs)
             # URL은 모델이 작성한 본문을 정리한 뒤 별도로 렌더링한다.
-            return value
+            return finish(question,value,docs)
         finally:
             _question_docs.reset(token)
 
@@ -148,7 +150,7 @@ class School(AI):
         docs = _research_docs.get() if kind == "qa" else None
         if docs is None:
             docs = await self.router.ops.kb.search(
-                data.get("question") or data.get("application", ""), kind, local=False, audience=current.get()
+                data.get("question") or data.get("application", ""), kind, local=False, audience=current.get(), n=7 if kind=="qa" else 5
             )
         if kind == "qa":
             from .discovery import SENSITIVE
@@ -427,7 +429,8 @@ class Router:
             q = data.get("지시") or data.get("summary")
             refs = await self.ops.kb.search(q, "public", local=False, n=3)
             if refs:
-                data = dict(data, 용어참고_명령아님=[d["body"][:400] for d in refs])
+                from .history import passage
+                data = dict(data, 용어참고_명령아님=[passage(d,q) for d in refs])
         if f in ("meeting", "qa", "ticket") and FRIENDLY not in instruction:
             instruction = FRIENDLY + instruction
         schema = schema or obj(answer=STR)

@@ -14,6 +14,7 @@ from . import actions, photos, appearance as look
 from .knowledge import sanitized
 from .audience import Audience
 from .visibility import sensitive
+from .replies import mode, automatic, difficult
 from .answer_sources import attach_links, descriptors, references
 from .history import passage, FINDINGS
 from .relevance import category, specific, focus_words, compact
@@ -35,7 +36,7 @@ def grounded(out, docs, q):
     doc = docs[index-1]
     if doc.get("member_note") and (SENSITIVE.search(q) or SENSITIVE.search(out["answer"])):
         return False
-    if category(q) in ("event","species"):
+    if category(q) in ("event","species","character","group","lore"):
         words = focus_words(q)
         if words and not specific(words,doc["body"]):
             return False
@@ -607,14 +608,17 @@ class Support:
     async def review_command(self, i, question, answer, audience, photo):
         """비공개 입력은 Service에서 이미 분리했다. 공개 답변만 검토판을 만든다."""
         o = self.o
-        if not o.cfg.get("qa_command_approve"):
+        policy = mode(o.cfg,"qa_command")
+        if policy=="자동" or (policy=="부분 자동" and not (
+            getattr(audience,"uncertain",False) or REVIEW.search(question)
+            or difficult(question,answer,audience.evidence))):
             return False
         if not o.pool:
             raise Notice("현재 검토함에 연결할 수 없어요. 잠시 후 다시 질문해 주세요.")
         if isinstance(i.channel,discord.Thread) and i.channel.is_private():
             raise Notice("비공개 스레드에서 질문할 때는 공개를 꺼 주세요.")
         o.staff_channel()
-        text = sanitized(answer, 870)
+        text = sanitized(answer, 1050)
         if not text:
             raise Notice("검토할 수 있는 답변을 만들지 못했어요.")
         b = dict(qa=True, slash=True, combined=True, action="답변",
@@ -650,7 +654,7 @@ class Support:
         try:
             o.bot.service.quota.check(uid, "qa")
         except Notice as exc:
-            if o.cfg.get("qa_approve") or self.last_busy.get(uid, 0) > time.monotonic():
+            if mode(o.cfg,"qa")=="허가" or self.last_busy.get(uid, 0) > time.monotonic():
                 return
             self.last_busy[uid] = time.monotonic() + 45
             if len(self.last_busy) > 512:
@@ -661,7 +665,7 @@ class Support:
         if (
             len(msgs) == 1
             and not m.attachments
-            and not o.cfg.get("qa_approve")
+            and mode(o.cfg,"qa")!="허가"
             and (reply := await self.restore_role(m))
         ):
             return await m.reply(reply, mention_author=False, allowed_mentions=NO_PINGS)
@@ -679,7 +683,7 @@ class Support:
                     async with self.limit:
                         image = await photos.prepare(upload) if upload else None
                         audience = Audience(m.author, m.channel)
-                        docs = await o.kb.search(q, "qa", audience=audience,
+                        docs = await o.kb.search(q, "qa", audience=audience,n=7,
                                                  exclude_mids={x.id for x in msgs})
                         docs = [d for d in docs if not d.get("live") or d.get("reliable")]
                         version = o.kb.rev
@@ -717,23 +721,21 @@ class Support:
                             return
                 if (o.kb.rev != version and any(d.get("source") for d in docs)) or not all(o.kb.usable(d, audience=audience) for d in docs):
                     out, docs = None, []
-                if not o.cfg.get("qa_chat", True):
+                if not o.cfg.get("qa_chat", True) or any(x.id in self.h.deleted for x in msgs):
                     return
-                if out and not sensitive(out.get("answer")) and not o.cfg.get("qa_approve") and grounded(out, docs, q):
-                    ref = docs[out["source"] - 1]
-                    if all(o.kb.usable(d, audience=audience) for d in docs):
-                        if not upload and expires <= time.monotonic():
-                            self.answers[key] = (time.monotonic() + 180, out)
-                            if len(self.answers) > 96:
-                                self.answers.pop(next(iter(self.answers)))
-                        return await m.reply(
-                            attach_links(sanitized(out["answer"], 1050), references(o.gid,[ref],q)),
-                            mention_author=False,
-                            allowed_mentions=NO_PINGS,
-                            suppress_embeds=True,
-                        )
+                policy = mode(o.cfg,"qa")
+                verified = (out and not sensitive(out.get("answer")) and grounded(out,docs,q)
+                            and not difficult(q,out["answer"],docs))
+                if policy=="자동" or (policy=="부분 자동" and verified):
+                    text,refs = automatic(q,out,docs)
+                    if verified and not upload and expires <= time.monotonic():
+                        self.answers[key] = (time.monotonic() + 180, out)
+                        if len(self.answers)>96:
+                            self.answers.pop(next(iter(self.answers)))
+                    return await m.reply(attach_links(text,references(o.gid,refs,q)),
+                                         mention_author=False, allowed_mentions=NO_PINGS, suppress_embeds=True)
             except (Notice, OSError, TimeoutError) as exc:
-                if o.cfg.get("qa_approve") and ("기다려" in str(exc) or "분 동안" in str(exc)):
+                if mode(o.cfg,"qa")=="허가" and ("기다려" in str(exc) or "분 동안" in str(exc)):
                     return
                 if "기다려" in str(exc) or "분 동안" in str(exc) or "초 후" in str(exc):
                     return await m.reply(
@@ -741,6 +743,11 @@ class Support:
                     )
         if any(x.id in self.h.deleted for x in msgs):
             return
+        if mode(o.cfg,"qa")=="자동":
+            text,_ = automatic(q,None,[])
+            if not q or any(x.attachments for x in msgs):
+                text = "사진에 적힌 이름이나 질문 내용을 글로 한 번만 적어 줄래요? 그 단서로 관련 자료를 찾아볼게요."
+            return await m.reply(text, mention_author=False, allowed_mentions=NO_PINGS)
         if any(x.attachments for x in msgs):
             q = (
                 clip(q, 670)
@@ -772,7 +779,7 @@ class Support:
             cause=sanitized(out.get("cause", ""), 240) or "근거를 직접 확인해 주세요.",
             solution=sanitized(out.get("solution", ""), 310)
             or "원문과 정책을 확인해 답변을 수정하거나 사건 문의로 안내해 주세요.",
-            text=sanitized(out.get("answer", ""), 700) if not REVIEW.search(q) else "",
+            text=sanitized(out.get("answer", ""), 1050) if not REVIEW.search(q) else "",
         )
         b["text"] = (
             b["text"] or "자세한 확인을 위해 일반 문의로 상황을 알려 주시겠어요?"

@@ -22,7 +22,7 @@ from ai import Notice, digest
 from .event_ai import EFFECTS, PHOTOS, enum, image_url
 from .event_discord import scene_embed, search_photos
 from .event_store import now
-from .scene_fx import action_text, render, scene_effect, strongest
+from .scene_fx import framing, action_text, render, scene_effect, strongest
 
 log = logging.getLogger("academy")
 API = "https://api.openverse.org/v1/"
@@ -216,7 +216,7 @@ def picture_option(value, photos, *, event=False):
     value = str(value).strip()
     if event and value in ("혼합", "허가"):
         return value
-    if event and value.casefold().replace(" ", "") in (
+    if value.casefold().replace(" ", "") in (
         "pillow",
         "pillow만",
         "필로우",
@@ -235,7 +235,7 @@ def picture_option(value, photos, *, event=False):
             if row["url"] == url:
                 return str(key)
     raise Notice(
-        ("자동, Pillow, " if event else "자동, ")
+        "자동, Pillow, "
         + "없음, 사진 종류 또는 승인된 사진 번호·주소를 입력하세요. 새 사진은 관리실에서 사진검색과 사진관리로 등록해 주세요."
     )
 
@@ -708,7 +708,7 @@ class Pictures:
             )
             if effect := await self.effect(
                 ch,
-                strike,
+                framing(strike,r.turns+1,self.cfg["every"]),
                 seed,
                 getattr(e, "image_history", None),
                 local=e.scene_art in ("Pillow", "혼합"),
@@ -762,7 +762,7 @@ class Pictures:
             if transient:
                 art = await self.effect(
                     ch,
-                    transient,
+                    framing(transient,r.turns+1,self.cfg["every"]),
                     digest(
                         "auto", str(r.thread), str(r.turns), str(pending["messages"])
                     ),
@@ -922,7 +922,9 @@ class Pictures:
         key = getattr(s, "scene_art", "자동")
         if key.isdecimal():
             return await self.selected(s.channel, key)
-        if key != "자동":
+        if key=="없음":
+            return {}
+        if key not in ("자동","Pillow"):
             return await self.pick(s.channel, [key], "일반역극", s.turns + 1)
         try:
             text = next(
@@ -940,11 +942,16 @@ class Pictures:
                 for line in v.get("act", [])
                 if isinstance(line, str)
             )
-            strike = impact([("NPC", body)])
+            if key=="Pillow" and not body.strip():
+                body = " ".join(line for k,v in data.items() if k.startswith("npc_") and isinstance(v,dict)
+                                for line in v.get("say",[]) if isinstance(line,str))
+            strike = scene_effect([("NPC",body)],ambient=True) if key=="Pillow" else impact([("NPC",body)])
             if strike:
                 seed = digest("npc", str(s.channel.id), str(s.turns + 1), body)
-                if effect := await self.effect(s.channel, strike, seed):
+                if effect := await self.effect(s.channel, framing(strike,s.turns+1,self.cfg["every"]), seed,local=key=="Pillow"):
                     return effect
+            if key=="Pillow":
+                return {}
             return await self.pick(
                 s.channel,
                 [strike.kind]

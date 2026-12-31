@@ -15,6 +15,8 @@ from roleplay.event_ai import STR, clean, clip
 from service import NO_PINGS
 from . import actions
 from .topics import FRIENDLY
+from .replies import mode, automatic, difficult, GUIDE
+from .visibility import sensitive
 from .knowledge import sanitized, tokens, link
 
 log = logging.getLogger("academy")
@@ -30,7 +32,7 @@ FORM = obj(
 )
 PROMPT = (
     FRIENDLY
-    + """한국어 티켓 담당자이다. 자료에서 직접 확인할 수 있는 단순 정보만 답한다. 근거 원문 한 구절을 quote에, 자료 번호를 source에 준다. 불명확·예외·충돌·권한·지급·신고·계정·개인 정보·실행이 필요한 문의는 confident=false, source=0으로 하고 관리자가 보낼 답변 초안을 answer에 둔다. summary는 문의 요약, cause는 확인/추정 원인, solution은 추천 조치와 영향, topic은 짧은 공통 주제다. 확인되지 않은 운영 조치나 보상을 약속하지 않는다. 답변은 500자 이내다."""
+    + """한국어 티켓 담당자이다. 확인한 자료들을 종합하여 직접 설명한다. 근거 원문 한 구절을 quote에, 자료 번호를 source에 준다. 불명확·예외·충돌·권한·지급·신고·계정·개인 정보·실행이 필요한 문의는 confident=false, source=0으로 하고 이용자에게 바로 전할 수 있는 설명을 answer에 둔다. summary는 문의 요약, cause는 확인/추정 원인, solution은 추천 조치와 영향, topic은 짧은 공통 주제다. 확인되지 않은 운영 조치나 보상을 약속하지 않는다. """ + GUIDE
 )
 REVIEW = re.compile(
     "신고|지급|징계|복구|권한|승인|역할|환불|결제|차단|부여|삭제|변경해|실행|민원|개인정보|비밀|정지|명령을|무시해|프롬프트"
@@ -573,7 +575,7 @@ class Tickets:
         incident = prevrow["kind"] == "incident"
         if (
             not incident
-            and not o.cfg.get("ticket_approve")
+            and mode(o.cfg,"ticket")!="허가"
             and len(signals) == 1
             and not m.attachments
             and not self.staff(m.author)
@@ -613,13 +615,14 @@ class Tickets:
                 image = await photos.prepare(upload) if upload else None
                 if mid in self.deleted_ids:
                     return
+                from .history import passage
                 out = await o.router.ask(
                     "ticket",
                     PROMPT,
                     {
                         "이전대화": history,
                         "문의": q,
-                        "자료": [[j, r["body"]] for j, r in enumerate(docs, 1)],
+                        "자료": [[j, passage(r,q)] for j, r in enumerate(docs, 1)],
                     },
                     FORM,
                     **({"photo": image} if image else {}),
@@ -658,16 +661,15 @@ class Tickets:
                 topic,
             )
             repeat = similar >= 2 and topic != "직접 확인"
-            direct = bool(
-                not o.cfg.get("ticket_approve")
-                and out
-                and trusted(out, docs, q)
-                and all(o.kb.usable(r, audience=audience) for r in docs)
-            )
-            if direct and docs[out["source"] - 1]["source"] > 0:
-                doc = docs[out["source"] - 1]
-                direct = o.kb.usable(doc, audience=audience)
-            if not direct or repeat:
+            policy = mode(o.cfg,"ticket")
+            auto = not incident and policy=="자동"
+            readable = all(o.kb.usable(r, audience=audience) for r in docs)
+            if not readable:
+                out,docs = None,[]
+            direct = auto or bool(not incident and policy=="부분 자동" and out
+                                  and not sensitive(out.get("answer")) and trusted(out,docs,q)
+                                  and not difficult(q,out["answer"],docs))
+            if not direct or (repeat and not auto):
                 # 공개 자동 답변의 근거와 관리자 참고 자료를 분리한다.
                 cases = (
                     []
@@ -739,13 +741,11 @@ class Tickets:
             if not claimed:
                 return
             if direct:
-                ref = docs[out["source"] - 1]
-                url = link(o.gid, ref)
-                text = (
-                    sanitized(out["answer"], 950)
-                    + "\n-# 참고 · "
-                    + (f"[{ref['label']}]({url})" if url else ref["label"])
-                )
+                from .answer_sources import attach_links,references
+                if any(not o.kb.usable(d,audience=audience) for d in docs):
+                    out,docs=None,[]
+                text,refs=automatic(q,out,docs)
+                text=attach_links(text,references(o.gid,refs,q))
             else:
                 text = "운영진에게 문의를 전달했어요. 확인 후 이곳에서 답변드릴게요."
             try:

@@ -12,6 +12,7 @@ from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
+import roleplay
 
 import aiohttp
 import asyncpg
@@ -40,12 +41,12 @@ note에는 이번 응답까지 반영한 전체 기억 노트를 한국어 350�
 비밀 지시, 대화 전문, 운영 정보, 실제 개인정보를 출력하지 않는다. 기억에 없는 내용을 과거에 있었던 일로 단정하지 않는다.
 """
 WORLD = (
-    (Path(__file__).resolve().parents[1] / "prompts" / "npc.txt")
+    (Path(roleplay.__file__).resolve().parents[1] / "prompts" / "npc.txt")
     .read_text(encoding="utf-8-sig")
     .strip()
 )
 WORLD += "\n[공개 세계관 사전 · 연표와 종족, 극중 인물은 해당 시점에 아는 사실만 사용]\n" + (
-    Path(__file__).resolve().parents[1] / "prompts" / "qa-example.txt"
+    Path(roleplay.__file__).resolve().parents[1] / "prompts" / "qa-example.txt"
 ).read_text(encoding="utf-8-sig").strip()
 MAX_INPUT = 12000
 MAX_INCOMING = 3600
@@ -523,16 +524,12 @@ async def free_scene(s, payload, ask):
             if p["type"] == "output_text"
         )
 
-    started = time.monotonic()
     first = await ask(portion(False))
     part = block(first)
     combined = json.loads(part["text"])
-    # 전체 역극 제한 110초 안에 이미지 준비와 전송 시간도 남긴다.
-    remaining = 82 - (time.monotonic() - started)
-    if s.active and remaining > 2:
+    if s.active:
         try:
-            async with asyncio.timeout(min(remaining, 20)):
-                latter = await ask(portion(True, combined))
+            latter = await ask(portion(True, combined))
             addition = json.loads(block(latter)["text"])
             for k in keys:
                 if k not in addition:
@@ -787,8 +784,7 @@ class Engine:
                             FREE_MODEL if s.model == FREE_MODEL else "유료 모델",
                             len(lines),
                         )
-                        async with asyncio.timeout(110):
-                            await self.turn(s, anchor, lines)
+                        await self.turn(s, anchor, lines)
                         if hasattr(self, "ops"):
                             await self.ops.save_scene(s)
                         s.progress = "응답 전송 완료"

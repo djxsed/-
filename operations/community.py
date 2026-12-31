@@ -41,6 +41,9 @@ def extract(message, label, *, title="", limit=None):
     raw = "\n".join(parts)
     if HIDE.search(raw) or sensitive(title):
         return ""
+    if label in ("캐릭터","집단"):
+        from .forums import PRIVATE_LINE
+        raw = "\n".join(line for line in raw.splitlines() if not PRIVATE_LINE.search(line) and not sensitive(line))
     if label == "유저사례":
         raw = "\n".join(line for line in raw.splitlines() if not PERSON.match(line))
         # 공개된 처벌의 유형·규칙을 남기되 대상 계정은 검색용 본문에 남기지 않는다.

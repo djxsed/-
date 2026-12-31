@@ -10,6 +10,7 @@ import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+import roleplay
 
 from ai import Notice
 
@@ -299,7 +300,7 @@ class Archive:
             )
             await c.execute(
                 (
-                    Path(__file__).resolve().parents[1] / "operations" / "schema.sql"
+                    Path(roleplay.__file__).resolve().parents[1] / "operations" / "schema.sql"
                 ).read_text(encoding="utf8")
             )
             await c.execute(
@@ -431,6 +432,32 @@ class Archive:
             return token, *(
                 json.loads(row[k]) for k in ("bulletin", "report", "pending")
             )
+
+    @asynccontextmanager
+    async def renew_bulletin(self, token):
+        """작성이 길어져도 다른 작업자가 같은 공지를 다시 생성하지 않게 한다."""
+        async def renew():
+            while True:
+                await asyncio.sleep(120)
+                try:
+                    ok = await self.db.pool.fetchval(
+                        """UPDATE academy_events.automation SET lease=$3::bigint+360
+                           WHERE guild=$1 AND token=$2 RETURNING guild""",
+                        self.guild, token, now(),
+                    )
+                    if not ok:
+                        return
+                except Exception as exc:
+                    logging.getLogger("academy").warning(
+                        "서버 요약 작업 갱신 실패 · %s", type(exc).__name__
+                    )
+
+        task = asyncio.create_task(renew())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def bulletin_progress(self, token, pending):
         ok = await self.db.pool.fetchval(

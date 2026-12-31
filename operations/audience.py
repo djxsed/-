@@ -73,6 +73,7 @@ class Audience:
     private_reply: bool = False
     links: tuple = ()
     evidence: tuple = ()
+    uncertain: bool = False
 
 
 def readable(ch, audience=None, *, final=False):

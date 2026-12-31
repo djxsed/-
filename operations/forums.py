@@ -15,7 +15,7 @@ from .audience import readable
 CAST = 1358058080926957618
 GROUP = 1359473034418847744
 SPECIAL = {CAST: "캐릭터 신청서", GROUP: "집단 개설 신청서"}
-MEMBER = {"역극", "이벤트", "유저이벤트", "신청서"} | community.KINDS
+MEMBER = {"캐릭터", "집단", "종족", "역극", "이벤트", "유저이벤트", "신청서"} | community.KINDS
 CHAR = re.compile(
     "캐릭터|캐신|주연|등장인물|캐릭|프로필|능력|스킬|캐검|오너|인물|누구|스탯"
 )
@@ -204,13 +204,14 @@ class Forums:
                 for part in (embed.title, embed.description)
                 if part
             )
-        if t.parent_id in SPECIAL:
-            raw = "\n".join(s for s in raw.splitlines() if not PRIVATE_LINE.search(s))
+        if t.parent_id in SPECIAL or label in {"캐릭터","집단"}:
+            from .visibility import sensitive
+            raw = "\n".join(s for s in raw.splitlines() if not PRIVATE_LINE.search(s) and not sensitive(s))
             if PRIVATE_LINE.search(t.name):
                 return None
         if not sanitized(t.name, 95):
             return None
-        body = sanitized(raw, 1750)
+        body = sanitized(raw, 4000)
         if not body:
             return None
         member = (
@@ -285,12 +286,15 @@ class Forums:
             return []
         from .relevance import category, focus_words
         team, char = bool(TEAM.search(q)), bool(CHAR.search(q))
-        if category(q) or not (team or char):
+        topic = category(q)
+        if topic:
+            team, char = topic=="group", topic=="character"
+        if not (team or char):
             return []
         keys = [word for word in focus_words(q) if word not in GENERIC]
         if not keys:
             return []
-        ids = (GROUP, CAST) if team else (CAST, GROUP)
+        ids = (GROUP,) if team and not char else (CAST,) if char and not team else (GROUP, CAST)
         found = []
         async with self.lock:
             for cid in ids:
@@ -313,7 +317,8 @@ class Forums:
 
                 def score(t):
                     name = t.name.casefold()
-                    return max((len(k) for k in keys if k in name), default=0)
+                    from .relevance import match_score,specific
+                    return match_score(keys,name) if specific(keys,name) else 0
 
                 ordered = sorted(ts, key=score, reverse=True)
                 for t in ordered:
@@ -321,7 +326,7 @@ class Forums:
                     if not score(t):
                         break
                     data = await self.read(t)
-                    if not data or not any(k in data[0].casefold() for k in keys):
+                    if not data:
                         continue
                     doc = dict(
                         source=cid,

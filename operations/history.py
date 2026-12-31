@@ -14,14 +14,14 @@ from .discovery import norm, DEF, DOUBT, FORBID
 from .forums import SPECIAL, HIDDEN, MEMBER, TEAM, CHAR
 from .visibility import sensitive
 from .relevance import (category, focus_words, channel_weight, match_score, descriptive, specific,
-                        compact, content_only, unusable, DETAIL)
+                        compact, content_only, unusable, DETAIL, PROFILE, FIELDS, application_match, NOTICE, NARRATIVE)
 
 OLD = re.compile(r"예전|옛날|당시|과거|이전|지난|오래전|작년|재작년|그때|20\d\d년|초창기|최초")
 IGNORE = {"어떻게", "어디서", "무슨", "무엇", "설명", "기록", "과거", "관련", "포스트", "질문", "이벤트", "알려줄", "대해서", "다시", "어땠", "그때", "말해", "당시", "예전", "시절", "있었어", "찾아", "그거", "최근", "이전", "지난번", "포럼", "알려줘요", "했어", "뭐였어", "어땠어", "뭐였지", "났어", "어떻게"}
 FACETS = (
     r"엔딩|결말|마지막|최후|결과|종결|끝났|끝나|마무리|승리|패배",
     r"이유|원인|때문|계기|배경",
-    r"시기|날짜|언제|\d+년|\d+월|\d+일",
+    r"시기|날짜|언제|시작일|일시|마감|개최|\d+년|\d+월|\d+일",
     r"장소|어디|위치",
     r"참여자|참가자|등장인물|주연|멤버",
 )
@@ -40,12 +40,17 @@ class Evidence:
         self.q = norm(question)
         self.category = category(question)
         raw = focus_words(question)
+        self.fields = tuple(re.compile(f) for f in FIELDS.get(self.category, ()))
         self.facets = [re.compile(f) for f in FACETS if re.search(f, self.q)]
+        self.facets.extend(f for f in self.fields if f.search(self.q))
+        self.depth = {}
+        self.story = False
+        self.preferred = False
         self.words = [w for w in raw if w not in IGNORE and not OLD.fullmatch(w)
                       and not any(f.search(w) for f in self.facets)]
         self.words = self.words or [w for w in raw if not OLD.fullmatch(w) and w not in IGNORE]
-        self.historical = bool(OLD.search(self.q))
-        self.named = self.category in ("event", "species") and bool(self.words)
+        self.historical = bool(OLD.search(self.q.replace("과거사","")))
+        self.named = (self.category in PROFILE or (self.category=="schedule" and "이벤트" in self.q)) and bool(self.words)
         self.thread_hits = set()
         self.rows = []
         self.seen = set()
@@ -77,19 +82,22 @@ class Evidence:
         if not hits and not doc.get("priority"):
             return
         self.seen.add(key)
-        facets = {x for x in self.facets if x.search(body)}
         title = doc.get("title") or (body.split("\n", 1)[0] if doc.get("forum") else "")
         post = bool(doc.get("thread") or doc.get("forum"))
         matched_title = bool(title and specific(self.words, title))
         weight = self.weight(doc)
         # 문장 길이만으로 근거를 확정하지 않는다. 메타데이터/제목을 뺀 실제 본문도 확인한다.
         content = content_only(doc.get("text") or (body.partition("\n")[2] if post and "\n" in body else body))
+        facets = {x for x in self.facets if x.search(content)}
         chat = doc["label"] == "유저소통" and not self.want_chat and not post
         clear = bool(hits and content and not FINDINGS.search(content)
                      and descriptive(self.q, body, self.words)
                      and not unusable(self.q, content)
                      and not (DOUBT.search(content) and not DEF.search(content) and not post)
                      and (len(compact(content))>=6 or facets or DEF.search(content)))
+        if (self.category=="event" and (NOTICE.search(content) or doc["label"]=="공지")
+                and not NARRATIVE.search(re.sub(r"스토리|줄거리|이야기|이벤트|사건명","",content))):
+            return
         if self.named and (not clear or (post and not specific(self.words,content) and
                 not (DETAIL.search(content) or DEF.search(content) or facets
                      or re.search(r"목표|저지|임무|구출|협력|진행|탈출|출발|전투|보호|가담|잠입|파괴|추적|참여|시작|소속|서식|체질|생존|종족|이벤트", content)))):
@@ -99,26 +107,46 @@ class Evidence:
                 re.search("이벤트|종족|작전|행사|진행|도전|시작|종료", content)))):
             return
         # 일반 채팅은 보조 자료다. 전용 채널과 포스트를 보기 전에 검색이 끝나면 안 된다.
-        if clear and not chat and (post or DEF.search(body) or facets or len(flat)>=12 or weight):
+        sections = {f for f in self.fields if f.search(content)}
+        relevant = weight >= 5 or doc.get("priority") or (matched_title and weight!=1 and doc["label"]!="공지")
+        if clear and not chat and relevant:
+            source = (doc["source"], doc.get("thread") or doc["mid"])
+            seen, size = self.depth.setdefault(source, (set(),0))
+            self.depth[source] = (seen | sections, max(size,len(compact(content))))
+            # 소개 한 줄이나 접수 안내로 끝내지 않는다. 여러 단락/댓글의 정보 밀도를 합산한다.
+            self.preferred |= bool(weight>=5 or doc.get("priority"))
+            if self.category=="event" and weight>=5 and not NOTICE.search(content):
+                # 복수의 사건 단서가 있거나 서술이 충분한 원문에서만 탐색 완료로 본다.
+                cues = set(NARRATIVE.findall(content))
+                self.story |= bool((len(cues)>=2 and len(compact(content))>=19) or
+                                   (cues and len(compact(content))>=52))
+        if clear and not chat and (not self.named or relevant) and (post or DEF.search(body) or facets or len(flat)>=12 or weight):
             self.explained.update(hits)
             self.covered.update(facets)
             self.old_match |= older
             self.targeted |= bool(weight or doc.get("priority") or matched_title)
-        value = (bool(clear), bool(clear and facets), bool(doc.get("priority")), not chat,
-                 len(hits), weight, matched_title, post, bool(older and self.historical),
+        value = (bool(clear), bool(relevant), bool(clear and facets), not chat,
+                 weight, matched_title, bool(doc.get("priority")), len(sections), len(hits), post, bool(older and self.historical),
                  match_score(self.words, body), bool(DETAIL.search(content)), bool(DEF.search(content)),
                  bool(doc.get("thread")), min(len(content), 320))
         self.rows.append((value, doc))
 
     def enough(self):
-        return (bool(self.words) and self.explained.issuperset(self.words)
-                and self.covered.issuperset(self.facets) and (not self.historical or self.old_match)
-                and (not self.named or self.targeted))
+        if (not self.words or not self.explained.issuperset(self.words)
+                or not self.covered.issuperset(self.facets)
+                or (self.historical and not self.old_match)):
+            return False
+        if not self.named:
+            return True
+        if not (self.targeted and self.preferred):
+            return False
+        return bool(self.facets or self.category=="schedule" or self.story or
+                    any(len(fields)>=2 or size>=90 for fields,size in self.depth.values()))
 
     def result(self, n):
         # 같은 글의 색인·원문·재인용은 한 번만, 동급의 잡담은 서로 다른 화자를 먼저.
         chosen, rest, extra = [], [], []
-        missing, details = set(self.words), set(self.facets)
+        missing, details = set(self.words), set(self.facets or self.fields)
         keys, literals, authors = set(), set(), set()
         for value, doc in sorted(self.rows, key=lambda pair: pair[0], reverse=True):
             body = content_only(doc["body"])
@@ -126,15 +154,18 @@ class Evidence:
             text = compact(body)
             if (key[0] > 0 and key in keys) or text in literals:
                 continue
+            if (self.category=="event" and self.preferred and doc["label"]=="공지"
+                    and not NARRATIVE.search(doc.get("text") or body)):
+                continue
             if (not self.want_chat and doc["label"]=="유저소통" and
                     not (doc.get("thread") or doc.get("forum")) and self.enough()):
                 continue
             keys.add(key)
             literals.add(text)
             hits = {w for w in missing if compact(w) in text}
-            covered = {f for f in details if f.search(body)}
+            covered = {f for f in details if f.search(doc.get("text") or body)}
             author = doc.get("author_id")
-            if doc.get("priority") or (value[0] and (hits or covered)):
+            if value[0] and (hits or covered):
                 chosen.append(doc)
                 missing.difference_update(hits)
                 details.difference_update(covered)
@@ -182,7 +213,7 @@ class History:
         admin = kind in ("server", "meeting", "analysis")
         sources = dict(o.cfg.get("sources", {}))
         for cid, name in SPECIAL.items():
-            if not ev.category and (TEAM if "집단" in name else CHAR).search(ev.q):
+            if application_match(ev.category,cid) and (ev.category or (TEAM if "집단" in name else CHAR).search(ev.q)):
                 sources.setdefault(str(cid), dict(label=name, scope="public", latest=False))
         # 명시 등록이 없는 포럼은 공개 검색 설정과 열람 범위를 동시에 만족할 때만 보조로 쓴다.
         if kind in {"qa","ticket","public","meeting","analysis","server"} and ev.words:
@@ -197,7 +228,7 @@ class History:
                     sources[str(ch.id)] = dict(label="공개 포스트",scope="public",unlisted=True)
         for key, cfg in sources.items():
             cid = int(key)
-            if cid in SPECIAL and ev.category:
+            if cid in SPECIAL and not application_match(ev.category,cid):
                 continue
             if (cfg.get("latest") or cid in o.cfg.get("source_removed", [])
                     or o.cfg.get("discovery_channels", {}).get(key) == "제외"):
@@ -272,7 +303,7 @@ class History:
             groups = ({}, {}, {})
             for ch, cfg in channels:
                 special, weight, match, hint, selected, forum, *_ = order((ch,cfg))
-                primary = special or weight >= 5 or match or hint or selected
+                primary = special or weight >= 5 or (weight!=1 and (match or hint or selected))
                 tier = 0 if primary else 1 if forum or cfg["label"]!="유저소통" else 2
                 groups[tier][ch.id] = (ch,cfg)
             from .thread_search import candidates
@@ -334,7 +365,7 @@ class History:
             cid,mid = hint["source"],hint["mid"]
             if (cid not in ids or (cid,mid) in attempted or mid in ev.excluded or mid in o.center.deleted):
                 continue
-            if reads>=4 or not self.kb.discovery.room():
+            if reads>=max(4,min(8,len(ids)*2)) or not self.kb.discovery.room():
                 self.remember(key,number)
                 ev.partial=True
                 return
@@ -485,6 +516,8 @@ class History:
                             from .thread_search import inspect_thread
                             attempted.add((cid,mid))
                             await inspect_thread(self,ev,*sources[thread.parent_id],thread,mid=mid)
+                            if not found() and thread.id not in ev.thread_hits:
+                                await inspect_thread(self,ev,*sources[thread.parent_id],thread)
                             if found():
                                 return
                             continue
@@ -618,22 +651,32 @@ class History:
 
 
 def passage(doc, question):
-    """긴 글에서 모델에 전달할 구간을 질문에 맞춘다."""
+    """문서 각 부분의 서로 다른 근거를 골라 원래 순서대로 제공한다."""
     body = doc["body"]
-    if len(body) <= 650 or not question:
+    if not question:
         return body[:650]
     ev = Evidence(question)
-    text = norm(body)
-    positions = [m.start() for w in ev.words for m in re.finditer(re.escape(w),text)]
-    positions.extend(m.start() for f in ev.facets for m in f.finditer(text))
-    if ev.named:
-        positions.extend(m.start() for m in DETAIL.finditer(text))
-    positions = [max(0, p-140) for p in positions if p>=0]
-    def score(start):
-        window = text[start:start+520]
-        return (sum(bool(f.search(window)) for f in ev.facets), sum(w in window for w in ev.words),
-                min(4, len(DETAIL.findall(window))) if ev.named else 0)
-    start = max([0, *positions], key=score)
-    if start<100:
-        return body[:650]
-    return body[:100] + " … " + body[start:start+520]
+    if len(body)<=1250:
+        return body
+    # 겹치는 창을 써서 항목 이름과 내용이 페이지 경계에서 갈리는 일을 줄인다.
+    windows = {i:body[i:i+300] for i in range(0,len(body),235)}
+    missing = set(ev.facets)
+    fields = set(ev.fields)
+    chosen = []
+    for _ in range(min(4,len(windows))):
+        def rank(i):
+            text = windows[i]
+            return (sum(bool(f.search(text)) for f in missing),
+                    sum(bool(f.search(text)) for f in fields), match_score(ev.words,text),
+                    min(4,len(DETAIL.findall(text))), -i)
+        i = max(windows,key=rank)
+        piece = windows.pop(i)
+        missing = {f for f in missing if not f.search(piece)}
+        fields = {f for f in fields if not f.search(piece)}
+        chosen.append(i)
+    result = body[:96]
+    end=96
+    for i in sorted(chosen):
+        result += (" … " if i>end else "") + body[max(i,end):i+300]
+        end=i+300
+    return result

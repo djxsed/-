@@ -80,6 +80,25 @@ class Strike:
     slash: bool
     rubble: bool
     tilt: str
+    mood: str = ""
+    frame: int = -1
+
+
+def framing(strike, turn, interval=1):
+    # 회차 대신 실제 첨부 순서를 사용한다. 동일 턴의 재전송은 같은 결과다.
+    from dataclasses import replace
+    return replace(strike, frame=max(0,turn//max(1,interval)-1))
+
+
+def mood(text):
+    for key, rx in (("시선","시선|살피|노려|응시|눈빛|훑|눈동자|바라|눈썹"),
+                    ("발끝","발끝|발걸음|걸음|다리|구두|운동장|바닥|지면|모래|발을"),
+                    ("빛","노을|석양|빛|해질|창문|창가|복도|교실|문틈"),
+                    ("바람","바람|흩날|휘날|머리칼|옷자락|흩어"),
+                    ("여운","숨|떨|침묵|미소|입술|웃|고요|한숨|말문")):
+        if re.search(rx,text):
+            return key
+    return ""
 
 
 def strongest(messages):
@@ -199,7 +218,7 @@ def scene_effect(messages, *, ambient=False, forced=""):
         body = action_text(text, name)
         colors = next((key for key, pat in _COLORS if re.search(pat, body)), "")
         if fallback is None:
-            fallback = Strike(index, forced or "정적", colors, False, False, "")
+            fallback = Strike(index, forced or "정적", colors, False, False, "", mood(body))
         for line in re.split(r"[.!?。\n]", body):
             line = re.sub(r"^.*(?:지\s*않고|지\s*못하고|대신)[,，]?\s*", "", line)
             if _NO_ACTION.search(line) or re.search(
@@ -329,17 +348,89 @@ def render(strike, seed):
             color,
         )
 
-    if strike.kind in ("정적", "연기", "눈", "잔불", "회상"):
+    frame = strike.frame if strike.frame>=0 else rng.randrange(30)
+    if strike.kind == "정적":
+        # 지문 속 정지 동작을 상징하는 컷. 인물이나 본문에 없는 공격을 만들지 않는다.
+        # 짝수 장면은 물체의 실루엣, 홀수 장면은 반사광/리듬. 분위기가 바뀌어도 이웃 구도는 다르다.
+        shots = {"시선": (0,3,4,1,2,5), "발끝": (2,5,0,3,4,1),
+                 "빛": (4,1,2,5,0,3), "바람": (0,5,2,1,4,3),
+                 "여운": (4,3,0,5,2,1), "": (2,1,0,3,4,5)}
+        shot = shots.get(strike.mood,shots[""])[frame%6]
+        palettes = ("ice","gold","mint","pink","violet","red")
+        dark,mid,hue,glow,core = _PALETTES[strike.color or palettes[(shot+frame//6*2)%6]]
+        brush.rectangle((0,0,2*w,2*h),fill=dark)
+        a = u(.07,.31)*one((-1,1))
+        x0,y0 = u(150,330) if (frame//2)%2 else u(615,830), u(140,330)
+        if shot==0:  # 얕은 사선 틈으로 들어오는 빛
+            for k in range(9):
+                shift = u(-145,145)
+                length = u(410,1180)
+                poly([point(a,-length,shift),point(a,85,shift*.18),
+                      point(a,-length,shift+u(5,85))],mid)
+            for thickness,col in ((46,hue),(22,glow),(5,core)):
+                ray(a,-1120,485,thickness,col)
+            disk(x0,y0,13,core)
+            ray(a+math.pi/2,-94,85,3,glow)
+        elif shot==1:  # 창틀을 통과한 빛과 긴 그림자
+            for k in range(-3,5):
+                x=k*190+u(-20,20)
+                for top,bottom in ((-20,148),(167,380)):
+                    poly([(x+top*a,top),(x+155+top*a,top),(x+155+bottom*a,bottom),
+                          (x+bottom*a,bottom)],mid if k%3 else hue)
+                poly([(x+380*a,380),(x+155+380*a,380),(x+170+770*a,510),(x-12+770*a,510)],hue if k%3 else glow)
+            poly([(0,0),(w,0),(w,52),(0,349)],dark)
+        elif shot==2:  # 바닥 가까이 길게 눕는 그림자와 모래
+            y0=u(248,365)
+            poly([(0,85),(w,180),(w,h),(0,h)],mid)
+            for _ in range(110):
+                x,y=u(0,w),u(147,490)
+                size=(y/480)**2*u(4,42)
+                poly([(x-size,y),(x+size,y+size*.1),(x,y-size*.36)],one((dark,dark,hue)))
+            poly([(x0-55,y0),(x0+56,y0-21),(x0+690,h+5),(x0+170,h+5)],dark)
+            for k in range(5):
+                arc(a,45+k*26,.23,.13,2.8,u(1,4),glow if k==1 else hue)
+        elif shot==3:  # 수면 동심원에 끊긴 반사광
+            for k in range(58):
+                t=k*8.6
+                x=x0+u(-53,53)
+                dx=u(5,70)+t*.15
+                poly([(x-dx,t),(x+dx,t),(x+dx*.3,t+4)],one((mid,hue,glow)))
+            for k in range(10):
+                arc(a,29+k**2*7,.28,u(-1,1),u(3.8,6.1),u(1.5,6),one((hue,glow,mid)))
+        elif shot==4:  # 원형 역광과 전경의 빛가림
+            for radius,col in ((280,mid),(204,hue),(177,glow),(165,core)):
+                disk(x0,y0,radius,col)
+            for k in (-3,-1,1,2):
+                x=x0+k*125
+                poly([(x,-10),(x+u(30,103),-10),(x+100+a*h,h),(x+a*h,h)],dark)
+            poly([(0,410),(w,260),(w,h),(0,h)],dark)
+        else:  # 유선과 엇갈리는 잎 모양의 부유물
+            for j in range(5):
+                arc(a,420+j*50,.35,2.5,2.95,8+j*2,mid)
+            for _ in range(35):
+                x,y=u(-25,w+25),u(-12,h+12)
+                size=u(3,48)
+                poly([(x-size,y+size*.6),(x+size*.18,y-size*.31),(x+size,y-size*.45),
+                      (x+size*.14,y+size*.16)],one((mid,hue,glow)))
+        for _ in range(38):
+            disk(u(0,w),u(0,h),u(.3,1.8),one((core,glow,mid)))
+        return finish()
+
+    if strike.kind in ("연기", "눈", "잔불", "회상"):
         # 틈새의 빛, 낮게 흐르는 연무, 날리는 재. 대화만 있는 장면에 폭발을 덧씌우지 않는다.
         angle = u(-0.45, 0.45)
         for _ in range(12):
             a, b = u(-800, 1250), u(5, 185)
             offset = math.tan(angle) * h * 2
             poly([(a, 0), (a + b, 0), (a + offset + b * 0.33, h), (a + offset, h)], mid)
-        for j in range(7):
-            y, phase = 120 + 57 * j, u(0, math.tau)
+        y0 = u(90,195)
+        if frame%3==1:
+            disk(x0,y0,u(73,143),hue)
+        layers = (6,3,4)[frame%3]
+        for j in range(layers):
+            y, phase = (90,268,182)[frame%3] + 64*j, u(0, math.tau)
             edge = [
-                (x, y + 33 * math.sin(phase + x / 103) + 12 * math.cos(x / 42 + phase))
+                (x, y + (x-480)*(-.31,0,.32)[frame%3] + 33 * math.sin(phase + x / 103) + 12 * math.cos(x / 42 + phase))
                 for x in range(-10, 990, 8)
             ]
             poly(edge + [(980, h + 100), (-10, h + 100)], dark if j % 2 == 0 else mid)
@@ -360,14 +451,14 @@ def render(strike, seed):
                             ],
                             color,
                         )
-        for _ in range(178 if strike.kind != "정적" else 66):
+        for _ in range(178):
             x, y = u(0, w), u(0, h)
             col = (
                 one((mid, mid, glow, core))
                 if strike.kind != "잔불"
                 else one((hue, glow, core))
             )
-            if strike.kind in ("눈", "회상", "정적"):
+            if strike.kind in ("눈", "회상"):
                 disk(x, y, u(0.35, 3.6) if strike.kind != "회상" else u(1.5, 9), col)
             else:
                 size = u(2, 14) if strike.kind == "잔불" else u(1, 6)
@@ -376,6 +467,9 @@ def render(strike, seed):
                 )
         return finish()
 
+    if strike.frame>=0:
+        x0 = u(197,330) if frame%2 else u(620,760)
+        y0 = u(115,221) if frame%4<2 else u(258,369)
     if strike.kind in ("마찰", "질주") or (
         strike.slash and strike.kind != "번개" and rng.random() < 0.54
     ):

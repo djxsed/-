@@ -314,7 +314,7 @@ class Discovery:
             return False
         cfg = o.cfg.get("sources", {}).get(str(parent.id), {})
         from .community import KINDS
-        if cfg.get("label") in KINDS:
+        if cfg.get("label") in KINDS | {"캐릭터","집단","신청서"}:
             # 등록된 회원 자료는 민감한 정보를 걸러 낸 색인에서만 가져온다.
             return False
         if cfg.get("scope") == "admin" or parent.id in o.cfg.get("source_removed", []):
@@ -745,7 +745,7 @@ class Discovery:
         from .relevance import focus_words, category, channel_weight, match_score
         words = terms(q, known, limit=1 if kind in ("npc", "event", "review") else 4)
         focused = focus_words(q)
-        if category(q) in {"event","species"} and focused and kind!="review":
+        if category(q) in {"event","species","character","group","lore","schedule"} and focused and kind!="review":
             phrase = " ".join(focused)
             words = list(dict.fromkeys(([phrase] if len(phrase)<=32 else []) + focused + words))
         if (
@@ -786,9 +786,9 @@ class Discovery:
                     rows = []
                     version = self.rev
                     for term in words:
-                        key = (term, kind in ("qa", "ticket", "review"))
+                        key = (term, kind in ("qa", "ticket", "review"), category(q))
                         # 충분한 공개 근거는 질문방·티켓·이벤트 간에도 공유한다.
-                        alternative = self.cache.get((term, not key[1]))
+                        alternative = self.cache.get((term, not key[1],key[2]))
                         cached = self.cache.get(key)
                         if (
                             alternative
