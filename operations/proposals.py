@@ -56,12 +56,13 @@ async def validate(o, b):
 
 
 async def plan(o, idea):
+    from .history import passage
     refs = await o.kb.search(idea, "meeting", n=4)
     report = (await o.bot.events.db.automation())["report"]
     data = {
         "안건": idea,
         "회의": report.get("summary", "")[:1000],
-        "검색": [r["body"] for r in refs],
+        "검색": [passage(r,idea) for r in refs],
     }
     result = await o.router.analyze(
         "meeting",

@@ -106,6 +106,16 @@ class Daily:
         o = self.o
         if o.tickets.valid(m.channel):
             return False
+        # 인증 역할 전용 공개 활동은 총량만 더한다. 원문을 다른 채널로 옮기지 않는다.
+        parent=m.channel.parent if isinstance(m.channel,discord.Thread) else m.channel
+        src=o.cfg.get("sources",{}).get(str(getattr(parent,"id",0)),{})
+        if ((m.webhook_id or not m.author.bot) and src.get("scope")=="public"
+                and src.get("label") in {"유저소통","역극","이벤트","유저이벤트","세계관","종족","집단"}
+                and not (isinstance(m.channel,discord.Thread) and m.channel.is_private())
+                and not usable(o,m.channel) and o.kb.allowed(parent,"public")
+                and not getattr(parent,"nsfw",False) and parent.category_id!=MATURE
+                and o.cfg.get("discovery_channels",{}).get(str(parent.id))!="제외"):
+            self.counts[now().date(),m.channel.id,"인증대리발화" if m.webhook_id else "인증채팅"]+=1
         if m.webhook_id:
             if usable(o, m.channel):
                 self.counts[now().date(), m.channel.id, "대리발화"] += 1
@@ -156,11 +166,16 @@ class Daily:
         sample = o.cfg.get("daily", True) and o.cfg.get("sample", True)
         checked = 0
         reads = 0
-        for cid, n in activity.most_common():
+        ranked=activity.most_common()
+        if len(ranked)>8:
+            rest=ranked[4:]
+            offset=day.toordinal()*4 % len(rest)
+            ranked=ranked[:4]+rest[offset:]+rest[:offset]
+        for cid, n in ranked:
             ch = o.bot.get_channel(cid)
             if (
                 reads >= 8
-                or (not review and (not sample or len(samples) >= 3))
+                or (not review and (not sample or len(samples) >= 8))
                 or o.bot.traffic.paused()
             ):
                 break
@@ -176,9 +191,13 @@ class Daily:
                 o.bot.service.cfg.qa,
             ) or parent.id in o.cfg.get("source_removed", []):
                 continue
+            src=o.cfg.get("sources",{}).get(str(parent.id),{})
+            if (src.get("scope")=="admin" or src.get("label") in {"제외","회의","사례"}
+                    or o.cfg.get("discovery_channels",{}).get(str(parent.id))=="제외"):
+                continue
             mature = getattr(ch, "category_id", None) == MATURE
             if (not review or checked >= 8) and (
-                not sample or mature or len(samples) >= 3
+                not sample or mature or len(samples) >= 8
             ):
                 continue
             reads += 1
@@ -186,7 +205,7 @@ class Daily:
                 messages = [
                     msg
                     async for msg in ch.history(
-                        limit=min(60 if review else 12, max(n, 1)),
+                        limit=min(60, max(n, 1)),
                         after=start,
                         before=end,
                         oldest_first=False,
@@ -198,17 +217,28 @@ class Daily:
                 continue
             if review and checked < 8:
                 checked += await self.mod.review_day(messages[::-1])
-            if sample and not mature and len(samples) < 3:
+            if sample and not mature and len(samples) < 8:
                 text = []
                 for msg in messages:
                     if msg.author.bot and not msg.webhook_id:
                         continue
-                    val = safe(msg.content, 140)
+                    from .trends import cleaned
+                    val = cleaned(msg.content, 140)
                     if val:
                         text.append(("캐릭터 · " if msg.webhook_id else "") + val)
-                    if len(text) == 4:
-                        break
                 if text:
+                    # 한 화자의 최근 연속 발언 대신 하루 표본 전체에서 서로 다른 소재를 추린다.
+                    from .trends import tokens
+                    covered=set()
+                    sample_lines=[]
+                    while text and len(sample_lines)<4:
+                        best=max(text,key=lambda s:len(tokens(s)-covered))
+                        if not tokens(best)-covered and sample_lines:
+                            break
+                        sample_lines.append(best)
+                        covered.update(tokens(best))
+                        text.remove(best)
+                    text=sample_lines
                     samples.append({"활동": n, "표본": text[::-1]})
         history = await o.pool.fetch(
             "SELECT report FROM academy_events.auto_days WHERE guild=$1 AND day<$2 AND stage='done' ORDER BY day DESC LIMIT 5",
@@ -302,6 +332,8 @@ class Daily:
             o.gid,
         )
         totals = f"채팅 {count.get('채팅', 0)} · 대리발화 {count.get('대리발화', 0)} · 통화 입장 {count.get('통화입장', 0)}회, 참여 시간 합계 {count.get('통화초', 0) // 60}분 · 검토할 경고 {warn} · 대기 문의 {tickets}"
+        if count.get("인증채팅") or count.get("인증대리발화"):
+            totals+=f" · 인증방 채팅 {count.get('인증채팅',0)} · 대리발화 {count.get('인증대리발화',0)}"
         start = datetime.combine(day, datetime.min.time(), tzinfo=KST)
         end = start + timedelta(days=1)
         results = await o.pool.fetchrow(
@@ -424,6 +456,9 @@ class Daily:
                 if name == "저속모드" and (not v.isdecimal() or int(v) > 30):
                     auto = False
             try:
+                if auto:
+                    from .budget import reserve
+                    await reserve("actions")
                 await self.plans.create(b, f"daily:{day}:{cfg}", auto)
             except Exception as exc:
                 await o.warn(
@@ -459,7 +494,9 @@ class Daily:
             ):
                 return "이미 정리 중이에요."
         await self.maintenance(day)
-        result = await self.report(day)
+        from .budget import scope
+        with scope(o, not manual):
+            result = await self.report(day)
         self.checked = day
         return result
 

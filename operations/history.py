@@ -197,6 +197,7 @@ class History:
                     or any(d.get("thread")==tid or d.get("forum") and d["mid"]==tid for d in docs)):
                 self.cache.pop(key, None)
         if modified:
+            self.kb.reader.drop(tid)
             self.thread_versions[tid] = time.monotonic_ns()
             self.thread_versions.move_to_end(tid)
             if len(self.thread_versions)>2048:
@@ -652,6 +653,8 @@ class History:
 
 def passage(doc, question):
     """문서 각 부분의 서로 다른 근거를 골라 원래 순서대로 제공한다."""
+    if doc.get("excerpt"):
+        return doc["excerpt"]
     body = doc["body"]
     if not question:
         return body[:650]

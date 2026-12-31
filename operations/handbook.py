@@ -127,6 +127,12 @@ def card(o, page, admin):
             f"업데이트 {cfg.get('updates_mode', '수동')} · 경고 {o.center.mod.mode()}\n일일 요약 {flag('daily')} · 매일 {cfg.get('hour', 9):02d}시 (한국)",
         )
         row(
+            "자율운영",
+            f"`/자동화 자율운영` · {flag('autonomy', False)} · {channel('auto_channel')}\n"
+            f"무료 {cfg.get('auto_free',24)}회 · 유료 {cfg.get('auto_tokens',0)}토큰 · 조치 {cfg.get('auto_changes',12)}회/일\n"
+            "목표를 입력하면 실행 후 반응을 살펴요. 종료번호로 해당 목표만 멈춰요.",
+        )
+        row(
             "바로 찾기",
             "`/자동화 설정` 주요 모드 · `/자동화 대기` 미처리 목록\n`/자동화 규칙` 조치 기준 · `/자동화 트래픽` 요청 수",
         )

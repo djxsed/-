@@ -170,6 +170,7 @@ class Center(Daily):
             ("규칙", "규칙별 주의·즉시 경고·해제와 추가 판정 기준", self.rule),
             ("패널", "문의 패널과 배너 사진을 미리 보거나 게시해요", self.panel),
             ("디자인", "버튼 이름·이모지·색과 테마를 미리 보고 저장해요", self.design),
+            ("자율운영", "목표·후속 반응·일일 사용 한도와 검색량을 관리해요", self.initiative),
             ("문의", "이 봇이 만든 문의방을 요약 후 닫거나 다시 열어요", self.ticket),
             ("공지", "봇 공지·캠페인 작성 또는 기존 글 수정", self.notice),
             (
@@ -207,6 +208,62 @@ class Center(Daily):
             guild=o.bot.server,
         )(self.help)
         o.bot.add_dynamic_items(Button)
+
+    @ac.describe(채널="후속 운영 전용 일반 채팅방. 관리자·티켓 채널 제외",
+                 목표="바로 시작할 운영 목표. 이 채널에 공유해도 되는 내용만 입력하세요",
+                 무료요청="한국 날짜별 자동 기획 무료 모델 요청 횟수. 기본 24회",
+                 유료토큰="자동 기획 입력+출력 토큰 한도. 기본 0, 회의용 모델 설정 사용",
+                 일일조치="후속 조치 및 자동 기획 실행량. 기본 12회",
+                 구조변경="지정 채널 주제, 같은 카테고리 채널 생성, 활동 표식 생성·변경·본인 신청",
+                 검색페이지="한 차례의 최근 기록 검색량. 한 페이지 최대 100개, 기본 4페이지",
+                 종료번호="지정한 목표의 후속 실행만 멈춰요")
+    async def initiative(self, i:discord.Interaction, 모드:Literal["자동","끔"]|None=None,
+                         채널:discord.TextChannel|None=None, 목표:ac.Range[str,3,420]|None=None,
+                         무료요청:ac.Range[int,0,500]|None=None, 유료토큰:ac.Range[int,0,2000000]|None=None,
+                         일일조치:ac.Range[int,0,100]|None=None, 구조변경:bool|None=None,
+                         검색페이지:ac.Range[int,2,8]|None=None, 종료번호:int|None=None):
+        from . import budget, autonomy
+        o=self.o
+        await o.begin(i)
+        if not o.is_admin(i):
+            raise Notice("서버 관리자만 변경할 수 있어요.")
+        if not o.steward.ready:
+            await o.steward.install()
+            if not o.steward.ready:
+                raise Notice("자율운영 테이블을 만들지 못했어요. 운영 DB의 테이블 생성 권한을 확인해 주세요.")
+        patch={k:v for k,v in dict(autonomy=모드=="자동" if 모드 else None,
+                 auto_channel=채널.id if 채널 else None,auto_free=무료요청,auto_tokens=유료토큰,
+                 auto_changes=일일조치,auto_structure=구조변경,research_pages=검색페이지).items()
+               if v is not None}
+        target=채널 or o.guild.get_channel(o.steward.channel or 0)
+        enabled=patch.get("autonomy",o.cfg.get("autonomy",False))
+        if (채널 or 모드=="자동" or 목표) and not autonomy.allowed(o,target):
+            raise Notice("채널 보기·기록 읽기·쓰기가 가능한 활동 채널을 선택해 주세요.")
+        if 목표 and (not enabled or not autonomy.clean(목표)):
+            raise Notice("자동 모드를 켜고 링크·멘션·민감한 정보가 없는 목표를 입력해 주세요.")
+        async with o.action_lock:
+            if patch:
+                await o.configure(i.user.id,patch)
+            if 모드=="끔" or 종료번호 is not None or 채널:
+                await o.pool.execute("""UPDATE academy_events.initiatives SET state='stopped',rev=rev+1,updated=now()
+                    WHERE guild=$1 AND state IN ('waiting','working') AND ($2 OR id=$3 OR channel<>$4)""",
+                    o.gid,모드=="끔",종료번호,o.steward.channel or 0)
+        if 목표:
+            if not await o.steward.watch("직접목표",목표,origin=f"goal:{i.id}"):
+                raise Notice("목표를 등록하지 못했어요. 운영 채널과 저장 상태를 확인해 주세요.")
+        use=await budget.usage(o)
+        entries=await o.pool.fetch("""SELECT id,state,data->>'goal' AS goal,data->>'review' AS review
+            FROM academy_events.initiatives WHERE guild=$1
+            ORDER BY (state IN ('waiting','working','uncertain')) DESC,updated DESC LIMIT 8""",o.gid)
+        states={"waiting":"관찰","working":"분석","sending":"반영 중","uncertain":"전송 확인 필요",
+                "done":"마침","stopped":"중지"}
+        lines=[f"**자율운영 · {'자동' if enabled else '끔'}** · {target.mention if target else '채널 미지정'}",
+               "오늘 사용량 (한국 시간) · "+" · ".join(f"{title} {use.get(k,0)}/{budget.limit(o,k)}"
+                for k,title in (("free","무료 요청"),("tokens","유료 토큰"),("actions","조치"))),
+               f"구조 변경 {'허용' if o.cfg.get('auto_structure') else '끔'} · 최근 검색 {o.cfg.get('research_pages',4)}페이지씩 최대 2차",
+               "후속 반응은 해당 글에 답장하거나 #번호를 붙이면 정확히 연결돼요."]
+        lines.extend(f"#{r['id']} {states.get(r['state'],r['state'])} · {r['goal'][:66]} · {(r['review'] or '')[:80]}" for r in entries)
+        await answer(i,"\n".join(lines))
 
     @ac.describe(주제="바로 열 안내 페이지")
     async def help(
@@ -693,12 +750,15 @@ class Center(Daily):
                 lines.append(f"**{분야}** · {키워드.strip()}")
             rows = await o.kb.search(query, "public", local=False, n=5,
                                      audience=Audience(i.user, i.channel), explicit=True)
+            summary=rows[0].get("research","") if rows else ""
             rows = [row for row in rows if row["source"] > 0]
+            lines.append(summary or f"표시 가능한 근거 {len(rows)}건")
             if not rows:
                 lines.append("검색 결과가 없거나 지금 확인할 수 없어요.")
-            for row in rows:
+            from .history import passage
+            for row in rows[:7]:
                 if o.kb.usable(row, audience=Audience(i.user, i.channel)) and link(o.gid,row):
-                    snippet = discord.utils.escape_markdown(row["body"][:235])
+                    snippet = discord.utils.escape_markdown(passage(row,query)[:110])
                     lines.append(
                         f"**{row['label']}** {snippet}\n<{link(o.gid, row)}>"
                     )

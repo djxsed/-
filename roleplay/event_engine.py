@@ -526,7 +526,10 @@ class Engine:
                 cfg["next"] = shuffle_time(cfg)
                 # 다음 알람을 먼저 저장한다. 재시작·중복 인스턴스가 같은 자동 기획을 하지 않는다.
                 await self.db.configure(cfg, rev)
-                await self.mini(cfg, automatic=True)
+                from operations.budget import scope, reserve
+                with scope(getattr(self, "ops", None)):
+                    await reserve("actions")
+                    await self.mini(cfg, automatic=True)
         except Exception as exc:  # noqa: BLE001 - 백그라운드 작업 단위로 장애를 분리한다.
             log.warning("자동 미니 기획 실패 (%s)", type(exc).__name__)
             await self.api.warn(

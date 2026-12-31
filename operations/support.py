@@ -693,7 +693,7 @@ class Support:
                         key = (
                             version,
                             q,
-                            tuple((d["source"], d.get("mid"), d["body"]) for d in docs),
+                            tuple((d["source"], d.get("mid"), passage(d,q)) for d in docs),
                         )
                         expires, cache = (
                             (0, None) if upload else self.answers.get(key, (0, None))
@@ -709,6 +709,7 @@ class Support:
                                 "순서표로 줄거리를 짐작하지 않는다. quote에는 해당 설명 원문을 정확히 복사한다.",
                                 {
                                     "문의": q,
+                                    "항목별_근거번호": docs[0].get("outline",{}) if docs else {},
                                     "자료": [
                                         [j, passage(d,q)] for j, d in enumerate(docs, 1)
                                     ],
@@ -732,7 +733,7 @@ class Support:
                         self.answers[key] = (time.monotonic() + 180, out)
                         if len(self.answers)>96:
                             self.answers.pop(next(iter(self.answers)))
-                    return await m.reply(attach_links(text,references(o.gid,refs,q)),
+                    return await m.reply(attach_links(text,references(o.gid,refs+[d for d in docs if d not in refs],q)),
                                          mention_author=False, allowed_mentions=NO_PINGS, suppress_embeds=True)
             except (Notice, OSError, TimeoutError) as exc:
                 if mode(o.cfg,"qa")=="허가" and ("기다려" in str(exc) or "분 동안" in str(exc)):

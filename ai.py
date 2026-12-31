@@ -1065,6 +1065,8 @@ class AI:
         cache, reduced = True, False
         while True:
             wire = gpt_request(payload, cache=cache)
+            from operations.budget import paid, settle
+            reservation = await paid(wire)
             try:
                 async with self.session.post(
                     URL,
@@ -1080,6 +1082,7 @@ class AI:
                         data = {}
             except (aiohttp.ClientError, TimeoutError, OSError) as exc:
                 raise Notice("OpenAI 연결이 끊겼어요.") from exc
+            await settle(reservation, data)
             if status not in (400, 422) or not isinstance(data, dict):
                 break
             error = data.get("error")

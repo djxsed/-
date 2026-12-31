@@ -611,6 +611,8 @@ class OpenRouter(AI):
         return status, data, headers
 
     async def _send_chat(self, body, model):
+        from operations.budget import reserve
+        await reserve("free")
         async with self.session.post(
             OPENROUTER_URL,
             json=body,

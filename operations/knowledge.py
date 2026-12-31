@@ -66,11 +66,14 @@ class Knowledge:
         self.discovery = Discovery(ops)
         from .history import History
         self.history = History(self)
+        from .research import Reader
+        self.reader=Reader(self)
 
     def invalidate(self):
         self.rev += 1
         self.cache.clear()
         self.episodes.clear()
+        self.reader.drop()
         self.discovery.reset()
         self.history.reset()
         self.ops.router.school.clear()
@@ -387,6 +390,8 @@ class Knowledge:
                 return False
         if not readable(ch, audience, final=True):
             return False
+        if d.get("open_chat"):
+            return bool(self.discovery.allowed(ch) and not self.ops.cfg.get("sources",{}).get(str(ch.id)))
         if d.get("unlisted"):
             return bool(d.get("thread") and self.discovery.allowed(ch)
                         and not self.ops.cfg.get("sources", {}).get(str(ch.id)))
@@ -536,23 +541,29 @@ class Knowledge:
         best = (priority + [x[2] for x in ranked])[:n]
         if not history or not o.pool or not q.strip() or n <= 0:
             return best
+        batch=None
         if extended and ev.words and ev.category != "bot":
-            # n은 모델에 전달할 개수다. 메모리 색인의 모든 일치 문서를 먼저 비교한다.
+            # 원문과 요약의 크기를 분리한다. 메모리 색인의 모든 일치 문서를 먼저 비교한다.
             for doc in priority:
                 ev.add(doc)
             for _, _, doc in ranked:
                 ev.add(doc)
+            if n>=3 and kind!="review" and (ev.named or len(q)<=480):
+                from .research import Research
+                batch=Research(self,ev,kind,audience,deeper=deeper)
+                if await batch.run():
+                    return batch.digest(n)
             follow = bool(re.search("댓글|스레드|포스트|후속|이어",q)) or (
                 ev.named and any(d.get("forum") for _,d in ev.rows))
             if not ev.enough() or deeper or follow or ev.named:
                 try:
-                    await self.history.find(ev, kind, audience, force=deeper, follow=follow)
+                    await self.history.find(ev, kind, audience, force=deeper or bool(batch and batch.passes and not ev.facets), follow=follow)
                 except (discord.HTTPException, discord.RateLimited, OSError) as exc:
                     self.history.failed(exc)
                     logging.getLogger("academy").info("과거 자료 조회 보류 · %s", type(exc).__name__)
             best = ev.result(n)
             if ev.enough():
-                return best
+                return batch.digest(n) if batch else best
         elif priority:
             return best
         # 질문 본문·규칙·공개 문서에 이미 있는 단어는 Discord에 다시 요청하지 않는다.
@@ -578,7 +589,7 @@ class Knowledge:
             for doc in live:
                 if not any(mid in ev.excluded for _,mid in doc.get("evidence", ())):
                     ev.add(doc)
-            return ev.result(n)
+            return batch.digest(n) if batch else ev.result(n)
         if not live:
             return best
         if any(d.get("historical") or d.get("priority") for d in best):
@@ -595,6 +606,9 @@ class Knowledge:
 
         user = json.loads(data)
         if not isinstance(user, dict):
+            return payload
+        if "서버_점검" in user and kind=="public":
+            # 일일 브리핑에는 이미 여러 채널을 조사한 결과가 포함돼 있다.
             return payload
         topic = focus(user)
         docs = await self.search(topic, kind, local=False, n=3)

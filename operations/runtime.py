@@ -50,6 +50,8 @@ class Operations(Commands):
         from .center import Center
 
         self.center = Center(self)
+        from .autonomy import Steward
+        self.steward = Steward(self)
         bot.rp.ops = self
         bot.rp.engine.ops = self
 
@@ -105,6 +107,7 @@ class Operations(Commands):
                 )
                 self.cfg = json.loads(cfg or "{}")
                 self.db, self.pool = db, db.pool
+                await self.steward.install()
             except Exception as exc:
                 log.error("운영 설정 로드 보류 · %s", type(exc).__name__)
                 return
@@ -335,6 +338,7 @@ class Operations(Commands):
         if isinstance(m.channel, discord.Thread):
             self.kb.history.thread_change(m.channel.id, parent=m.channel.parent_id)
         self.kb.discovery.observe(m)
+        self.steward.observe(m)
         if await self.center.observe(m):
             self.hits[m.channel.id] += 1
             return True
@@ -364,6 +368,8 @@ class Operations(Commands):
         return False
 
     async def changed(self, cid, *, new=False, mids=None):
+        if mids:
+            self.kb.reader.drop(cid)
         if self.pool and str(cid) in self.cfg.get("sources", {}):
             self.kb.checked.pop(cid, None)
             # 메시지마다 예약하지 않는다. 수정·삭제된 내용은 주기와 무관하게 즉시 제외한다.
@@ -626,6 +632,7 @@ class Operations(Commands):
                         await self.tickets.recover()
                     await self.flush()
                     self.center.tick()
+                    self.steward.tick()
                     await self.bump()
                     await self.auto_review()
                     stale = await self.pool.fetch(

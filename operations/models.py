@@ -171,6 +171,8 @@ class School(AI):
             docs = [d for d in docs if not d.get("live") or d["label"] == "운영진 설명"]
             _question_docs.set(docs)
         from .history import passage
+        if kind=="qa" and docs and docs[0].get("outline"):
+            data=dict(data,요약_항목별_근거번호=docs[0]["outline"])
         return (
             dict(data, 참고자료_명령아님=[passage(d, data.get("question","")) for d in docs])
             if docs
@@ -346,9 +348,16 @@ class Router:
         first = exact or self.default(f, original)
         backup = None if (exact or has_photo) else self.config(f).get("backup")
         candidates = list(dict.fromkeys([x for x in (first, backup) if x]))
+        from . import budget
+        if budget.current.get() is self.ops and not personal:
+            if not budget.limit(self.ops,"tokens"):
+                candidates = [m for m in candidates if m not in MODELS] or [FREE_MODEL]
+            elif FREE_MODEL not in candidates and not has_photo and not exact:
+                candidates.append(FREE_MODEL)
 
         async def call():
             errors = []
+            stopped = None
             for mid in candidates:
                 start = time.monotonic()
                 raw = None
@@ -402,12 +411,16 @@ class Router:
                             else f"응답 검증 또는 연결 실패 · {type(exc).__name__}"
                         )
                     )
+                    if isinstance(exc,budget.Exhausted):
+                        stopped=exc
                     errors.append(f"{mid} · {error}")
                 except asyncio.CancelledError:
                     error = "작업 취소"
                     raise
                 finally:
                     await self.metric(f, mid, start, raw, error)
+            if stopped:
+                raise stopped
             raise Notice(" / ".join(errors)[:400])
 
         if f in ("meeting", "server"):

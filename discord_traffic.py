@@ -276,7 +276,7 @@ class DiscordTraffic:
         if not patched:
             log.warning("자료 등록 패치 누락 · operations/commands.py 경로를 확인하세요.")
         else:
-            log.info("자료등록 R22 로드 · /운영 자료 검색어 · /자료등록 채널id")
+            log.info("자료등록 R23 로드 · /운영 자료 검색어 · /자료등록 채널id")
         signature = digest(str(bot.application_id), json.dumps(payload, sort_keys=True))
         db = self.db
         previous = None
@@ -300,7 +300,7 @@ class DiscordTraffic:
             live = await tree.fetch_commands(guild=guild)
             remote = [c.to_dict() for c in live]
             if _source_schema(remote) and _notice_schema(remote):
-                log.info("자료등록 R22 서버 확인 완료 · 재등록 생략")
+                log.info("자료등록 R23 서버 확인 완료 · 재등록 생략")
                 return
             log.warning("자료 등록 명령 누락 또는 이전 채널 형식 감지 · 서버 명령 갱신")
         result = await tree.sync(guild=guild)
@@ -309,7 +309,7 @@ class DiscordTraffic:
             if not _source_schema(saved) or not _notice_schema(saved):
                 log.error("자료 등록 또는 역할멘션 형식 불일치 · 캐시 저장 생략")
                 return
-            log.info("자료등록 R22 서버 확인 완료 · 인증 역할 채널 지원")
+            log.info("자료등록 R23 서버 확인 완료 · 인증 역할 채널 지원")
         log.info("Discord 명령어 등록 완료")
         if db:
             try:

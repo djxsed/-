@@ -340,6 +340,7 @@ async def change(o, j, actor, state, op, detail=None):
 
 
 async def generate(o, idea, b, *, background=""):
+    from .history import passage
     refs = await o.kb.search(idea, "meeting", n=4)
     report = (await o.bot.events.db.automation())["report"]
     info = await o.router.analyze(
@@ -351,7 +352,7 @@ async def generate(o, idea, b, *, background=""):
             "작업": b["action"],
             "값": b.get("value"),
             "회의": report.get("summary", "")[:800],
-            "검색": [r["body"] for r in refs],
+            "검색": [passage(r,idea) for r in refs],
         },
         obj(cause=STR, solution=STR, proposal=STR, text=STR),
     )
@@ -682,6 +683,10 @@ async def execute(o, j, user, op):
                 exc, (discord.Forbidden, discord.NotFound, Notice)
             )
             b["result"] = "변경 적용 완료 · 공지/답변 전송 확인 필요. " + b["result"]
+    if state=="done" and j["kind"]=="meeting" and not b.get("uncertain_send"):
+        mid=b.get("update_id") or 0
+        await o.steward.watch("업데이트",b.get("text") if mid else "적용한 운영 변경을 확인하고 보완해요.",
+                              b.get("dest") if mid else 0,mid,origin=f"post:{mid}" if mid else f"job:{j['id']}",delay=5)
     return await change(
         o,
         claim,

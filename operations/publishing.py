@@ -167,6 +167,8 @@ async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, e
     await o.audit(
         actor, kind + (" 수정" if edit else " 게시"), {"채널": ch.id, "게시": msg.id, **({"멘션역할": mention_role_id} if mention_role_id and not edit else {})}
     )
+    if not edit and getattr(o,"steward",None) and kind in POSTS:
+        await o.steward.watch(kind,text,ch.id,msg.id,delay=2)
     return msg
 
 
@@ -391,6 +393,9 @@ class Plans:
                 "이후": b.get("value"),
             },
         )
+        if state=="done" and a in {"FAQ","채널주제","저속모드","자동미니","패널수정","프롬프트"}:
+            await o.steward.watch(a,"적용한 "+a+" 변경의 효과와 보완할 점을 확인해요.",
+                                  origin=f"plan:{r['id']}",delay=15)
         await self.display(done)
 
     async def execute(self, b, actor, pid):
