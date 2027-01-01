@@ -269,7 +269,7 @@ class Discovery:
         g = self.o.guild
         return g.get_channel(cid) or getattr(g, "get_thread", lambda _: None)(cid)
 
-    def allowed(self, ch, *, base=False):
+    def allowed(self, ch, *, base=False, member=False):
         o = self.o
         if (
             not isinstance(
@@ -330,7 +330,7 @@ class Discovery:
             )
         ):
             return False
-        if not public(parent):
+        if not member and not public(parent):
             return False
         p = parent.permissions_for(o.guild.me)
         return bool(p.view_channel and p.read_message_history)

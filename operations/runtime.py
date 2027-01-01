@@ -108,6 +108,7 @@ class Operations(Commands):
                 self.cfg = json.loads(cfg or "{}")
                 self.db, self.pool = db, db.pool
                 await self.steward.install()
+                await self.kb.archive.install()
             except Exception as exc:
                 log.error("운영 설정 로드 보류 · %s", type(exc).__name__)
                 return
@@ -633,6 +634,7 @@ class Operations(Commands):
                     await self.flush()
                     self.center.tick()
                     self.steward.tick()
+                    self.kb.archive.tick()
                     await self.bump()
                     await self.auto_review()
                     stale = await self.pool.fetch(

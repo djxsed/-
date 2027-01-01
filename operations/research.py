@@ -381,6 +381,8 @@ class Research:
 
     def log(self,rows,result):
         info=f"최근 원문 {len(self.read)}건 · 관련 자료 {len(rows)}건 · 요약 근거 {len(result)}건 · {self.passes}차 탐색"
+        if getattr(self.ev,"archive_match",False) or getattr(self.ev,"archive_pages",0):
+            info=f"보관 목록 {getattr(self.ev,'archive_count',0)}건 · 원문 확인 {len(self.ev.thread_hits)}개 포스트 · 관련 자료 {len(rows)}건 · 요약 근거 {len(result)}건" if not self.passes else info+f" · 보관 목록 {getattr(self.ev,'archive_count',0)}건"
         if self.partial or self.ev.partial:
             info+=" · 추가 탐색 여지 있음"
         self.kb.reader.stats=info

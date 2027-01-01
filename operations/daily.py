@@ -29,7 +29,7 @@ def usable(o, ch):
         ch = ch.parent
     return bool(
         ch
-        and ch.id not in (o.staff, o.cfg.get("logs"))
+        and ch.id not in (o.staff, o.cfg.get("logs"),1382567987080331314)
         and getattr(ch, "category_id", None)
         not in (
             MANAGEMENT_CATEGORY,
@@ -37,6 +37,10 @@ def usable(o, ch):
             1366194804802715728,
             o.cfg.get("category") or -1,
         )
+        and o.cfg.get("sources",{}).get(str(ch.id),{}).get("scope")!="admin"
+        and o.cfg.get("sources",{}).get(str(ch.id),{}).get("label") not in {"제외","회의","사례"}
+        and ch.id not in o.cfg.get("source_removed",[])
+        and o.cfg.get("discovery_channels",{}).get(str(ch.id))!="제외"
         and public(ch)
     )
 
@@ -49,6 +53,17 @@ def safe(text, size=650):
     ):
         return ""
     return sanitized(text, size).strip()
+
+
+# 원문을 저장하지 않고 모든 참여 영역에서 주제 분포를 누적한다.
+TOPICS={
+    "참여·모집":re.compile("모집|참가|참여|중참|구인|난입"),
+    "설정·심사":re.compile("신청서|캐신|설정|능력|스탯|검사|심사"),
+    "이벤트·진행":re.compile("이벤트|시즌|지문|스토리|캠페인|회차"),
+    "이용 불편":re.compile("오류|버그|불편|안 돼|안돼|실패|못 찾"),
+    "이용 질문":re.compile("어떻게|뭔가요|알려주|물어보|질문|알려줘"),
+    "협업·교류":re.compile("같이|함께|관계|친구|합동|콜라보"),
+}
 
 
 class Daily:
@@ -109,8 +124,14 @@ class Daily:
         # 인증 역할 전용 공개 활동은 총량만 더한다. 원문을 다른 채널로 옮기지 않는다.
         parent=m.channel.parent if isinstance(m.channel,discord.Thread) else m.channel
         src=o.cfg.get("sources",{}).get(str(getattr(parent,"id",0)),{})
-        if ((m.webhook_id or not m.author.bot) and src.get("scope")=="public"
-                and src.get("label") in {"유저소통","역극","이벤트","유저이벤트","세계관","종족","집단"}
+        from .outreach import member_space
+        member=member_space(o,parent)
+        if (member and not m.author.bot and not m.webhook_id and m.content
+                and not (isinstance(m.channel,discord.Thread) and m.channel.is_private())):
+            for label,rx in TOPICS.items():
+                if rx.search(m.content):
+                    self.counts[now().date(),m.channel.id,"주제·"+label]+=1
+        if ((m.webhook_id or not m.author.bot) and member
                 and not (isinstance(m.channel,discord.Thread) and m.channel.is_private())
                 and not usable(o,m.channel) and o.kb.allowed(parent,"public")
                 and not getattr(parent,"nsfw",False) and parent.category_id!=MATURE
@@ -140,6 +161,10 @@ class Daily:
                 1359473034418847744,
             ):
                 self.mod.candidate(m)
+        elif (member and o.cfg.get("autonomy") and o.cfg.get("auto_scope","서버")=="서버"
+                and not qa and parent.id not in (o.bot.service.cfg.forum,1358058080926957618,1359473034418847744)
+                and not (isinstance(m.channel,discord.Thread) and m.channel.is_private())):
+            self.mod.candidate(m)
         if qa:
             if not await self.mod.prank(m, False):
                 self.support.enqueue(m)
@@ -155,7 +180,14 @@ class Daily:
         )
         totals = Counter()
         activity = Counter()
+        topics=Counter()
+        member_channels=set()
         for r in rows:
+            if r["kind"].startswith("주제·"):
+                topics[r["kind"][3:]]+=r["n"]
+                continue
+            if r["kind"] in {"인증채팅","인증대리발화","채팅","대리발화"}:
+                member_channels.add(r["channel"])
             totals[r["kind"]] += r["n"]
             if r["kind"] in ("채팅", "대리발화"):
                 activity[r["channel"]] += r["n"]
@@ -247,7 +279,8 @@ class Daily:
         )
         return dict(
             건수=dict(totals),
-            활동채널=len(activity),
+            활동채널=len(member_channels),
+            전체주제별_언급수=dict(topics),
             최근표본=samples,
             이전=[r["report"][: max(60, 300 - 60 * i)] for i, r in enumerate(history)],
         )
@@ -428,9 +461,17 @@ class Daily:
             auto = mode == "자동"
             b = dict(action=name, value=v, reason=safe(out["reason"], 210))
             if cfg != "updates":
-                if not o.cfg.get(cfg):
+                from .outreach import choose,copy_for
+                target=o.cfg.get(cfg)
+                if cfg=="campaign" and o.cfg.get("autonomy") and o.cfg.get("auto_scope","서버")=="서버":
+                    room=choose(o,v,text_only=True)
+                    target=room.id if room else None
+                if not target:
                     continue
-                b["target"] = o.cfg[cfg]
+                b["target"]=target
+                b["value"]=await copy_for(o,name,v,[b["reason"]])
+                if not b["value"]:
+                    continue
                 if o.cfg.get("media") == "허가" and not o.cfg.get("photo"):
                     auto = False
             elif name == "FAQ":
@@ -450,9 +491,16 @@ class Daily:
                 ):
                     continue
             elif name in ("채널주제", "저속모드"):
-                if not o.cfg.get("campaign"):
+                if o.cfg.get("autonomy"):
+                    from .outreach import choose
+                    room=choose(o,b["reason"]+" "+v,text_only=True)
+                    if not room or not o.cfg.get("auto_structure"):
+                        continue
+                    b["target"]=room.id
+                elif o.cfg.get("campaign"):
+                    b["target"]=o.cfg["campaign"]
+                else:
                     continue
-                b["target"] = o.cfg["campaign"]
                 if name == "저속모드" and (not v.isdecimal() or int(v) > 30):
                     auto = False
             try:

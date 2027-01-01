@@ -128,7 +128,7 @@ def card(o, page, admin):
         )
         row(
             "자율운영",
-            f"`/자동화 자율운영` · {flag('autonomy', False)} · {channel('auto_channel')}\n"
+            f"`/자동화 자율운영` · {flag('autonomy', False)} · {cfg.get('auto_scope','서버')} 범위 · {channel('auto_channel')}\n"
             f"무료 {cfg.get('auto_free',24)}회 · 유료 {cfg.get('auto_tokens',0)}토큰 · 조치 {cfg.get('auto_changes',12)}회/일\n"
             "목표를 입력하면 실행 후 반응을 살펴요. 종료번호로 해당 목표만 멈춰요.",
         )

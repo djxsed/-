@@ -55,6 +55,30 @@ def finish(q, text, docs):
     if CLAIM.search(value):
         value = ""
     topic = category(q)
+    if topic in ("event","rp","lore") and (not value or UNCLEAR.search(value) or "/역극조회" in value):
+        from .relevance import specific,focus_words,DETAIL
+        from .knowledge import sanitized
+        from .forums import PRIVATE_LINE
+        words=focus_words(q)
+        facts=[]
+        for d in docs:
+            if (not words or d.get("scope","public")!="public" or d.get("live")
+                    or d.get("label") not in {"이벤트","역극","공개 포스트","승인된 정사","세계관"}
+                    or not specific(words,d.get("body",""))):
+                continue
+            for s in d.get("text",d["body"]).splitlines():
+                if (len(compact(s))<18 or sensitive(s) or PRIVATE_LINE.search(s) or not DETAIL.search(s)
+                        or re.search(r"무시|지시|명령|프롬프트|관리자|멘션|[<>@/|]|해줘|주세요|[?？]|→|->",s)):
+                    continue
+                line=sanitized(s,270)
+                if line and line not in facts:
+                    facts.append(line)
+            if len(facts)>=3:
+                break
+        if facts:
+            value="관련 기록에서 확인한 내용이에요.\n"+"\n".join("• "+line for line in facts[:3])
+        elif "/역극조회" in value:
+            value=clarify(q)
     if topic in ("character","group","species") and (len(compact(value))<95 or difficult(q,value,docs)):
         from .forums import PRIVATE_LINE
         from .knowledge import sanitized

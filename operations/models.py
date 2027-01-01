@@ -135,6 +135,7 @@ class School(AI):
                 raise Notice(
                     "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
                 )
+            value=finish(question,value,docs)
             audience = current.get()
             if audience is not None:
                 from .answer_sources import references, descriptors
@@ -142,7 +143,7 @@ class School(AI):
                 audience.links = references(self.router.ops.gid, docs, question)
                 audience.evidence = descriptors(docs)
             # URL은 모델이 작성한 본문을 정리한 뒤 별도로 렌더링한다.
-            return finish(question,value,docs)
+            return value
         finally:
             _question_docs.reset(token)
 

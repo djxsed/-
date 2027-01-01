@@ -68,6 +68,8 @@ class Knowledge:
         self.history = History(self)
         from .research import Reader
         self.reader=Reader(self)
+        from .archive import Archive
+        self.archive=Archive(self)
 
     def invalidate(self):
         self.rev += 1
@@ -103,6 +105,7 @@ class Knowledge:
 
     async def channel_deleted(self, cid):
         """게이트웨이의 채널 삭제 이벤트. 포스트 하나의 삭제와 구별한다."""
+        await self.archive.forget(cid)
         if str(cid) not in self.ops.cfg.get("sources", {}):
             self.discovery.reset()
             return
@@ -397,7 +400,8 @@ class Knowledge:
         if d.get("open_chat"):
             return bool(self.discovery.allowed(ch) and not self.ops.cfg.get("sources",{}).get(str(ch.id)))
         if d.get("unlisted"):
-            return bool(d.get("thread") and self.discovery.allowed(ch)
+            from .archive import unlisted
+            return bool(d.get("thread") and unlisted(self,ch)
                         and not self.ops.cfg.get("sources", {}).get(str(ch.id)))
         if d.get("label") in community.KINDS:
             cfg = self.ops.cfg.get("sources", {}).get(str(d["source"]), {})
@@ -552,10 +556,11 @@ class Knowledge:
                 ev.add(doc)
             for _, _, doc in ranked:
                 ev.add(doc)
+            await self.archive.find(ev,kind,audience)
             if n>=3 and kind!="review" and (ev.named or len(q)<=480):
                 from .research import Research
                 batch=Research(self,ev,kind,audience,deeper=deeper)
-                if await batch.run():
+                if (ev.thread_hits and ev.enough() and not deeper) or await batch.run():
                     return batch.digest(n)
             follow = bool(re.search("댓글|스레드|포스트|후속|이어",q)) or (
                 ev.named and any(d.get("forum") for _,d in ev.rows))

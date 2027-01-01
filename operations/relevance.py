@@ -81,7 +81,7 @@ def focus_words(q):
     if quoted:
         return quoted
     cleaned = [w for w in raw if w not in NOISE and not re.fullmatch(
-        r"관련된|관련한|줄거리|스토리|시놉시스|설명글|배경|내용물|이야기|자세한|대해서|관한|관해|간단히|자세히|정리|요약|내용|소개|개요|정보|바탕|중심|추천|다루|어떤지|안건|무얼|뭐임|알려줘요|설명좀|찾아줘|대해선", w)]
+        r"진행한|진행된|개최한|개최된|공식|작년|지난해|예전에|열렸던|관련된|관련한|줄거리|스토리|시놉시스|설명글|배경|내용물|이야기|자세한|대해서|관한|관해|간단히|자세히|정리|요약|내용|소개|개요|정보|바탕|중심|추천|다루|어떤지|안건|무얼|뭐임|알려줘요|설명좀|찾아줘|대해선", w)]
     topic = category(q)
     if topic in PROFILE or (topic=="schedule" and EVENT.search(q)):
         cleaned = [w for w in cleaned if not re.fullmatch(
@@ -94,7 +94,7 @@ def focus_words(q):
                 cleaned=[direct[1]]
         # 분류어와 시리즈 공통 접두사 대신 실제 제목을 우선한다.
         cleaned = [w for w in cleaned if not re.fullmatch(
-            r"(?:이벤트|종족|캠페인|행사)(?:인가|인지|에요|예요|일까|이었|인가요|였.*|이었.*|라는|라던데|로|란)?|(?:어땠|알려|관해|소개해|궁금|되었|설명해|말해).*", w)]
+            r"(?:이벤트|종족|캠페인|행사)(?:야|이야|니|인가|인지|에요|예요|일까|이었|인가요|였.*|이었.*|라는|라던데|로|란)?|(?:어땠|알려|관해|소개해|궁금|되었|설명해|말해).*", w)]
         suffix = re.split(r"[:：]", norm(q))[-1]
         if suffix != norm(q):
             sub = [w for w in cleaned if w in suffix]

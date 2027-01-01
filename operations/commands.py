@@ -45,6 +45,7 @@ SourceKind = Literal[
 ]
 ID = ac.Range[int, 1, 9007199254740991]
 Action = Literal[
+    "실행계획",
     "공지",
     "개발",
     "역할지급",
@@ -611,7 +612,7 @@ class Commands:
         제안번호="가장 최근 /서버정보 제안의 번호",
         변경값="주제·규정·FAQ 본문, 저속모드 초, 자동미니 켜기/끄기",
         티켓="신청자에게 역할 지급 등 실제 처리가 필요한 티켓",
-        대상채널="주제·저속 모드를 바꿀 채널",
+        대상채널="실행계획의 대상 방 또는 주제·저속 모드를 바꿀 채널",
         공지채널="제안·업데이트 게시처. 생략하면 통합 설정 사용",
     )
     async def propose(
@@ -635,7 +636,8 @@ class Commands:
         if 티켓 and focus:
             raise Notice("배경설명은 회의 제안에만 사용할 수 있어요.")
         if 제안번호:
-            ideas = (await self.bot.events.db.automation())["report"].get("ideas", [])
+            proposal_report=(await self.bot.events.db.automation())["report"]
+            ideas = proposal_report.get("ideas", [])
             if len(ideas) < 제안번호:
                 raise Notice("최근 제안 번호가 없어요.")
             안건 = ideas[제안번호 - 1]
@@ -643,6 +645,21 @@ class Commands:
             raise Notice("안건이나 기존 제안 번호가 필요해요.")
         if 티켓 and (not self.tickets.valid(티켓) or 작업 not in actions.REVERSIBLE):
             raise Notice("유효한 티켓과 변경 작업을 골라 주세요.")
+        if 작업=="실행계획":
+            if not self.cfg.get("autonomy") or not self.steward.ready:
+                raise Notice("먼저 /자동화 자율운영에서 자동을 켜 주세요.")
+            from .blueprint import make
+            from . import budget
+            origin=f"manual:{i.id}"
+            if 제안번호 and (batch:=proposal_report.get("button_batch")):
+                origin=f"idea:{batch}:{제안번호}"
+                if await self.pool.fetchval("SELECT 1 FROM academy_events.initiatives WHERE guild=$1 AND origin=$2",self.gid,origin):
+                    raise Notice("이미 등록한 작업이에요. /자동화 자율운영에서 진행 상태를 확인해 주세요.")
+            with budget.scope(self):
+                b=await make(self,안건,target=대상채널,context=focus)
+            jid=await actions.create(self,"meeting",i.user.id,b,origin)
+            await reply(i,f"관리실 검토 #{jid}에서 단계를 확인하고 계획 실행을 눌러 주세요." if jid else "이미 검토판에 등록된 제안이에요.")
+            return
         if 작업 in ("역할지급", "역할회수") and not (대상자 and 역할):
             raise Notice("대상자와 허용 역할을 선택하세요.")
         if 작업 in ("채널주제", "저속모드") and not 대상채널:

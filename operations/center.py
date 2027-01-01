@@ -209,7 +209,7 @@ class Center(Daily):
         )(self.help)
         o.bot.add_dynamic_items(Button)
 
-    @ac.describe(채널="후속 운영 전용 일반 채팅방. 관리자·티켓 채널 제외",
+    @ac.describe(채널="선호 활동방 또는 지정 모드의 전용 채널", 범위="서버 전체에서 적절한 방을 선택하거나 지정한 방만 운영해요",
                  목표="바로 시작할 운영 목표. 이 채널에 공유해도 되는 내용만 입력하세요",
                  무료요청="한국 날짜별 자동 기획 무료 모델 요청 횟수. 기본 24회",
                  유료토큰="자동 기획 입력+출력 토큰 한도. 기본 0, 회의용 모델 설정 사용",
@@ -221,7 +221,7 @@ class Center(Daily):
                          채널:discord.TextChannel|None=None, 목표:ac.Range[str,3,420]|None=None,
                          무료요청:ac.Range[int,0,500]|None=None, 유료토큰:ac.Range[int,0,2000000]|None=None,
                          일일조치:ac.Range[int,0,100]|None=None, 구조변경:bool|None=None,
-                         검색페이지:ac.Range[int,2,8]|None=None, 종료번호:int|None=None):
+                         검색페이지:ac.Range[int,2,8]|None=None, 종료번호:int|None=None, 범위:Literal["서버","지정"]|None=None):
         from . import budget, autonomy
         o=self.o
         await o.begin(i)
@@ -232,37 +232,39 @@ class Center(Daily):
             if not o.steward.ready:
                 raise Notice("자율운영 테이블을 만들지 못했어요. 운영 DB의 테이블 생성 권한을 확인해 주세요.")
         patch={k:v for k,v in dict(autonomy=모드=="자동" if 모드 else None,
-                 auto_channel=채널.id if 채널 else None,auto_free=무료요청,auto_tokens=유료토큰,
+                 auto_scope=범위, auto_channel=채널.id if 채널 else None,auto_free=무료요청,auto_tokens=유료토큰,
                  auto_changes=일일조치,auto_structure=구조변경,research_pages=검색페이지).items()
                if v is not None}
         target=채널 or o.guild.get_channel(o.steward.channel or 0)
         enabled=patch.get("autonomy",o.cfg.get("autonomy",False))
-        if (채널 or 모드=="자동" or 목표) and not autonomy.allowed(o,target):
+        scope=범위 or o.cfg.get("auto_scope","서버")
+        if (채널 or (scope=="지정" and (enabled or 범위))) and not autonomy.allowed(o,target):
             raise Notice("채널 보기·기록 읽기·쓰기가 가능한 활동 채널을 선택해 주세요.")
         if 목표 and (not enabled or not autonomy.clean(목표)):
             raise Notice("자동 모드를 켜고 링크·멘션·민감한 정보가 없는 목표를 입력해 주세요.")
         async with o.action_lock:
             if patch:
                 await o.configure(i.user.id,patch)
-            if 모드=="끔" or 종료번호 is not None or 채널:
+            restrict=scope=="지정" and bool(채널 or 범위)
+            if 모드=="끔" or 종료번호 is not None or restrict:
                 await o.pool.execute("""UPDATE academy_events.initiatives SET state='stopped',rev=rev+1,updated=now()
-                    WHERE guild=$1 AND state IN ('waiting','working') AND ($2 OR id=$3 OR channel<>$4)""",
-                    o.gid,모드=="끔",종료번호,o.steward.channel or 0)
+                    WHERE guild=$1 AND state IN ('waiting','working') AND ($2 OR id=$3 OR ($4::bigint IS NOT NULL AND channel<>$4))""",
+                    o.gid,모드=="끔",종료번호,o.steward.channel if restrict else None)
         if 목표:
-            if not await o.steward.watch("직접목표",목표,origin=f"goal:{i.id}"):
+            if not await o.steward.watch("직접목표",목표,채널.id if 채널 else 0,origin=f"goal:{i.id}"):
                 raise Notice("목표를 등록하지 못했어요. 운영 채널과 저장 상태를 확인해 주세요.")
         use=await budget.usage(o)
-        entries=await o.pool.fetch("""SELECT id,state,data->>'goal' AS goal,data->>'review' AS review
+        entries=await o.pool.fetch("""SELECT id,state,channel,data->>'op' AS op,data->>'goal' AS goal,data->>'review' AS review
             FROM academy_events.initiatives WHERE guild=$1
             ORDER BY (state IN ('waiting','working','uncertain')) DESC,updated DESC LIMIT 8""",o.gid)
         states={"waiting":"관찰","working":"분석","sending":"반영 중","uncertain":"전송 확인 필요",
                 "done":"마침","stopped":"중지"}
-        lines=[f"**자율운영 · {'자동' if enabled else '끔'}** · {target.mention if target else '채널 미지정'}",
+        lines=[f"**자율운영 · {'자동' if enabled else '끔'}** · {scope} 범위 · {target.mention if target else '자동 선택'}",
                "오늘 사용량 (한국 시간) · "+" · ".join(f"{title} {use.get(k,0)}/{budget.limit(o,k)}"
                 for k,title in (("free","무료 요청"),("tokens","유료 토큰"),("actions","조치"))),
                f"구조 변경 {'허용' if o.cfg.get('auto_structure') else '끔'} · 최근 검색 {o.cfg.get('research_pages',4)}페이지씩 최대 2차",
                "후속 반응은 해당 글에 답장하거나 #번호를 붙이면 정확히 연결돼요."]
-        lines.extend(f"#{r['id']} {states.get(r['state'],r['state'])} · {r['goal'][:66]} · {(r['review'] or '')[:80]}" for r in entries)
+        lines.extend(f"#{r['id']} {states.get(r['state'],r['state'])} · <#{r['channel']}> {r['op'] or ''} · {r['goal'][:54]} · {(r['review'] or '')[:62]}" for r in entries)
         await answer(i,"\n".join(lines))
 
     @ac.describe(주제="바로 열 안내 페이지")
@@ -656,7 +658,7 @@ class Center(Daily):
             incident=사건문의,
         )
         for k in ("announce", "campaign"):
-            if p[k + "_mode"] in ("자동", "허가") and not (p[k] or o.cfg.get(k)):
+            if p[k + "_mode"] in ("자동", "허가") and not (p[k] or o.cfg.get(k)) and not (k=="campaign" and o.cfg.get("autonomy") and o.cfg.get("auto_scope","서버")=="서버"):
                 raise Notice("공지를 올리거나 캠페인을 진행할 채널도 지정해 주세요.")
         changes = {k: v for k, v in p.items() if v is not None and v != o.cfg.get(k)}
         await o.configure(i.user.id, changes)
@@ -736,6 +738,9 @@ class Center(Daily):
             f"**서버 용어 검색** · {o.cfg.get('discovery_mode', '공개')} · 보조 검색 깊이 {o.cfg.get('discovery_depth', 3)}",
             f"재시작 후 조회 {d.counts['조회']}회 · 재사용 {d.counts['재사용']}회 · 발견 {d.counts['발견']}건",
         ]
+        if o.kb.archive.ready:
+            n=await o.pool.fetchval("SELECT count(*) FROM academy_events.archive_titles WHERE guild=$1",o.gid)
+            lines.append(f"보관 글 제목 {n}건 · 원문과 댓글은 검색 시 권한을 다시 확인해요.")
         if 키워드:
             if (
                 not re.fullmatch(r"[가-힣A-Za-z0-9 _-]{2,32}", 키워드)

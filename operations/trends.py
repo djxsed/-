@@ -14,7 +14,7 @@ REVIEW = """
 무엇이 막혔는지 짚고 진입 방법이나 진행 규칙을 실제로 바꾼다. 반응이 없으면 성공이라고 단정하지 않는다.
 같은 사건이 최근 회의에 남아 있어도 이름만 바꿔 재사용하지 않는다. 별도 지정 주제가 없으면
 서로 다른 분야에서 지금 시도할 행동과 다음에 무엇으로 효과를 확인할지 함께 제안한다.
-수치, 관리실 내용, 이용자 발언을 게시물에 옮기지 않는다. 회의 요약은 실제 회의 글로만 작성한다.
+관리실 내용, 이용자 발언을 게시물에 옮기지 않는다. 서버 활동과 일일 분석, 조치 결과를 요약하고 회의는 결정 근거가 있을 때만 별도로 적는다.
 """
 
 
@@ -97,6 +97,25 @@ async def signals(o, internal=False, audience=None):
     result={"조사일":str(day),"다른_관점":ANGLES[day.toordinal()%len(ANGLES)],
             "날짜_종류_활동수_방수":[[str(r["day"]),r["kind"],int(r["total"]),r["rooms"]] for r in activity],
             "다른_분야_공개근거":excerpts,"최근조치_상태_답글수":history[:6]}
+    if internal and activity:
+        areas=Counter()
+        by_room=await o.pool.fetch("""SELECT channel,sum(n) AS n FROM academy_events.daily_counts
+            WHERE guild=$1 AND day BETWEEN $2 AND $3 AND kind IN ('채팅','대리발화','인증채팅','인증대리발화')
+            GROUP BY channel""",o.gid,day-timedelta(days=3),day)
+        for row in by_room:
+            ch=o.guild.get_channel_or_thread(row["channel"])
+            source=getattr(ch,"parent_id",None) or row["channel"]
+            lab=o.cfg.get("sources",{}).get(str(source),{}).get("label","")
+            if lab in {"제외","회의","사례"}:
+                continue
+            area=lab if lab in allowed|{"유저소통","집단","캐릭터","기타","유저사례"} else ("포스트" if getattr(ch,"parent_id",None) else "일반 대화")
+            areas[area]+=int(row["n"])
+        result["분야별_최근활동"]=areas.most_common()
+        topics=await o.pool.fetch("""SELECT substring(kind FROM 4) AS label,sum(n) AS n
+             FROM academy_events.daily_counts WHERE guild=$1 AND day BETWEEN $2 AND $3
+             AND kind LIKE '주제·%' GROUP BY kind ORDER BY n DESC""",o.gid,day-timedelta(days=3),day)
+        from .daily import TOPICS
+        result["서버전체_주제별_언급"]=[[r["label"],int(r["n"])] for r in topics if r["label"] in TOPICS]
     if days:
         # 공개용 모델에는 개인·징계 내용이 들어갈 수 있는 보고서 원문을 넘기지 않는다.
         topics=("신규","참여","질문","역극","정체","설정","모집","집단","캐릭터","이벤트","안내","개선","소통")
@@ -105,3 +124,24 @@ async def signals(o, internal=False, audience=None):
         result["일일분석"]=[cleaned(r["report"].split("\n")[-1],260) for r in days]
         result["되풀이_금지"]=[p[:100] for p in past[:8]]
     return result,past
+
+
+def digest_lines(stats):
+    """모델이 회의 안건만 반환하더라도 확인된 서버 집계는 직접 채운다."""
+    totals=stats.get("날짜_종류_활동수_방수",[])
+    lines=[]
+    for day in list(dict.fromkeys(row[0] for row in totals))[:3]:
+        fields=[f"{kind} {count:,}건({rooms}곳)" for stamp,kind,count,rooms in totals if stamp==day]
+        lines.append(f"• {day}  "+" · ".join(fields))
+    areas=stats.get("분야별_최근활동",[])
+    if areas:
+        lines.append("• 최근 4일 분야별 메시지  "+" · ".join(f"{k} {n:,}건" for k,n in areas[:8]))
+    if stats.get("서버전체_주제별_언급"):
+        lines.append("• 대화 주제  "+" · ".join(f"{k} {n:,}건" for k,n in stats["서버전체_주제별_언급"]))
+    topics=list(dict.fromkeys(t for _,group in stats.get("일일보고_관심사",[]) for t in group))
+    if topics:
+        lines.append("• 일일 보고에서 다룬 주제  "+" · ".join(topics[:8]))
+    if stats.get("최근조치_상태_답글수"):
+        rows=stats["최근조치_상태_답글수"]
+        lines.append(f"• 최근 운영 작업 {len(rows)}건 중 완료 {sum(r[1]=='done' for r in rows)}건")
+    return "**서버 활동**\n"+"\n".join(lines) if lines else ""

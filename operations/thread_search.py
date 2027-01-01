@@ -32,7 +32,8 @@ def valid(kb, doc, parent):
     cfg = kb.ops.cfg.get("sources",{}).get(str(parent.id),{})
     if cfg and (cfg.get("scope")!="public" or cfg.get("label")!=doc["label"]):
         return False
-    if doc.get("unlisted") and (cfg or not kb.discovery.allowed(parent)):
+    from .archive import unlisted
+    if doc.get("unlisted") and (cfg or not unlisted(kb,parent)):
         return False
     if (not cfg and parent.id not in SPECIAL and not doc.get("unlisted") or parent.id in kb.ops.cfg.get("source_removed",[])
             or kb.ops.cfg.get("discovery_channels",{}).get(str(parent.id))=="제외"
@@ -128,7 +129,7 @@ async def inspect_thread(h, ev, ch, cfg, t, *, mid=None):
 
     def add(m):
         nonlocal anchor, subject
-        if (m.id in ev.excluded or m.id in h.o.center.deleted or getattr(m.channel,"id",None) not in (t.id,ch.id)
+        if ((m.id!=t.id and (ch.id,m.id) in ev.seen) or m.id in ev.excluded or m.id in h.o.center.deleted or getattr(m.channel,"id",None) not in (t.id,ch.id)
                 or h.thread_versions.get(t.id,0)!=version):
             return
         starter = m.id==t.id
@@ -190,6 +191,13 @@ async def inspect_thread(h, ev, ch, cfg, t, *, mid=None):
                     return
         if getattr(t,"last_message_id",None)==t.id:
             return
+        # 긴 보관 글은 설정과 공지가 모인 첫 구간도 읽는다. 잠금을 풀거나 댓글을 쓰지 않는다.
+        if (getattr(t,"archived",False) is True and anchor and not before
+                and isinstance(getattr(t,"message_count",None),int) and t.message_count>100
+                and budget.available()):
+            async for m in t.history(limit=100,after=discord.Object(id=t.id),oldest_first=True):
+                if m.channel.id==t.id and m.id!=t.id:
+                    add(m)
         # 순위는 작성자 신분 대신 같은 페이지의 모든 설명과 세부 근거를 비교해서 정한다.
         while budget.available():
             batch = [m async for m in t.history(limit=100, before=discord.Object(id=before) if before else None)]

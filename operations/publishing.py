@@ -112,6 +112,10 @@ def checked_role(o, ch, rid):
 
 async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, edit=0, *, mention_role_id=None):
     endpoint(o, ch.id)
+    if actor==o.bot.user.id and kind in POSTS:
+        from .outreach import publishable
+        if not publishable(text):
+            raise Notice("내부 메모처럼 보이는 글은 게시하지 않았어요.")
     if not text.strip() or clip(text, 1900) != text:
         raise Notice("본문은 공백을 제외하고 1~1,900자까지 입력해 주세요.")
     if edit and not await o.pool.fetchval(

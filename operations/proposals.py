@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import discord
 from ai import Notice, obj
 from roleplay.event_ai import STR, enum, clean, clip
@@ -13,11 +14,11 @@ from .knowledge import sanitized
 ROLES = ("역할지급", "역할회수")
 CHANNELS = ("저속모드", "채널주제")
 TEXT_CHANNELS = [discord.ChannelType.text, discord.ChannelType.news]
-OPTIONS = [a for a in actions.INFO if a != "답변"]
+OPTIONS = [a for a in actions.INFO if a not in {"답변","실행계획"}]
 
 
 def idea_pages(batch, ideas, stamp):
-    header = f"## 업데이트 제안 {len(ideas)}건\n<t:{stamp}:f> · 번호를 누르면 관리실에 검토용 초안이 생겨요. 승인 전에는 변경되지 않아요."
+    header = f"## 업데이트 제안 {len(ideas)}건\n<t:{stamp}:f> · 번호를 눌러 실행안을 확인해요. 자율운영과 업데이트가 모두 자동이면 하루 한 건까지 스스로 진행해요."
     page, view = header, discord.ui.View(timeout=None)
     for n, idea in enumerate(ideas, 1):
         row = f"\n\n**{n}.** {idea}"
@@ -57,6 +58,12 @@ async def validate(o, b):
 
 async def plan(o, idea):
     from .history import passage
+    from .blueprint import make, BROADCAST, RISK
+    if (o.cfg.get("autonomy") and o.steward.ready and not BROADCAST.search(idea)
+            and not RISK.search(idea) and not re.search("역할(?:지급|회수)|FAQ 등록|규정 등록|자동미니",idea)):
+        from . import budget
+        with budget.scope(o):
+            return await make(o,idea)
     refs = await o.kb.search(idea, "meeting", n=4)
     report = (await o.bot.events.db.automation())["report"]
     data = {
@@ -70,7 +77,7 @@ async def plan(o, idea):
         "proposal은 검토 중인 제안 공지, text는 적용 후 올릴 업데이트 공지이며 각 500자 이내. 공개문에 관리자 내부 사정과 개인정보 제외. "
         "action은 필요한 작업 하나. 역할지급/역할회수는 실제 대상자를 정하지 않는다. 규정/FAQ는 봇의 공개 지식 문서 갱신이다. "
         "value는 규정이나 FAQ 본문 또는 채널주제 문구 400자 이내, 저속모드는 초 숫자, 자동미니는 켜기/끄기, 이외에는 빈 문자열. "
-        "단순 전달은 공지, 지원 범위를 벗어나거나 여러 작업 또는 개발이 필요하면 개발을 선택하고 제안문만 작성한다. 실행을 약속하지 않는다.",
+        "명시적 단순 전달에만 공지를 고른다. 여러 단계는 실행 가능한 핵심 작업부터 선택한다. 실제 코드 개발이 필요한 경우에만 개발을 고른다.",
         data,
         obj(
             action=enum(OPTIONS),
@@ -95,8 +102,9 @@ async def plan(o, idea):
         label=a + " · " + clean(idea, 86),
         dest=o.cfg.get("announce"),
     )
-    if a == "개발":
-        b["text"] = b["proposal"]
+    if a=="개발" or (a=="공지" and not BROADCAST.search(idea)):
+        b.update(text="",proposal="",dest=None,needs="대상과 실제 작업을 고르거나 자율운영을 켜고 대안을 생성하세요.",replan=True)
+        return b
     if not (b["text"] and b["proposal"] and b["solution"]):
         raise Notice("초안에 공개할 수 없는 정보가 있거나 내용이 비었어요.")
     try:
@@ -181,6 +189,10 @@ async def open_idea(i, batch, num):
         )
 
     async with o.plan_locks.setdefault(origin, asyncio.Lock()):
+        if o.steward.ready:
+            active=await o.pool.fetchrow("SELECT id,state FROM academy_events.initiatives WHERE guild=$1 AND origin=$2",o.gid,origin)
+            if active:
+                return f"이 제안은 자율운영 #{active['id']}에 등록됐어요. /자동화 자율운영에서 진행 결과를 확인하세요."
         row = await existing()
         if not row:
             idea = ideas[num - 1]
@@ -189,14 +201,14 @@ async def open_idea(i, batch, num):
             except Notice as exc:
                 b = dict(
                     summary=idea,
-                    action="공지",
+                    action="개발",
                     combined=True,
                     text="",
                     proposal="",
                     solution="초안 생성에 실패했어요. 대안 생성 또는 조치·대상 설정으로 직접 작성하세요.",
                     cause=str(exc),
                     needs="실행할 조치와 문안을 확인하세요.",
-                    dest=o.cfg.get("announce"),
+                    dest=None,
                     replan=True,
                 )
             b["number"] = num

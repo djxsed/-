@@ -284,6 +284,45 @@ def repair_npc(data, schema):
     return out
 
 
+def repair_bulletin(raw,schema):
+    """형태만 다를 때 재호출하지 않는다. 없는 사실이나 제안으로 개수를 채우지 않는다."""
+    fields=schema.get("properties",{})
+    if "suggestions" not in fields:
+        return raw
+    if isinstance(raw,list):
+        raw={"suggestions":raw}
+    if not isinstance(raw,dict):
+        return raw
+    def first(keys):
+        return next((raw[k] for k in keys if k in raw),None)
+    summary=first(("summary","server_summary","요약","서버요약","서버_요약"))
+    if isinstance(summary,list) and all(isinstance(x,str) for x in summary):
+        summary="\n".join(summary)
+    items=first(("suggestions","ideas","proposals","updates","제안","업데이트_제안","제안목록"))
+    if isinstance(items,str):
+        items=[items]
+    if items is None and isinstance(summary,str) and "summary" in fields:
+        items=[]
+    if not isinstance(items,list):
+        return raw
+    values=[]
+    for item in items:
+        if isinstance(item,dict):
+            item=" ".join(dict.fromkeys(item[k].strip() for k in
+                ("title","제목","idea","suggestion","제안","description","내용","reason","근거","action","실행안","effect","효과")
+                if isinstance(item.get(k),str)))
+        if isinstance(item,str) and item.strip() and item.strip() not in values:
+            values.append(item.strip())
+    if not values and not isinstance(summary,str):
+        return raw
+    result={"suggestions":values[:fields["suggestions"].get("maxItems")]}
+    if "summary" in fields:
+        if summary is not None and not isinstance(summary,str):
+            return raw
+        result["summary"]=summary or ""
+    return result
+
+
 def normalize(
     data, schema, *, event_format=None, request=None, reader=False, npc=False, bulletin=False
 ):
@@ -336,11 +375,7 @@ def normalize(
     else:
         parsed = json.loads(text, object_pairs_hook=_unique)
     if bulletin:
-        # 전체 JSON을 확인한 뒤 모호하지 않은 제안 목록의 포장만 보정한다.
-        if isinstance(parsed, list) and set(schema.get("properties", {})) == {"suggestions"}:
-            parsed = {"suggestions": parsed}
-        if isinstance(parsed, dict) and isinstance(parsed.get("suggestions"), str):
-            parsed["suggestions"] = [parsed["suggestions"]]
+        parsed = repair_bulletin(parsed,schema)
         text = json.dumps(parsed, ensure_ascii=False, allow_nan=False)
     if npc:
         parsed = repair_npc(parsed, schema)

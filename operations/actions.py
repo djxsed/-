@@ -15,7 +15,8 @@ from .answer_sources import attach_links, destination, verify
 INFO = {
     "답변": ("메시지 전송", "요청자에게 바로 보임"),
     "공지": ("메시지 전송", "채널 전체에 공개"),
-    "개발": ("소스 변경 필요", "개발 제안만 게시, 코드 실행 없음"),
+    "개발": ("추가 설계 필요", "게시 보류 · 실제 작업 선택 필요"),
+    "실행계획": ("단계별 작업", "각 단계에서 권한과 한도 재확인"),
     "역할지급": ("역할 관리", "대상자의 채널 접근이 달라질 수 있음"),
     "역할회수": ("역할 관리", "대상자의 채널 접근이 달라질 수 있음"),
     "채널주제": ("채널 관리", "채널 설명 교체"),
@@ -58,6 +59,11 @@ BUTTONS = {
 
 def available(j):
     state, b = j["state"], j["body"]
+    if state in ("pending","approved","hold") and j["kind"]=="meeting":
+        if b["action"]=="실행계획":
+            return ["fast","retry","hold","reject"]
+        if b["action"]=="개발":
+            return ["setup","retry","hold","reject"]
     if state in ("pending", "approved", "hold") and b.get("qa"):
         return (["run"] if state=="approved" else ["fast"]) + ["edit","hold","reject"]
     if state in ("pending", "approved", "hold"):
@@ -125,6 +131,8 @@ def buttons(j):
                     else "수락·적용 후 공지"
                 )
             )
+        if key=="fast" and b["action"]=="실행계획":
+            label="계획 실행"
         if key == "run":
             label = (
                 "변경만 적용"
@@ -157,7 +165,7 @@ def card(j):
     emb = discord.Embed(
         title=f"{kind} #{j['id']} · "
         + (
-            "적용 완료 · 전송 확인 필요"
+            "실행 대기열 등록" if b.get("initiative") else "적용 완료 · 전송 확인 필요"
             if j["state"] == "done" and "전송 확인 필요" in b.get("result", "")
             else OPS[j["state"]]
         ),
@@ -194,6 +202,9 @@ def card(j):
             )
     a = b["action"]
     desc = f"{a} · {INFO[a][0]} · {INFO[a][1]}"
+    if a=="실행계획":
+        for i,step in enumerate(b["steps"],1):
+            desc+=f"\n{i}. {step['op']} · "+clip((step.get("trigger") or "")+" "+step["value"],175)
     if b.get("label") and a in ("규정", "FAQ"):
         desc += f"\n문서 {b['label']}"
     if b.get("target"):
@@ -224,6 +235,10 @@ def card(j):
             tip = "수락·답변을 누르면 원래 질문 채널에 한 번만 전송해요. 보류·반려는 이곳에만 표시돼요."
         elif j["kind"] == "ticket" and a == "답변":
             tip = "수락·답변은 위 문안만 보냅니다. 서버 변경이 필요하면 조치안 작성 또는 조치·대상 설정을 누르세요."
+        elif a=="실행계획":
+            tip="계획 실행을 누르면 작업을 순서대로 진행하고 같은 방의 반응을 확인해요."
+        elif a=="개발":
+            tip="대안 생성으로 실행 가능한 작업을 고르거나 조치·대상 설정에서 직접 정해 주세요."
         elif b.get("needs"):
             tip = "조치·대상 설정을 마쳐야 승인할 수 있어요."
         elif a in REVERSIBLE:
@@ -515,6 +530,10 @@ async def apply(o, b, undo=False):
 
 
 async def send_text(o, b, key):
+    if not b.get("ticket") and not b.get("qa"):
+        from .outreach import publishable
+        if not publishable(b.get(key,"")):
+            raise Notice("운영 메모가 포함되어 게시하지 않았어요. 이용자가 볼 문구로 수정해 주세요.")
     if not b.get(key):
         raise Notice("전송 내용이 비어 있어요.")
     ch = destination(o,b) if b.get("qa") else channel(o,b["dest"])
@@ -617,11 +636,11 @@ async def execute(o, j, user, op):
                 b[k] = sanitized(x, 800)
             if not b.get("text"):
                 raise Notice("안전한 답변을 만들지 못했어요. 내용을 직접 수정하세요.")
-        elif b.get("replan") or (b.get("needs") and b.get("number")):
+        elif b.get("replan") or b["action"]=="개발" or (b.get("needs") and b.get("number")):
             from .proposals import plan
 
             updated = await plan(o, b["summary"])
-            j["body"] = dict(updated, number=b["number"])
+            j["body"] = dict(updated, number=b.get("number"))
         else:
             await generate(o, b["summary"], b)
         return await change(o, j, user.id, "pending", "대안 생성")
@@ -645,6 +664,12 @@ async def execute(o, j, user, op):
             elif op == "undo":
                 await apply(o, b, True)
                 state = "reverted"
+            elif op in ("run","fast") and b["action"]=="실행계획":
+                origin=j.get("origin") or f"job:{j['id']}"
+                jid=await o.steward.watch("실행계획",b["summary"],b["target"],origin=origin,queue=b["steps"])
+                if not jid:
+                    raise Notice("이미 등록되었거나 대상 방의 권한 또는 자율운영 설정이 바뀌었어요.")
+                b["initiative"]=jid
             elif op in ("run", "fast"):
                 deliver = op == "fast" or b["action"] not in REVERSIBLE
                 if deliver:
@@ -668,7 +693,7 @@ async def execute(o, j, user, op):
                         await o.tickets.pause(b["ticket"], False, user.id)
             else:
                 raise Notice("작업을 확인하세요.")
-        b["result"] = BUTTONS[op] + " 완료"
+        b["result"] = (f"자율운영 #{b['initiative']}에 등록 · /자동화 자율운영에서 결과 확인" if b.get("initiative") else BUTTONS[op]+" 완료")
     except Exception as exc:
         state = "failed"
         b["result"] = (
@@ -683,7 +708,7 @@ async def execute(o, j, user, op):
                 exc, (discord.Forbidden, discord.NotFound, Notice)
             )
             b["result"] = "변경 적용 완료 · 공지/답변 전송 확인 필요. " + b["result"]
-    if state=="done" and j["kind"]=="meeting" and not b.get("uncertain_send"):
+    if state=="done" and j["kind"]=="meeting" and not b.get("uncertain_send") and not b.get("initiative"):
         mid=b.get("update_id") or 0
         await o.steward.watch("업데이트",b.get("text") if mid else "적용한 운영 변경을 확인하고 보완해요.",
                               b.get("dest") if mid else 0,mid,origin=f"post:{mid}" if mid else f"job:{j['id']}",delay=5)
