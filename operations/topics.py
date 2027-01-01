@@ -52,6 +52,21 @@ def select(raw, q, *, instruction=True):
 
 def selected(raw,q):
     from .knowledge import tokens
+    # Avoid feeding a generic rules chapter or timeline to the model as if
+    # it were the event's synopsis. A real synopsis in the QA file still counts.
+    from .relevance import category
+    if category(q)=="event":
+        from .investigate import norm,keywords
+        from .routing import BOUNDARY,RECRUIT,PLOT,RULE
+        names=keywords(q,{})
+        if not names:return ""
+        excerpts=[]
+        for line in raw.splitlines():
+            if names[0] not in norm(line) or not PLOT.search(line):continue
+            if BOUNDARY.search(line) or RULE.search(line) or RECRUIT.search(line) or "→" in line:continue
+            excerpts.append(line[:600])
+            if len(excerpts)==3:break
+        return "\n".join(excerpts)
     docs = sections(raw)
     if not docs:
         return raw[:3800]

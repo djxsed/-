@@ -787,9 +787,11 @@ class Support:
             or "원문과 정책을 확인해 답변을 수정하거나 사건 문의로 안내해 주세요.",
             text=sanitized(out.get("answer", ""), 1050) if not REVIEW.search(q) else "",
         )
-        b["text"] = (
-            b["text"] or "자세한 확인을 위해 일반 문의로 상황을 알려 주시겠어요?"
-        )
+        if not REVIEW.search(q) and any(d.get("indexed") for d in docs):
+            from .replies import finish
+            b["text"]=finish(q,b["text"],docs)
+            b["solution"]="선별된 자료로 작성한 답변을 원래 질문 채널에 게시해요."
+        b["text"] = b["text"] or "확인할 수 있는 기록이 아직 충분하지 않아요."
         if docs and out:
             b["sources"] = descriptors(docs)
             b["links"] = references(self.o.gid,docs,q)

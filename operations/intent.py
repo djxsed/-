@@ -16,56 +16,14 @@ QUOTED=re.compile(r"""['"‘“「\x60]([^'"’”」\x60\n]+)['"’”」\x60]"
 LINK=re.compile(r"(?:https?://)?(?:\w+\.)?discord(?:app)?\.com/channels/(\d+)/(\d+)(?:/(\d+))?")
 CHANGE=r"수정|변경|바꾸|바꿔|바꾼|바꿈|교체|고쳐|고치|개명|rename|설정|옮기|옮겨|이동"
 NOUN=r"채널|게시판|포럼|스레드|카테고리|역할|서버|행사|예약\s*이벤트|포스트|방"
-def key(s):
-    return re.sub("[^가-힣a-z0-9]","",unicodedata.normalize("NFKC",str(s)).casefold())
+from .targeting import resolve as pick, instruction, key
 
 def objects(g):
     return {c.id:c for c in [*getattr(g,"channels",()),*getattr(g,"text_channels",()),
                              *getattr(g,"forums",()),*getattr(g,"threads",())]}.values()
 
-def pick(pool,s,chosen=None,what="채널",lookup=None):
-    pool=list(pool)
-    ids={x.id:x for x in pool}
-    refs=re.findall(r"<@&(\d+)>" if what=="역할" else r"<#(\d+)>",s)
-    found=set(map(int,refs))
-    for n in re.findall(r"(?<![0-9@#&])\d{15,21}(?!\d)",s):
-        if int(n) in ids or (lookup and lookup(int(n))):
-            found.add(int(n))
-        elif what=="채널":
-            raise Notice("기재한 ID가 이 서버의 채널로 확인되지 않아요.")
-    if not found:
-        needle=key(s)
-        scored=[]
-        for x in pool:
-            name=key(x.name)
-            if name and (len(name)>1 or needle==name) and name in needle:
-                scored.append((len(name),x.id))
-        if scored:
-            # Ignore shorter nested names only. Two distinct subjects must never
-            # silently resolve to whichever happens to have more characters.
-            names={i:key(ids[i].name) for _,i in scored}
-            found={i for i,n in names.items() if not any(n!=m and n in m for m in names.values())}
-            # Identical channel names may be disambiguated by category or explicit selection.
-            if len(found)>1:
-                sub={i for i in found if key(getattr(getattr(ids[i],"category",None),"name","")) and
-                     key(ids[i].category.name) in needle}
-                found=sub or found
-                if chosen and chosen.id in found:
-                    found={chosen.id}
-    if chosen:
-        if found and chosen.id not in found:
-            raise Notice(f"지시문과 선택한 {what}이 달라요. 대상 {what}을 하나로 맞춰 주세요.")
-        found.add(chosen.id)
-        ids[chosen.id]=chosen
-    if len(found)!=1:
-        raise Notice(f"대상 {what}을 하나로 특정할 수 없어요. {what} ID 또는 멘션을 지정해 주세요.")
-    i=next(iter(found))
-    target=ids.get(i) or (lookup(i) if lookup else None)
-    if not target or target.id!=i:
-        raise Notice(f"현재 서버에서 {what}을 찾지 못했어요.")
-    return target
-
 def detect(raw):
+    raw=instruction(raw)
     s=QUOTED.sub(" □ ",raw)
     if re.search(r"바꾸지|수정하지|건드리지|금지해줘|변경하지",s):
         raise Notice("부정 지시가 섞여 있어요. 실행할 작업만 적어 주세요.")
@@ -139,9 +97,10 @@ def value_for(raw,op):
         raise Notice(f"{op}에 적용할 값을 따옴표로 감싸 주세요.")
     return m[1].strip(),raw[:m.start(1)]
 
-def direct(o,request,*,target=None,role=None,member=None,kind=None,explicit=False):
+def direct(o,request,*,target=None,role=None,member=None,kind=None,explicit=False,refreshed=None):
     g=o.guild
     out=[]
+    if not explicit:request="\n".join(instruction(line) if ";" not in line else line for line in request.splitlines())
     parts=[request] if explicit else [s.strip() for s in re.split(r"(?:\n+|;|(?:하고|한 뒤|한 후|그리고|바꾸고|바꾼 뒤|변경 후)\s+(?=(?:<#|#|[가-힣A-Za-z]+.{0,14}(?:이름|채널|역할|주제|투표|설명|게시))))",request) if s.strip()]
     if QUOTED.search(request) and any(";" in m[1] or "하고 " in m[1] for m in QUOTED.finditer(request)):
         parts=request.splitlines()
@@ -185,10 +144,15 @@ def direct(o,request,*,target=None,role=None,member=None,kind=None,explicit=Fals
                 step["mid"]=int(links[0][2])
             subject=LINK.sub(lambda m:f"<#{m[2]}>",subject)
             subject=re.sub(r"<@!?\d+>|<@&\d+>","",subject)
-            ch=pick((x for x in objects(g) if op not in ("쓰기권한","보기권한") or not isinstance(x,discord.CategoryChannel)),subject,target,lookup=g.get_channel_or_thread)
+            pool={x.id:x for x in objects(g)}
+            fresh,old=refreshed or ([],{})
+            pool.update((x.id,x) for x in fresh)
+            if op=="포럼작성":pool={i:x for i,x in pool.items() if isinstance(x,discord.ForumChannel)}
+            if op in ("포스트보관","포스트잠금"):pool={i:x for i,x in pool.items() if isinstance(x,discord.Thread)}
+            ch=pick(pool.values(),subject,target,"채널",g.get_channel_or_thread,old)
             step.update(target=ch.id,name=ch.name)
             if op=="채널이동":
-                cat=pick(g.categories,str(val),what="카테고리",lookup=g.get_channel)
+                cat=pick(g.categories,str(val),None,"카테고리",g.get_channel)
                 if not isinstance(cat,discord.CategoryChannel): raise Notice("이동할 카테고리 ID가 필요해요.")
                 step.update(value=cat.id,category=cat.name)
         if op in ROLE:

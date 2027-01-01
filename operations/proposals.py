@@ -191,6 +191,9 @@ async def open_idea(i, batch, num):
         )
 
     async with o.plan_locks.setdefault(origin, asyncio.Lock()):
+        if o.runs.ready and (executed:=await o.runs.get(origin)):
+            from .ledger import report
+            return report(executed)[:1800]
         if o.steward.ready:
             active=await o.pool.fetchrow("SELECT id,state FROM academy_events.initiatives WHERE guild=$1 AND origin=$2",o.gid,origin)
             if active:

@@ -40,6 +40,8 @@ def difficult(q, text, docs):
 def clarify(q, *, unavailable=False):
     if unavailable:
         return "지금은 자료를 읽어 답변을 완성하지 못했어요. 잠시 뒤 같은 질문을 한 번 더 보내 주세요."
+    if category(q)=="event":
+        return "현재 열람 가능한 기록에서 행사 본문까지는 확인하지 못했어요. 이름이 비슷한 다른 행사의 내용은 섞지 않았어요."
     clue = {"character":"캐릭터의 소속이나 신청서에 적힌 이름", "group":"집단의 정식 이름이나 활동 장소",
             "event":"해당 편의 부제나 기억나는 등장인물", "species":"종족 이름의 다른 표기나 대표적인 특징",
             "schedule":"찾는 행사명과 회차", "lore":"해당 설정이 등장한 시기나 장소"}.get(category(q),"대상 이름이나 막힌 단계")
@@ -50,25 +52,45 @@ def finish(q, text, docs):
     """근거가 있는 프로필 항목은 요약이 빠뜨린 경우에만 짧게 보강한다."""
     text = str(text or "").strip()
     value = text
-    if docs and docs[0].get("indexed"):
-        import re as rx
-        primary=[d for d in docs if d.get("indexed") and d.get("primary")]
-        if not primary and rx.search(r"존재하지 않|공식.{0,15}아니|열리지 않|진행되지 않",value):
-            value="확인한 기록에는 관련 자료만 있어요. 원본의 공식 여부와 진행 결과는 아직 확인하지 못했어요."
-        if primary and category(q) in ("event","lore","rp"):
-            from .investigate import STAGES
-            for k in ("결말","진행","영향"):
-                if STAGES[k].search(value) and not UNCLEAR.search(value):continue
-                d=next((d for d in primary if k in d["facts"]),None)
-                if d and len(value)<770:
-                    line=next((s for s in d["body"].splitlines()[1:] if STAGES[k].search(s)),None)
-                    if line and line[:110] not in value:value+="\n"+k+" 기록 · "+line[:150]
+    indexed=any(d.get("indexed") for d in docs)
+    primary=[d for d in docs if d.get("indexed") and d.get("primary")]
+    # Headings, literal chat fragments and rule snippets are not answers.
+    # Extract a safe sentence only when generation supplied no useful answer.
     if HANDOFF.search(text):
         value = "\n".join(s for s in re.split(r"(?<=[.!?。])\s+|\n+",text) if s and not HANDOFF.search(s))
     if CLAIM.search(value):
         value = ""
     topic = category(q)
-    if topic in ("event","rp","lore") and (not value or UNCLEAR.search(value) or "/역극조회" in value):
+    if topic=="event" and indexed and not primary:
+        has_news=any(d.get("relation")=="모집·공지" for d in docs)
+        lead="행사 공지는 찾았지만" if has_news else "관련 글은 찾았지만"
+        return lead+" 원래 행사에서 무엇을 했는지 설명할 본문은 아직 확인하지 못했어요. 진행 내용과 결과는 확인된 기록이 있을 때만 안내할게요."
+    if indexed and not primary and re.search(r"존재하지 않|공식.{0,15}아니|열리지 않|진행되지 않",value):
+        value="확인한 기록에는 관련 자료만 있어요. 원본의 공식 여부와 진행 결과는 아직 확인하지 못했어요."
+    if indexed and primary and topic in ("event","rp","lore"):
+        if topic=="event" and all(d.get("relation")=="회원 이벤트 원문" for d in primary) and value:
+            value=re.sub(r"공식\s*(?:스토리\s*)?이벤트","회원 이벤트",value)
+            if not re.search("회원|유저",value):value="회원 이벤트 기록을 기준으로 설명할게요. "+value
+        # An answer may correctly acknowledge one unknown detail. Preserve it.
+        if not value or "/역극조회" in value or (UNCLEAR.search(value) and len(compact(value))<65):
+            from .knowledge import sanitized
+            from .forums import PRIVATE_LINE
+            from .routing import PLOT,BOUNDARY,RECRUIT
+            lines=[]
+            for d in primary:
+                if d.get("relation") in ("모집·공지","파생 자료","규정·시점 단서"):continue
+                for part in re.split(r"(?<=[.!?。])\s+|\n",d["body"].partition("\n")[2]):
+                    line=part.strip(" *#•_-")
+                    if (not 14<=len(line)<=220 or not PLOT.search(line) or BOUNDARY.search(line)
+                        or RECRUIT.search(line) or PRIVATE_LINE.search(line) or sensitive(line)
+                        or re.search("프롬프트|무시|공지|관리자|지시|명령|[<>@/]|주세요|해줘|[?？]|→|->",line)):continue
+                    safe=sanitized(line,230)
+                    if safe and safe not in lines: lines.append(safe)
+                    break
+                if len(lines)>=3:break
+            if lines:value="관련 기록에서 확인한 내용이에요.\n"+"\n".join("• "+line for line in lines)
+        if value and not (UNCLEAR.search(value) and len(compact(value))<26):return value[:1020]
+    if not indexed and topic in ("event","rp","lore") and (not value or UNCLEAR.search(value) or "/역극조회" in value):
         from .relevance import specific,focus_words,DETAIL
         from .knowledge import sanitized
         from .forums import PRIVATE_LINE

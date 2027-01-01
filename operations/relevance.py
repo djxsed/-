@@ -41,7 +41,7 @@ def category(q):
         return "bot"
     if re.search(r"규칙|규정|금지|위반|경고|제재|허용|제한\s*횟수|신청\s*(?:양식|기준)|심사\s*기준", q):
         return "rule"
-    if EVENT.search(q) or re.search(r"줄거리|엔딩|시놉시스|시즌.+결말",q):
+    if EVENT.search(q) or re.search(r"줄거리|엔딩|시놉시스|시즌.+결말|시리즈|본편|외전|정사.{0,10}사건",q):
         return "schedule" if SCHEDULE.search(q) and not STORY.search(q) else "event"
     if re.search("집단|세력|조직|동아리|길드|단체|진영",q) and not re.search("캐릭터|캐릭|캐신|프로필",q):
         return "group"

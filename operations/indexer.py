@@ -37,7 +37,7 @@ REVOKE ALL ON academy_events.search_rooms,academy_events.search_tasks,academy_ev
 """
 ROOM="""INSERT INTO academy_events.search_rooms AS r(guild,parent,room,title,archived)
  VALUES($1,$2,$3,$4,$5) ON CONFLICT(guild,room) DO UPDATE SET
- previous=CASE WHEN excluded.title<>r.title THEN left(r.title||' '||r.previous,400) ELSE r.previous END,
+ previous=CASE WHEN excluded.title<>r.title THEN left(r.title||chr(10)||r.previous,400) ELSE r.previous END,
  title=excluded.title,archived=excluded.archived,removed=false
  WHERE r.title<>excluded.title OR r.archived<>excluded.archived OR r.removed"""
 TASK="""INSERT INTO academy_events.search_tasks AS t(guild,parent,room,kind,lo,hi,priority)
@@ -78,6 +78,9 @@ class Index:
         self.paused=0
         self.http=0
         self.data_lock=asyncio.Lock()
+        self.reader=asyncio.Lock()
+        self.boosted={}
+        self.last_probe=0
         self.rooms={}
         self.health={}
         self.last_ai={}
@@ -116,6 +119,105 @@ class Index:
     async def search(self,q,kind,audience,exclude=(),deeper=False):
         async with self.locks[hash(q)%len(self.locks)]:
             return await investigate(self,q,kind,audience,exclude,deeper)
+    async def research(self,q,kind,audience,exclude=(),deeper=False):
+        """Investigate first. On missing evidence, consume only relevant outstanding work."""
+        from .audience import current
+        from .relevance import category
+        audience=audience or current.get()
+        who=getattr(getattr(audience,"member",None),"id",0)
+        o=self.o
+        async with self.locks[hash(q)%len(self.locks)]:
+            async def query():
+                return await investigate(self,q,kind,audience,exclude,deeper)
+            docs=await query()
+            tr=self.traces.get(who,{})
+            topic=category(q)
+            if (not tr.get("keys") or not tr.get("routes") or not o.cfg.get("index_auto",True)
+                    or kind not in ("qa","public","ticket","event","npc","review","meeting","analysis","server")
+                    or not topic or topic=="bot"):
+                return docs
+            strong=[d for d in docs if d.get("primary")]
+            desired=set()
+            if re.search("결말|끝|결과|엔딩|승패",q):desired.add("결말")
+            if re.search("영향|여파|후일담",q):desired.add("영향")
+            known={f for d in strong for f in d.get("facts",())}
+            if strong and (topic!="event" or (desired<=known and
+                 bool(known & {"진행","결말","배경","선택·전환"}))):
+                return docs
+            if self.reader.locked() or o.action_lock.locked() or self.paused>time.monotonic() or o.bot.traffic.paused():
+                return docs
+            core=tr["keys"][0]
+            key=(topic,core,who)
+            now=time.monotonic()
+            if self.boosted.get(key,0)>now:return docs
+            self.boosted={k:v for k,v in self.boosted.items() if v>now}
+            self.boosted[key]=now+75
+            async with self.reader:
+                calls=self.http
+                previous=self.generation
+                try:
+                    count=await self.focus_pages(q,core,audience,kind)
+                except (discord.HTTPException,discord.RateLimited,OSError):
+                    count=0
+                if count or self.generation!=previous:
+                    self.clear()
+                    docs=await query()
+                trace=self.traces.get(who,{})
+                trace.update(api=self.http-calls,recovery=f"관련 작업 {count}건 처리 · 남은 구간은 백그라운드에서 계속")
+                return docs
+
+    async def focus_pages(self,q,core,audience,kind):
+        from .routing import route
+        from .investigate import norm
+        o=self.o
+        sources={}
+        for ch in o.guild.channels:
+            if not permitted(o,ch,audience):continue
+            label=o.cfg.get("sources",{}).get(str(ch.id),{}).get("label","일반")
+            preferred=o.cfg.get("discovery_channels",{}).get(str(ch.id))=="우선"
+            r=route(q,ch,label,preferred)
+            if r["weight"]<0:continue
+            sources[ch.id]=r
+        if not sources:return 0
+        if not self.seeded or not self.last_seed:await self.seed()
+        if self.pending:await self.flush()
+        # One deduplicated lane for the server. A diagnostic is always DB-only.
+        foreground=kind in ("qa","ticket","public") and time.monotonic()>=self.last_probe
+        used=set()
+        count=0
+        for _ in range(3):
+            if self.paused>time.monotonic() or not o.kb.discovery.room() or o.action_lock.locked():break
+            tasks=await self.db.fetch("""SELECT t.*,s.oldest,s.title,s.previous
+                 FROM academy_events.search_tasks t JOIN academy_events.search_rooms s USING(guild,room)
+                 WHERE guild=$1 AND t.parent=ANY($2::bigint[]) AND NOT s.removed AND tries<4 AND due<=now()
+                   AND kind IN ('archive','history','delta') AND lo>=0 AND hi=0 ORDER BY due,room""",o.gid,list(sources))
+            ranked=[]
+            for task in tasks:
+                rid,pid=task["room"],task["parent"]
+                r=sources[pid]
+                if rid in self.blocked or str(rid) in o.cfg.get("excluded_posts",[]):continue
+                titled=core in norm(task["title"]+" "+task["previous"])
+                if not titled and (rid!=pid or (r["weight"]<5 and not r["preferred"])):continue
+                score=200*titled+5*r["weight"]+r["boost"]+10*(task["kind"]=="archive")-45*(pid in used)
+                ranked.append((score,task))
+            if not ranked:break
+            ranked.sort(key=lambda x:x[0],reverse=True)
+            # Raise every matching forum, not just the first configured priority.
+            promote={t["room"] for _,t in ranked if t["priority"]<2}
+            if promote:
+                await self.db.execute("""UPDATE academy_events.search_tasks SET priority=2
+                    WHERE guild=$1 AND room=ANY($2::bigint[]) AND priority<2 AND tries<4
+                    AND kind IN ('history','archive','delta')""",o.gid,list(promote))
+            if not foreground:break
+            task=ranked[0][1]
+            if not permitted(o,o.guild.get_channel(task["parent"]),audience):break
+            if task["kind"]!="archive" and not o.kb.discovery.available():break
+            self.last_probe=time.monotonic()+20
+            used.add(task["parent"])
+            await self.consume(task)
+            count+=1
+        return count
+
     async def metadata(self,ch):
         if not self.ready or ch.guild.id!=self.o.gid: return
         self.clear()
@@ -274,6 +376,10 @@ class Index:
                 if batch:
                     batch=[t for t in batch if admit(o,t)]
                     await self.db.executemany(ROOM,[roomrow(o,t) for t in batch])
+                    for thread in batch:
+                        if len(self.rooms)>=100:self.rooms.pop(next(iter(self.rooms)))
+                        self.rooms[thread.id]=thread
+                    self.clear()
                     window=bool(r["lo"] or r["hi"])
                     todo=await self.db.fetch("SELECT room FROM academy_events.search_rooms WHERE guild=$1 AND room=ANY($2::bigint[]) AND ($3::bool OR NOT done) AND NOT removed",o.gid,[t.id for t in batch],window)
                     await self.db.executemany(TASK,[(o.gid,pid,x["room"],"range" if window else "history",r["lo"],r["hi"],r["priority"]) for x in todo])
@@ -342,7 +448,10 @@ class Index:
         if self.o.action_lock.locked():return
         r=await self.db.fetchrow("""SELECT t.*,s.oldest FROM academy_events.search_tasks t JOIN academy_events.search_rooms s USING(guild,room)
           WHERE guild=$1 AND due<=now() AND tries<4 AND (NOT s.removed OR t.priority=6) AND (NOT $2::boolean OR kind='edit') AND (NOT $3::boolean OR t.priority>=3) ORDER BY t.priority DESC,due,room LIMIT 1""",self.o.gid,only_edits,manual_only)
-        if not r:return
+        if not r or self.reader.locked():return
+        async with self.reader:
+            await self.consume(r)
+    async def consume(self,r):
         try:
             await self.page(r)
         except Exception as exc:

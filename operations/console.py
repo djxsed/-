@@ -110,6 +110,8 @@ class Console:
                     "수집 대기 "+str(tr.get("gaps",[])),"선별한 근거"]
             lines += [f"{t} · {mid} · {score}점 · {rel}" for t,mid,score,rel in tr["selected"]]
             lines.extend(f"제외 · {t} · {mid} · {score}점 · {why}" for t,mid,score,why in tr.get("dropped",()))
+            lines+=["채널 적합도 (★ 우선) "+", ".join(f"{'★' if fav else ''}{name} {weight}" for name,weight,fav in tr.get("routes",()))]
+            if tr.get("recovery"):lines+=["자동 보완 "+tr["recovery"]]
             lines+=["탐색 채널 "+", ".join(tr["channels"]),"관련 포스트 "+", ".join(tr["posts"])]
         if last:
             lines+=["마지막 질문 모델 입력에 구성한 출처 · 캐시 적중 시 외부 재전송 없음"]+[

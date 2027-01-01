@@ -123,6 +123,57 @@ async def make(o,idea,*,target=None,context="",automatic=False):
     return body if automatic else await reviewed(o,body)
 
 
+def permits(o,s):
+    """The automatic path has a smaller grant than a reviewed admin command."""
+    if not (o.cfg.get("autonomy") and o.cfg.get("updates_mode")=="자동"
+            and o.cfg.get("auto_structure") and s["op"] in {"채널이름","채널주제","저속모드"}):
+        return False
+    ch=o.guild.get_channel(s["target"])
+    if not isinstance(ch,discord.TextChannel) or not scoped(o,ch):return False
+    if ch.is_news() is True or ch.id in {o.bot.service.cfg.qa,o.bot.service.cfg.forum,o.cfg.get("announce")}:
+        return False
+    label=o.cfg.get("sources",{}).get(str(ch.id),{}).get("label")
+    if label in {"공지","규정","심사","신청서","FAQ","회의","사례"}:return False
+    if re.search("공지|규칙|필독|규정|심사|신청서|처벌|질의응답|인증|봇.?명령",ch.name):return False
+    if s.get("resolved_after_refresh"):return False
+    if s["op"]=="채널이름":
+        from .targeting import key
+        from .membership import HIDDEN
+        v=s["value"]
+        if not o.cfg.get("auto_rename") or not key(v) or HIDDEN.search(v) or len(v)>60:return False
+        if re.search("공지|규칙|필독|규정|심사|신청서|처벌|질의응답|인증|https?|[<>@]",v,re.I):return False
+        if any(c.id!=ch.id and key(c.name)==key(v) for c in o.guild.channels):return False
+    elif s["op"]=="저속모드":
+        if not 0<=s["value"]<=30:return False
+    elif not publishable(s["value"]):return False
+    return True
+
+async def apply_literal(o,idea,origin):
+    """Persist an authorized, explicit change. Do not ask another model to reinterpret it."""
+    from .executor import compile_request
+    from .intent import detect
+    if detect(idea) not in {"채널이름","채널주제","저속모드"}:return False
+    if not o.runs.ready or not o.cfg.get("auto_structure") or not budget.limit(o,"actions"):return False
+    if detect(idea)=="채널이름" and not o.cfg.get("auto_rename"):return False
+    import asyncio
+    async with o.plan_locks.setdefault(origin,asyncio.Lock()):
+        if await o.runs.get(origin):return True
+        if await o.pool.fetchval("SELECT 1 FROM academy_events.jobs WHERE guild=$1 AND origin=$2",o.gid,origin):
+            return True
+        b=await compile_request(o,idea)
+        if not b or len(b["steps"])!=1:return False
+        step=b["steps"][0]
+        if not permits(o,step):return False
+        if step["op"]=="저속모드" and not re.search("도배|속도|혼잡|과열|빈도",idea):return False
+        step["automatic"]=True
+        async with o.db.tx() as c:
+            slot=await c.fetchval("""INSERT INTO academy_events.control_usage(guild,day,kind,spent)
+                    VALUES($1,$2,'direct_update',1) ON CONFLICT DO NOTHING RETURNING spent""",o.gid,budget.today())
+            if not slot:return True
+            await o.runs.submit(origin,[step],o.bot.user.id,c)
+        await o.runs.run(origin)
+        return True
+
 async def schedule(o,report):
     if not (o.cfg.get("autonomy") and o.cfg.get("updates_mode")=="자동" and o.steward.ready
             and report.get("button_batch") and report.get("ideas")):
@@ -132,6 +183,8 @@ async def schedule(o,report):
     if await o.pool.fetchval("""SELECT 1 FROM academy_events.initiatives WHERE guild=$1
              AND origin LIKE 'idea:%' AND (created AT TIME ZONE 'Asia/Seoul')::date=$2 LIMIT 1""",o.gid,budget.today()):
         return
+    if await o.pool.fetchval("SELECT 1 FROM academy_events.control_usage WHERE guild=$1 AND day=$2 AND kind='direct_update'",o.gid,budget.today()):
+        return
     for i,idea in enumerate(report["ideas"],1):
         if not clean(idea) or RISK.search(idea) or BROADCAST.search(idea):
             continue
@@ -140,6 +193,7 @@ async def schedule(o,report):
             continue
         with budget.scope(o):
             try:
+                if await apply_literal(o,idea,origin):return
                 b=await make(o,idea,automatic=True)
             except budget.Exhausted:
                 return

@@ -18,6 +18,7 @@ def references(gid, docs, question=""):
     words = focus_words(question) if question else []
     result = []
     for d in docs:
+        if category(question)=="event" and d.get("indexed") and not d.get("primary"):continue
         if d["source"]<=0 or not d.get("mid"):
             continue
         if not d.get("indexed") and words and not match_score(words,d["body"]):
@@ -31,6 +32,8 @@ def references(gid, docs, question=""):
             label=re.sub(r"[^가-힣a-zA-Z0-9 /._·-]","",d["title"])[:50].strip()
             name=f"{label or '원문'} · {d['stamp']}"
         url = link(gid,d)
+        if d.get("indexed") and any(old==name for old,_ in result):
+            continue
         if URL.fullmatch(url) and all(v != url for _,v in result):
             result.append((name,url))
         if len(result)>=9:

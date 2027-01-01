@@ -196,9 +196,19 @@ def card(j):
         if key == "proposal" and b["action"] == "개발":
             continue
         if b.get(key):
+            value=clip(b[key],930 if key in ("text","proposal") else 330)
+            if key=="refs" and b.get("qa") and b.get("links"):
+                from .answer_sources import attach_links
+                # Retain complete Markdown links on the review card.
+                lines=[]
+                for pair in b["links"]:
+                    part=attach_links("",[pair]).partition("참고 · ")[2]
+                    if part and part not in lines and len("\n".join(lines+[part]).encode("utf-16-le"))<=1390:
+                        lines.append(part)
+                value="\n".join(lines) or "현재 확인 가능한 출처 없음"
             emb.add_field(
                 name=label,
-                value=clip(b[key], 930 if key in ("text", "proposal") else 330),
+                value=value,
                 inline=False,
             )
     a = b["action"]

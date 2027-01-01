@@ -71,6 +71,9 @@ async def inspect(o,s,*,verify=False):
         perms=dest.permissions_for(g.me)
         check(perms.read_message_history and (perms.send_messages_in_threads if isinstance(dest,discord.Thread) else perms.send_messages),"게시 및 기록 보기")
         return None,dest
+    if s.get("automatic") and not verify:
+        from .blueprint import permits
+        if not permits(o,s):raise Notice("자동 변경 권한이나 대상 범위가 달라져 중단했어요.")
     if s.get("creative") and not verify:
         from .blueprint import legal,scoped
         room=g.get_channel_or_thread(s["target"])
@@ -201,7 +204,10 @@ async def write(o,s,obj,actor):
     if op in ("FAQ","규정"):
         await apply(o,dict(action=op,before=s["before"],value=v,label=s["label"]))
         return
-    if s.get("creative"):
+    if s.get("automatic"):
+        from .blueprint import permits
+        if not permits(o,s):raise Notice("자동 실행 권한이 변경됐어요.")
+    if s.get("creative") or s.get("automatic"):
         from . import budget
         with budget.scope(o): await budget.reserve("actions")
     if op=="자동안내":
@@ -266,7 +272,14 @@ async def freeze(o,steps,request):
                 target=steps[0].get("target"),solution="승인한 단계만 실행하고 실제 값을 다시 확인해요.",proposal="",text="")
 
 async def compile_request(o,request,**kw):
-    steps=direct(o,request,**kw)
+    from .targeting import NoTarget, refresh
+    try:
+        steps=direct(o,request,**kw)
+    except NoTarget as exc:
+        if "채널" not in str(exc):raise
+        steps=direct(o,request,refreshed=await refresh(o),**kw)
+        for step in steps or ():
+            step["resolved_after_refresh"]=True
     return await freeze(o,steps,request) if steps else None
 
 async def verify_post(o,ch,msg,expected):

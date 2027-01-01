@@ -124,6 +124,9 @@ class Runs:
             await self.sync(row)
             return row
     async def sync(self,row):
+        if row["origin"].startswith("idea:"):
+            await self.o.audit(row["actor"],"자동 업데이트 "+LABEL[row["state"]],{"실행":row["id"],"결과":report(row)[:900]})
+            return
         if row["origin"].startswith("plan:"):
             pid=int(row["origin"].split(":")[1])
             plan=await self.o.pool.fetchrow("""UPDATE academy_events.auto_plans SET state=$3,outcome=$4,

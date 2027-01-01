@@ -109,9 +109,9 @@ class School(AI):
             # 무료 텍스트 질문에서만 새 원문이 실제로 발견된 경우 답변을 한 번 보완한다.
             if ((FINDINGS.search(value) or difficult(question,value,docs)) and not photo and bill is None
                     and self.router.default("qa") in (FREE_MODEL, *FREE_MODELS)
-                    and not any(d.get("indexed") for d in docs) and self.router.ops.cfg.get("sources") and
-                    (docs or self.router.ops.kb.history.positions)
-                    and self.router.ops.kb.discovery.room()):
+                    and (any(d.get("indexed") for d in docs)
+                         or (self.router.ops.cfg.get("sources") and (docs or self.router.ops.kb.history.positions)
+                             and self.router.ops.kb.discovery.room()))):
                 try:
                     more = await self.router.ops.kb.search(
                         question, "qa", local=False, audience=current.get(), deeper=True, n=7
@@ -122,7 +122,8 @@ class School(AI):
                 from .discovery import SENSITIVE
                 more = [d for d in more if not d.get("live") or (d["reliable"] and not SENSITIVE.search(question))]
                 prior = {(d["source"], d.get("mid"), d["body"]) for d in docs}
-                if any((d["source"], d.get("mid"), d["body"]) not in prior for d in more):
+                if any((d["source"], d.get("mid"), d["body"]) not in prior and
+                       (not d.get("indexed") or d.get("primary")) for d in more):
                     forced = _research_docs.set(more)
                     try:
                         value = await super().answer(user_id, question)

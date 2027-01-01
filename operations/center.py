@@ -215,12 +215,13 @@ class Center(Daily):
                  유료토큰="자동 기획 입력+출력 토큰 한도. 기본 0, 회의용 모델 설정 사용",
                  일일조치="후속 조치 및 자동 기획 실행량. 기본 12회",
                  구조변경="지정 채널 주제, 같은 카테고리 채널 생성, 활동 표식 생성·변경·본인 신청",
+                 채널명자동="자동 업데이트가 일반 활동방 이름을 바꾸도록 허용해요. 자율운영과 구조변경도 필요해요",
                  검색페이지="한 차례의 최근 기록 검색량. 한 페이지 최대 100개, 기본 4페이지",
                  종료번호="지정한 목표의 후속 실행만 멈춰요")
     async def initiative(self, i:discord.Interaction, 모드:Literal["자동","끔"]|None=None,
                          채널:discord.TextChannel|None=None, 목표:ac.Range[str,3,420]|None=None,
                          무료요청:ac.Range[int,0,500]|None=None, 유료토큰:ac.Range[int,0,2000000]|None=None,
-                         일일조치:ac.Range[int,0,100]|None=None, 구조변경:bool|None=None,
+                         일일조치:ac.Range[int,0,100]|None=None, 구조변경:bool|None=None, 채널명자동:bool|None=None,
                          검색페이지:ac.Range[int,2,8]|None=None, 종료번호:int|None=None, 범위:Literal["서버","지정"]|None=None):
         from . import budget, autonomy
         o=self.o
@@ -233,7 +234,7 @@ class Center(Daily):
                 raise Notice("자율운영 테이블을 만들지 못했어요. 운영 DB의 테이블 생성 권한을 확인해 주세요.")
         patch={k:v for k,v in dict(autonomy=모드=="자동" if 모드 else None,
                  auto_scope=범위, auto_channel=채널.id if 채널 else None,auto_free=무료요청,auto_tokens=유료토큰,
-                 auto_changes=일일조치,auto_structure=구조변경,research_pages=검색페이지).items()
+                 auto_changes=일일조치,auto_structure=구조변경,auto_rename=채널명자동,research_pages=검색페이지).items()
                if v is not None}
         target=채널 or o.guild.get_channel(o.steward.channel or 0)
         enabled=patch.get("autonomy",o.cfg.get("autonomy",False))
@@ -262,7 +263,7 @@ class Center(Daily):
         lines=[f"**자율운영 · {'자동' if enabled else '끔'}** · {scope} 범위 · {target.mention if target else '자동 선택'}",
                "오늘 사용량 (한국 시간) · "+" · ".join(f"{title} {use.get(k,0)}/{budget.limit(o,k)}"
                 for k,title in (("free","무료 요청"),("tokens","유료 토큰"),("actions","조치"))),
-               f"구조 변경 {'허용' if o.cfg.get('auto_structure') else '끔'} · 최근 검색 {o.cfg.get('research_pages',4)}페이지씩 최대 2차",
+               f"구조 변경 {'허용' if o.cfg.get('auto_structure') else '끔'} · 이름 자동 변경 {'허용' if o.cfg.get('auto_rename') else '끔'} · 최근 검색 {o.cfg.get('research_pages',4)}페이지씩 최대 2차",
                "후속 반응은 해당 글에 답장하거나 #번호를 붙이면 정확히 연결돼요."]
         lines.extend(f"#{r['id']} {states.get(r['state'],r['state'])} · <#{r['channel']}> {r['op'] or ''} · {r['goal'][:54]} · {(r['review'] or '')[:62]}" for r in entries)
         await answer(i,"\n".join(lines))

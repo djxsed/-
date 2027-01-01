@@ -465,7 +465,7 @@ class Knowledge:
             audience=Audience(o.guild.me,o.guild.get_channel(o.staff),personal=True)
         indexed=[]
         if o.index.ready and o.pool and q.strip() and n>0 and (history or kind=="moderation"):
-            indexed=await o.index.search(q,kind,audience,exclude_mids,deeper)
+            indexed=await o.index.research(q,kind,audience,exclude_mids,deeper)
             if indexed:
                 # Never run a new live crawl on a database hit. Keep manually curated rules.
                 if not admin and kind not in ("review","moderation") and not re.search("규칙|규정|FAQ|봇|절차|방법",q,re.I):
@@ -504,6 +504,13 @@ class Knowledge:
             older = await self.canon(ev)
             existing = {(d["source"],d["mid"]) for d in older}
             rows = older + [d for d in rows if (d["source"],d["mid"]) not in existing]
+        # Once a local index exists, legacy snippets must not undo event routing.
+        from .relevance import category
+        if o.index.ready and category(q)=="event":
+            from .routing import RULE, NEWS, BOUNDARY
+            rows=[r for r in rows if r.get("label") not in {"규정","공지","심사","질문 기준","원문 규칙"}
+                  and not RULE.search(r.get("title","")) and not NEWS.search(r.get("title",""))
+                  and not BOUNDARY.search(r.get("body",""))]
         query = tokens(q)
         scores = []
         member_hits = []
