@@ -61,7 +61,14 @@ class Cases(IsolatedAsyncioTestCase):
         ch.overwrites={}
         ch.archived_threads=lambda **kwargs:rows([])
         ch.permissions_for.return_value=discord.Permissions.all()
-        ch.send=AsyncMock(return_value=N(id=901,jump_url="https://discord.com/channels/1/4/901"))
+        # A sent message must be read back through the channel, just like on Discord.
+        ch.messages={}
+        async def send(content=None,**kw):
+            sent=N(id=901,content=content,author=self.g.me,jump_url=f"https://discord.com/channels/1/{cid}/901")
+            ch.messages[sent.id]=sent
+            return sent
+        ch.send=AsyncMock(side_effect=send)
+        ch.fetch_message=AsyncMock(side_effect=ch.messages.__getitem__)
         self.chans[cid]=ch
         if label:
             self.o.cfg["sources"][str(cid)]=dict(scope="public",label=label,latest=False)
@@ -156,14 +163,18 @@ class Cases(IsolatedAsyncioTestCase):
             self.q.send.assert_awaited_once()
             await o.school(i,question="개인 질문",publish=False)
             create.assert_awaited_once()
-            for mode in (True,False):
-                o.cfg["qa_approve"]=mode
+            # In R24 the explicit automatic setting replies without waiting for review.
+            for mode in ("허가","부분 자동","자동"):
+                o.cfg["qa_mode"]=mode
                 m=N(channel=self.q,id=91,author=self.u,content="어떤 행사인가요?",attachments=[],reply=AsyncMock(),jump_url="local")
                 o.center.support.queue[41]=[m]
                 o.router.ask=AsyncMock(return_value=dict(confident=False,answer="추가 확인이 필요해요.",source=0,quote=""))
                 with patch('operations.support.asyncio.sleep',new_callable=AsyncMock):
                     await o.center.support.answer(41)
-                m.reply.assert_not_awaited()
+                if mode=="자동":
+                    m.reply.assert_awaited_once()
+                else:
+                    m.reply.assert_not_awaited()
             self.assertEqual(create.await_count,3)
 
     async def test_command(self):

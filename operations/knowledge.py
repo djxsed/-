@@ -72,6 +72,7 @@ class Knowledge:
         self.archive=Archive(self)
 
     def invalidate(self):
+        if hasattr(self.ops,"index"):self.ops.index.clear()
         self.rev += 1
         self.cache.clear()
         self.episodes.clear()
@@ -382,6 +383,10 @@ class Knowledge:
         return rows
 
     def usable(self, d, *, audience=None):
+        if d.get("indexed"): return self.ops.index.valid(d,audience)
+        if self.ops.index.ready and d["source"]>0:
+            from .membership import admit
+            if not admit(self.ops,self.ops.guild.get_channel(d["source"])) or d.get("mid") in self.ops.index.blocked:return False
         if d.get("live"):
             return self.discovery.valid(d)
         if d["source"] <= 0:
@@ -454,6 +459,20 @@ class Knowledge:
                      exclude_mids=(), explicit=False):
         o = self.ops
         admin = kind in ("server", "meeting", "analysis")
+        from .audience import current,Audience
+        audience=audience or current.get()
+        if admin and not audience and isinstance(o.guild.me,discord.Member):
+            audience=Audience(o.guild.me,o.guild.get_channel(o.staff),personal=True)
+        indexed=[]
+        if o.index.ready and o.pool and q.strip() and n>0 and (history or kind=="moderation"):
+            indexed=await o.index.search(q,kind,audience,exclude_mids,deeper)
+            if indexed:
+                # Never run a new live crawl on a database hit. Keep manually curated rules.
+                if not admin and kind not in ("review","moderation") and not re.search("규칙|규정|FAQ|봇|절차|방법",q,re.I):
+                    return indexed
+                history=False
+            elif (o.index.seeded or o.bot.traffic.paused() or kind=="moderation" or not o.cfg.get("index_auto",True)):
+                history=False
         priority = (
             await self.forums.lookup(q, kind, n, audience=audience) if history and o.pool else []
         )
@@ -493,6 +512,7 @@ class Knowledge:
             if row.get("mid") in ev.excluded:
                 continue
             if row["source"] > 0:
+                if o.index.ready and row.get("mid") in o.index.blocked:continue
                 ch = o.guild.get_channel(row["source"])
                 if not self.allowed(ch, row.get("scope", "public")):
                     continue
@@ -505,6 +525,8 @@ class Knowledge:
                 if "scope" in row and (cfg.get("scope") != row["scope"] or cfg.get("label") != row["label"]):
                     continue
                 if not admin:
+                    from .membership import admit
+                    if o.index.ready and not admit(o,ch):continue
                     if cfg.get("scope") == "admin" or ch.id in o.cfg.get("source_removed", []):
                         continue
                     if ch.id not in access:
@@ -548,6 +570,10 @@ class Knowledge:
             ranked = sorted(ranked + extra, reverse=True)
         best = (priority + [x[2] for x in ranked])[:n]
         if not history or not o.pool or not q.strip() or n <= 0:
+            if indexed:
+                chosen={x["mid"] for x in indexed}
+                curated=[d for d in best if d.get("mid") not in chosen and (admin or d["label"] in ("규정","FAQ","심사","질문 기준","캐검 기준"))]
+                return indexed+curated[:4]
             return best
         batch=None
         if extended and ev.words and ev.category != "bot":
@@ -607,7 +633,7 @@ class Knowledge:
         keep = min(len(best), max(0, n - min(len(live), max(1, n - 1))))
         return (best[:keep] + live + best[keep:])[:n]
 
-    async def enrich(self, payload, kind):
+    async def enrich(self, payload, kind, *, destination=None):
         if not self.ops.pool:
             return payload
         data = payload["input"][1]["content"]
@@ -620,7 +646,10 @@ class Knowledge:
             # 일일 브리핑에는 이미 여러 채널을 조사한 결과가 포함돼 있다.
             return payload
         topic = focus(user)
-        docs = await self.search(topic, kind, local=False, n=3)
+        from .audience import Audience
+        audience=Audience(self.ops.guild.me,destination) if destination else None
+        docs = await self.search(topic,kind,local=False,n=3,audience=audience)
+        docs=[d for d in docs if self.usable(d,audience=audience)]
         if kind in ("event", "npc"):
             docs = [d for d in docs if not d.get("live") or d["reliable"]]
         if docs:

@@ -20,13 +20,16 @@ def references(gid, docs, question=""):
     for d in docs:
         if d["source"]<=0 or not d.get("mid"):
             continue
-        if words and not match_score(words,d["body"]):
+        if not d.get("indexed") and words and not match_score(words,d["body"]):
             continue
         if d.get("priority") and category(question) not in ("","character","group"):
             continue
         name = ("댓글" if d.get("thread") and d["thread"]!=d["mid"] else
                 "신청서" if d.get("priority") else "포스트" if d.get("forum") else
                 "스레드" if d.get("thread") else "회원 자료" if d.get("label") in KINDS else "원문")
+        if d.get("indexed"):
+            label=re.sub(r"[^가-힣a-zA-Z0-9 /._·-]","",d["title"])[:50].strip()
+            name=f"{label or '원문'} · {d['stamp']}"
         url = link(gid,d)
         if URL.fullmatch(url) and all(v != url for _,v in result):
             result.append((name,url))
@@ -37,10 +40,14 @@ def references(gid, docs, question=""):
 
 def attach_links(text, links):
     parts = []
+    seen=set()
     for label,url in links:
-        if label not in LABELS or not URL.fullmatch(url):
+        if (label not in LABELS and not re.fullmatch(r"[가-힣a-zA-Z0-9 /._·-]{1,50} · \d{4}-\d\d-\d\d",label)) or not URL.fullmatch(url) or url in seen or url in text:
             continue
-        line = f"[{label} {len(parts)+1}]({url})"
+        seen.add(url)
+        if not label:
+            continue
+        line = f"[{label} {len(parts)+1}]({url})" if label in LABELS else f"[{label}]({url})"
         candidate = text+"\n-# 참고 · "+" · ".join(parts+[line])
         if len(candidate.encode("utf-16-le"))>3900:
             break
@@ -50,7 +57,7 @@ def attach_links(text, links):
 
 def descriptors(docs):
     # 관리실 검토 중에는 자료 본문을 복제하지 않고 권한 재검사에 필요한 정보만 저장한다.
-    keys = ("source","mid","scope","label","forum","thread","priority","version","unlisted","open_chat","live","ids","term","evidence")
+    keys = ("indexed","loaded","token","source","mid","scope","label","forum","thread","priority","version","unlisted","open_chat","live","ids","term","evidence")
     return tuple({k:d[k] for k in keys if k in d} for d in docs if d["source"]>0)
 
 
@@ -79,6 +86,8 @@ async def verify(o,b,ch):
     if not ch.permissions_for(user).view_channel:
         raise Notice("질문자가 현재 이 채널에 접근할 수 없어요.")
     audience = Audience(user,ch)
+    if not await o.index.confirm(b.get("sources",()),audience):
+        raise Notice("승인 대기 중 근거가 수정 또는 삭제됐어요. 최신 자료로 다시 확인해 주세요.")
     for doc in b.get("sources",()):
         if not o.kb.usable(doc,audience=audience):
             raise Notice("출처 또는 열람 권한이 달라졌어요. 답변과 근거를 다시 확인해 주세요.")

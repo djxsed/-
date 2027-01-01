@@ -73,6 +73,19 @@ async def signals(o, internal=False, audience=None):
     samples = []
     used = set()
     old = Counter(w for item in past for w in tokens(item))
+    if getattr(getattr(o,"index",None),"ready",False):
+        from .membership import permitted
+        ids=[ch.id for ch in o.guild.channels if permitted(o,ch,audience)]
+        if ids:
+            records=await o.pool.fetch("""SELECT DISTINCT ON (d.parent) d.parent,d.body,d.mid,d.room
+              FROM academy_events.search_docs d JOIN academy_events.search_rooms r USING(guild,parent,room)
+              WHERE d.guild=$1 AND d.parent=ANY($2::bigint[]) AND NOT r.removed AND length(d.body)>40
+              AND d.stamp>now()-interval '14 days' ORDER BY d.parent,d.mid DESC""",o.gid,ids)
+            for x in records:
+                label=o.cfg.get("sources",{}).get(str(x["parent"]),{}).get("label","일반")
+                if label in allowed and x["room"] not in o.index.blocked and x["mid"] not in o.index.blocked:
+                    s=cleaned(x["body"],175)
+                    if s:samples.append((sum(old[w] for w in tokens(s)),x["parent"],label,s))
     for d in docs:
         if d["label"] not in allowed or d.get("scope","public")!="public" or d["source"]<=0:
             continue

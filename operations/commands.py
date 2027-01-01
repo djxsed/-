@@ -487,6 +487,9 @@ class Commands:
         if 유형 == "제외":
             d.pop(key, None)
         else:
+            from .membership import admit
+            if scope=="public" and not admit(self,채널,register=True):
+                raise Notice("등록할 수 없는 보호 구역이거나 인증 역할·봇의 기록 보기 권한이 없어요. /검색 설정에서 인증 역할을 확인해 주세요.")
             if not self.kb.allowed(채널, scope):
                 if 채널.id in (self.staff, self.cfg.get("logs")) or 채널.category_id in (
                     1480156101122199754, 1366194804802715728, self.cfg.get("category") or -1
@@ -622,7 +625,7 @@ class Commands:
         안건: ac.Range[str, 1, 800] | None = None,
         제안번호: ac.Range[int, 1, 10] | None = None,
         변경값: ac.Range[str, 1, 450] = "",
-        대상채널: discord.TextChannel | None = None,
+        대상채널: discord.TextChannel | discord.ForumChannel | discord.CategoryChannel | discord.Thread | None = None,
         대상자: discord.Member | None = None,
         역할: discord.Role | None = None,
         공지채널: discord.TextChannel | None = None,
@@ -646,7 +649,9 @@ class Commands:
         if 티켓 and (not self.tickets.valid(티켓) or 작업 not in actions.REVERSIBLE):
             raise Notice("유효한 티켓과 변경 작업을 골라 주세요.")
         if 작업=="실행계획":
-            if not self.cfg.get("autonomy") or not self.steward.ready:
+            from .executor import compile_request
+            exact=await compile_request(self,안건,target=대상채널,role=역할,member=대상자)
+            if not exact and (not self.cfg.get("autonomy") or not self.steward.ready):
                 raise Notice("먼저 /자동화 자율운영에서 자동을 켜 주세요.")
             from .blueprint import make
             from . import budget
@@ -656,7 +661,7 @@ class Commands:
                 if await self.pool.fetchval("SELECT 1 FROM academy_events.initiatives WHERE guild=$1 AND origin=$2",self.gid,origin):
                     raise Notice("이미 등록한 작업이에요. /자동화 자율운영에서 진행 상태를 확인해 주세요.")
             with budget.scope(self):
-                b=await make(self,안건,target=대상채널,context=focus)
+                b=exact or await make(self,안건,target=대상채널,context=focus)
             jid=await actions.create(self,"meeting",i.user.id,b,origin)
             await reply(i,f"관리실 검토 #{jid}에서 단계를 확인하고 계획 실행을 눌러 주세요." if jid else "이미 검토판에 등록된 제안이에요.")
             return

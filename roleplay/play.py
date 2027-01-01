@@ -595,7 +595,7 @@ class Engine:
             self.pictures.plan(s, payload)
         ops = getattr(self, "ops", None)
         if ops:
-            payload = await ops.kb.enrich(payload, "npc")
+            payload = await ops.kb.enrich(payload, "npc",destination=s.channel)
         if s.automatic and ops:
             model = ops.router.default("npc")
             if model in (FREE_MODEL, *FREE_MODELS) and not ops.router.config("npc").get("backup"):

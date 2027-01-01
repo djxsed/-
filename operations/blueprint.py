@@ -32,7 +32,34 @@ def legal(o,ch,d):
     return ops
 
 
-async def make(o,idea,*,target=None,context=""):
+async def reviewed(o,b):
+    from .executor import freeze
+    target=o.guild.get_channel_or_thread(b["target"])
+    if not target or not scoped(o,target): raise Notice("현재 운영 범위에 해당하는 대상이 없어요.")
+    steps=[]
+    for x in b["steps"]:
+        op=x["op"]
+        if op not in WRITE or op not in legal(o,target,{}): raise Notice("현재 실행할 수 없는 단계예요.")
+        s=dict(op=op,target=target.id,name=target.name,value=x["value"],creative=True)
+        if op=="채널생성":
+            s.update(parent=target.category.id,category=target.category.name)
+        if op in {"역할생성","채널생성"}:
+            s["value"]="활동-"+re.sub(r"[^가-힣a-zA-Z0-9-]","",s["value"])[:26]
+        if op=="저속모드": s["value"]=int(s["value"])
+        if op=="자동안내": s.update(trigger=x["trigger"],name=target.name+" · 질문 "+x["trigger"])
+        steps.append(s)
+    result=await freeze(o,steps,b["summary"])
+    result["cause"]=b.get("cause","")
+    return result
+
+async def make(o,idea,*,target=None,context="",automatic=False):
+    from .executor import compile_request
+    from .intent import detect
+    if not automatic:
+        literal=await compile_request(o,idea,target=target)
+        if literal:return literal
+    elif detect(idea):
+        raise Notice("대상과 변경값이 정해진 작업은 승인 카드의 고정 단계로만 실행해요.")
     goal=clean(idea,480)
     if not goal or RISK.search(goal):
         raise Notice("민감한 조치는 자동 실행 계획에 넣지 않아요.")
@@ -47,6 +74,9 @@ async def make(o,idea,*,target=None,context=""):
         raise Notice("이 범위에서 사용할 수 있는 관리 작업이 없어요.")
     stats,_=await signals(o)
     payload={"개선목표":goal,"참고사항":clean(context,270),"서버현황":stats,"대상별도구":[[str(n),ch.name,tools[n]] for n,ch in enumerate(candidates)]}
+    payload["역할·설정"]={"일반역할":[x.name[:40] for x in getattr(o.guild,"roles",[]) if not x.managed and not x.permissions.administrator][:40],
+        "구조변경":o.cfg.get("auto_structure",False),"대상범위":o.cfg.get("auto_scope","서버"),
+        "현재주제와저속초":[[i,(ch.topic or "")[:90],ch.slowmode_delay] for i,ch in enumerate(candidates) if isinstance(ch,discord.TextChannel)]}
     schema=obj(room=enum([str(i) for i in range(len(candidates))]),reason=STR,
                steps=many(obj(op=enum(allowed),value=STR,trigger=STR),1,4))
     result=await o.router.ask("meeting",
@@ -87,9 +117,10 @@ async def make(o,idea,*,target=None,context=""):
     steps.sort(key=lambda s:sequence.index(s["op"]))
     if not steps:
         raise Notice("실행 가능한 단계가 없어 게시하지 않았어요.")
-    return dict(action="실행계획",summary=goal,combined=True,target=target.id,steps=steps,
+    body=dict(action="실행계획",summary=goal,combined=True,target=target.id,steps=steps,
                 cause=clean(result.get("reason"),200),solution="실행 후 실제 반응을 확인하고 다음 조치를 결정해요.",
                 proposal="",text="",replan=True)
+    return body if automatic else await reviewed(o,body)
 
 
 async def schedule(o,report):
@@ -109,10 +140,14 @@ async def schedule(o,report):
             continue
         with budget.scope(o):
             try:
-                b=await make(o,idea)
+                b=await make(o,idea,automatic=True)
             except budget.Exhausted:
                 return
             except (Notice,ValueError):
+                from .intent import detect
+                try:
+                    if detect(idea):continue
+                except Notice:continue
                 # 모델이 작업 계획을 만들지 못한 경우 다음 틱에서 근거를 먼저 조사한다.
                 target=next(iter(rooms(o,idea)),None)
                 if not target:

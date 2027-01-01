@@ -50,6 +50,19 @@ def finish(q, text, docs):
     """근거가 있는 프로필 항목은 요약이 빠뜨린 경우에만 짧게 보강한다."""
     text = str(text or "").strip()
     value = text
+    if docs and docs[0].get("indexed"):
+        import re as rx
+        primary=[d for d in docs if d.get("indexed") and d.get("primary")]
+        if not primary and rx.search(r"존재하지 않|공식.{0,15}아니|열리지 않|진행되지 않",value):
+            value="확인한 기록에는 관련 자료만 있어요. 원본의 공식 여부와 진행 결과는 아직 확인하지 못했어요."
+        if primary and category(q) in ("event","lore","rp"):
+            from .investigate import STAGES
+            for k in ("결말","진행","영향"):
+                if STAGES[k].search(value) and not UNCLEAR.search(value):continue
+                d=next((d for d in primary if k in d["facts"]),None)
+                if d and len(value)<770:
+                    line=next((s for s in d["body"].splitlines()[1:] if STAGES[k].search(s)),None)
+                    if line and line[:110] not in value:value+="\n"+k+" 기록 · "+line[:150]
     if HANDOFF.search(text):
         value = "\n".join(s for s in re.split(r"(?<=[.!?。])\s+|\n+",text) if s and not HANDOFF.search(s))
     if CLAIM.search(value):
@@ -125,4 +138,8 @@ def automatic(q,out,docs):
     result = finish(q,sanitized(text,1020),docs)
     if sensitive(result) or not sanitized(result):
         return clarify(q), []
+    if docs and docs[0].get("indexed"):
+        primary=[d for d in docs if d.get("primary")]
+        if ref and ref not in primary: primary.append(ref)
+        return result,primary[:6]
     return result, ([ref] if ref else [])

@@ -160,7 +160,7 @@ async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, e
             opts["allowed_mentions"] = discord.AllowedMentions(
                 users=False, roles=[role], everyone=False, replied_user=False
             )
-        msg = await ch.send(opts.pop("content"), **opts)
+        msg = await ch.send(**opts)
         await o.pool.execute(
             "INSERT INTO academy_events.posts VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING",
             o.gid,
@@ -168,6 +168,8 @@ async def post(o, kind, ch, text, actor, mode=None, key=None, attachment=None, e
             msg.id,
             kind,
         )
+    from .executor import verify_post
+    await verify_post(o,ch,msg,opts["content"])
     await o.audit(
         actor, kind + (" 수정" if edit else " 게시"), {"채널": ch.id, "게시": msg.id, **({"멘션역할": mention_role_id} if mention_role_id and not edit else {})}
     )
@@ -309,7 +311,7 @@ class Plans:
             "done": "실행 완료",
             "failed": "결과 확인 필요",
             "rejected": "거절",
-            "running": "처리 중",
+            "running": "처리 중","queued":"실행 대기","blocked":"실행 불가","partial":"부분 성공","cancelled":"취소",
         }
         text = f"**운영안 #{r['id']} · {b['action']} · {states[r['state']]}**  {ids}\n{b.get('reason', '')[:230]}\n"
         if "before" in b:
@@ -354,6 +356,19 @@ class Plans:
             "저속모드",
         ):
             raise Notice("관리자 검토가 필요한 작업이에요.")
+        from .ledger import adapt
+        step=adapt(b)
+        if apply and step and o.runs.ready and a not in POSTS:
+            key=f"plan:{r['id']}"
+            async with o.db.tx() as c:
+                ok=await c.fetchval("""UPDATE academy_events.auto_plans SET state='running',rev=rev+1,updated=now()
+                  WHERE guild=$1 AND id=$2 AND rev=$3 AND state='pending' RETURNING id""",o.gid,r["id"],r["rev"])
+                if not ok or not await o.runs.submit(key,[step],actor,c):
+                    raise Notice("이미 처리한 운영안이에요.")
+            record=await o.runs.run(key)
+            if automatic and record["state"]=="done" and a in {"FAQ","채널주제","저속모드","자동미니"}:
+                await o.steward.watch(a,"적용한 "+a+" 변경의 효과와 보완할 점을 확인해요.",origin=key,delay=15)
+            return
         claimed = await o.pool.fetchrow(
             """UPDATE academy_events.auto_plans SET state=$4,rev=rev+1,updated=now()
             WHERE guild=$1 AND id=$2 AND rev=$3 AND state='pending' RETURNING *""",
@@ -427,6 +442,9 @@ class Plans:
                     raise Notice("경고 카드에서 처리 결과를 확인해 주세요.")
             else:
                 await member.kick(reason=why + " " + v[:260])
+                try: await o.guild.fetch_member(member.id)
+                except discord.NotFound: pass
+                else: raise Notice("추방 후에도 대상이 서버에 있어요.")
         elif a == "채널삭제":
             before = b.get("before")
             await self.prepare(b)
@@ -435,11 +453,13 @@ class Plans:
             return await self.h.bin.stage(o.guild.get_channel(b["target"]), actor)
         elif a == "채널생성":
             ch = await o.guild.create_text_channel(v, reason=why)
+            if (await o.guild.fetch_channel(ch.id)).name!=v: raise Notice("생성 채널명 검증 실패")
             return f"새 채널 <#{ch.id}>"
         elif a == "역할생성":
             role = await o.guild.create_role(
                 name=v, permissions=discord.Permissions.none(), reason=why
             )
+            if (await o.guild.fetch_role(role.id)).name!=v: raise Notice("생성 역할 검증 실패")
             return f"새 역할 <@&{role.id}>"
         elif a in ("채널이름", "쓰기권한", "보기권한"):
             prev = b["before"]
@@ -458,12 +478,19 @@ class Plans:
                     {"허용": True, "거부": False, "초기화": None}[v],
                 )
                 await ch.set_permissions(role, overwrite=overwrites, reason=why)
+            actual=await o.guild.fetch_channel(ch.id)
+            if a=="채널이름":
+                if actual.name!=v: raise Notice("채널명 검증 실패")
+            elif getattr(actual.overwrites_for(role),"send_messages" if a=="쓰기권한" else "view_channel")!={"허용":True,"거부":False,"초기화":None}[v]:
+                raise Notice("권한 검증 실패")
         elif a == "프롬프트":
             notes = dict(o.cfg.get("notes", {}))
             if notes.get(b["feature"], "") != b["before"]:
                 raise Notice("지침이 변경됐어요.")
             notes[b["feature"]] = "" if v == "-" else v[:900]
             await o.configure(actor, {"notes": notes})
+            saved=await o.pool.fetchval("SELECT config FROM academy_events.ops WHERE guild=$1",o.gid)
+            if json.loads(saved).get("notes",{}).get(b["feature"])!=notes[b["feature"]]:raise Notice("저장 지침 검증 실패")
         elif a == "패널수정":
             if o.cfg.get("panel_body", "") != b["before"]:
                 raise Notice("패널이 바뀌었어요.")

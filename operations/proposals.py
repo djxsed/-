@@ -57,6 +57,8 @@ async def validate(o, b):
 
 
 async def plan(o, idea):
+    from .executor import compile_request
+    if exact:=await compile_request(o,idea): return exact
     from .history import passage
     from .blueprint import make, BROADCAST, RISK
     if (o.cfg.get("autonomy") and o.steward.ready and not BROADCAST.search(idea)
@@ -199,6 +201,8 @@ async def open_idea(i, batch, num):
             try:
                 b = await plan(o, idea)
             except Notice as exc:
+                from .intent import detect
+                if detect(idea): raise
                 b = dict(
                     summary=idea,
                     action="개발",

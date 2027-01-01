@@ -152,7 +152,7 @@ class Moderation:
         try:
             async with self.slots:
                 refs = await o.kb.search(
-                    title(rule) + " 금지 규칙", "qa", local=False, n=2, history=False
+                    title(rule) + " 금지 규칙", "moderation", local=False, n=2, history=False
                 )
                 out = await o.router.ask(
                     "server",

@@ -21,6 +21,7 @@ def now():
 
 
 def usable(o, ch):
+    from .membership import admit
     if not ch or isinstance(ch, discord.PartialMessageable):
         return False
     if isinstance(ch, discord.Thread):
@@ -41,7 +42,7 @@ def usable(o, ch):
         and o.cfg.get("sources",{}).get(str(ch.id),{}).get("label") not in {"제외","회의","사례"}
         and ch.id not in o.cfg.get("source_removed",[])
         and o.cfg.get("discovery_channels",{}).get(str(ch.id))!="제외"
-        and public(ch)
+        and admit(o,ch) and public(ch)
     )
 
 
@@ -553,7 +554,8 @@ class Daily:
         for table, kind in (("mod_cases", "case"), ("auto_plans", "plan")):
             await o.pool.execute(
                 f"""UPDATE academy_events.{table} SET state='failed',rev=rev+1,message=NULL,outcome='중단됨 · 실제 처리 상태를 확인해 주세요.'
-                WHERE guild=$1 AND state IN ('running','contact') AND updated<now()-interval '10 minutes'""",
+                WHERE guild=$1 AND state IN ('running','contact') AND updated<now()-interval '10 minutes'
+                AND NOT EXISTS(SELECT 1 FROM academy_events.exec_runs er WHERE er.guild=$1 AND '{table}'='auto_plans' AND er.origin='plan:'||{table}.id)""",
                 o.gid,
             )
             for r in await o.pool.fetch(

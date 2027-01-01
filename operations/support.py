@@ -38,7 +38,7 @@ def grounded(out, docs, q):
         return False
     if category(q) in ("event","species","character","group","lore"):
         words = focus_words(q)
-        if words and not specific(words,doc["body"]):
+        if words and not (doc.get("indexed") and doc.get("primary")) and not specific(words,doc["body"]):
             return False
     if REVIEW.search(q) or FINDINGS.search(out["answer"]):
         return False
@@ -48,7 +48,7 @@ def grounded(out, docs, q):
         return False
     quote = compact(out.get("quote",""))
     names = focus_words(q)
-    return bool(len(quote)>=6 and names and specific(names,doc["body"])
+    return bool(len(quote)>=6 and names and (specific(names,doc["body"]) or doc.get("indexed") and doc.get("primary"))
                 and quote in compact(doc["body"].split("]",1)[-1]) and sanitized(out["answer"]))
 
 
@@ -593,13 +593,17 @@ class Support:
                 ):
                     return
                 evidence = f"review:{approved}"
-            if not await o.pool.fetchval(
-                "INSERT INTO academy_events.tasks VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING job",
-                o.gid,
-                f"restore:{evidence}:{role.id}",
-            ):
-                return
-            await member.add_roles(role, reason=f"검증된 본인 역할 복구 · {evidence}")
+            key=f"restore:{evidence}:{role.id}"
+            reserve="INSERT INTO academy_events.tasks VALUES($1,$2) ON CONFLICT DO NOTHING RETURNING job"
+            if o.runs.ready:
+                async with o.pool.acquire() as conn,conn.transaction():
+                    if not await conn.fetchval(reserve,o.gid,key):return
+                    await o.runs.submit(key,[dict(op="역할지급",role=role.id,uid=member.id,value=True,before=False)],member.id,conn)
+                if (await o.runs.run(key))["state"]!="done":return
+            else:
+                if not await o.pool.fetchval(reserve,o.gid,key):return
+                await member.add_roles(role,reason=key)
+                if role not in (await o.guild.fetch_member(member.id)).roles:return
             await o.audit(member.id, "역할 복구", {"역할": role.id, "기록": evidence})
             return f"기록을 확인해서 **{role.name}** 역할을 다시 드렸어요. 지금은 잘 보이시나요?"
         except (Notice, discord.HTTPException, OSError, TimeoutError):
@@ -686,6 +690,7 @@ class Support:
                         docs = await o.kb.search(q, "qa", audience=audience,n=7,
                                                  exclude_mids={x.id for x in msgs})
                         docs = [d for d in docs if not d.get("live") or d.get("reliable")]
+                        o.index.remember(uid,docs)
                         version = o.kb.rev
                         if m.id in self.h.deleted:
                             return
@@ -720,7 +725,7 @@ class Support:
                             )
                         if m.id in self.h.deleted:
                             return
-                if (o.kb.rev != version and any(d.get("source") for d in docs)) or not all(o.kb.usable(d, audience=audience) for d in docs):
+                if not await o.index.confirm(docs,audience) or (o.kb.rev != version and any(d.get("source") for d in docs)) or not all(o.kb.usable(d, audience=audience) for d in docs):
                     out, docs = None, []
                 if not o.cfg.get("qa_chat", True) or any(x.id in self.h.deleted for x in msgs):
                     return

@@ -129,6 +129,7 @@ class Quarantine:
                     sync_permissions=True,
                     reason=f"관리자 삭제 대기 · {actor}",
                 )
+                moved=await o.guild.fetch_channel(ch.id)
                 if (
                     not moved
                     or moved.category_id != BIN

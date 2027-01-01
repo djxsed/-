@@ -546,6 +546,7 @@ class Director:
         *,
         locked=False,
         cache_id=None,
+        audience_room=None,
         model_max=False,
     ):
         ops = getattr(self.rp, "ops", None)
@@ -608,7 +609,8 @@ class Director:
             if ops:
                 if task in ("turn", "plan", "beat", "bulletin", "summary"):
                     payload = await ops.kb.enrich(
-                        payload, "public" if feature == "meeting" else feature
+                        payload, "public" if feature == "meeting" else feature,
+                        destination=ops.guild.get_channel_or_thread(audience_room) if audience_room else None
                     )
                 answer = await ops.router.request(
                     feature, payload, original=model, exact=model if locked else None
@@ -950,7 +952,7 @@ class Director:
                         BEAT,
                         1850,
                         locked=e.model_locked,
-                        cache_id=e.eid,
+                        cache_id=e.eid,audience_room=getattr(r,'thread',None),
                     )
                 except Notice as exc:
                     if not free_only or not any(
@@ -1145,7 +1147,7 @@ class Director:
                 schema,
                 budget,
                 locked=e.model_locked,
-                cache_id=e.eid,
+                cache_id=e.eid,audience_room=getattr(r,'thread',None),
                 model_max=e.output_tokens == -1,
             )
 

@@ -52,6 +52,11 @@ class Operations(Commands):
         self.center = Center(self)
         from .autonomy import Steward
         self.steward = Steward(self)
+        from .ledger import Runs
+        from .indexer import Index
+        from .console import Console
+        self.runs, self.index = Runs(self), Index(self)
+        self.console = Console(self)
         bot.rp.ops = self
         bot.rp.engine.ops = self
 
@@ -109,7 +114,10 @@ class Operations(Commands):
                 self.db, self.pool = db, db.pool
                 await self.steward.install()
                 await self.kb.archive.install()
+                await self.runs.install()
+                await self.index.install()
             except Exception as exc:
+                self.pool=None
                 log.error("운영 설정 로드 보류 · %s", type(exc).__name__)
                 return
             self.kb.invalidate()
@@ -124,6 +132,7 @@ class Operations(Commands):
             for t in [
                 self.worker,
                 self.interval_worker,
+                self.index.worker,
                 *self.center.tasks,
                 *self.tickets.work.values(),
                 *self.source_batches.values(),
@@ -136,6 +145,7 @@ class Operations(Commands):
         if self.pool:
             try:
                 await self.flush()
+                if self.index.ready: await self.index.flush()
             except Exception:
                 log.warning("종료 집계 저장 실패")
 
@@ -199,6 +209,7 @@ class Operations(Commands):
                     conn=c,
                 )
             self.cfg = result
+            self.index.last_seed=0
             if "category" in patch and patch["category"]:
                 await self.baseline()
             self.kb.invalidate()
@@ -634,12 +645,13 @@ class Operations(Commands):
                     await self.flush()
                     self.center.tick()
                     self.steward.tick()
-                    self.kb.archive.tick()
+                    self.index.tick()
+                    self.center.spawn(self.runs.tick())
                     await self.bump()
                     await self.auto_review()
                     stale = await self.pool.fetch(
                         """UPDATE academy_events.jobs SET state='uncertain',rev=rev+1
-                        WHERE guild=$1 AND state='running' AND updated<now()-interval '10 minutes' RETURNING *""",
+                        WHERE guild=$1 AND state='running' AND NOT (body ? 'frozen' OR body ? 'ledger_apply') AND updated<now()-interval '10 minutes' RETURNING *""",
                         self.gid,
                     )
                     for j in stale:

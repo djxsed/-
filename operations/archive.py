@@ -106,7 +106,7 @@ class Archive:
         _,end,ts=self.walk.get(cid,(None,False,None))
         return end and ts and datetime.now(timezone.utc)-ts<timedelta(hours=12)
 
-    async def page(self,ch):
+    async def page(self,ch,strict=False):
         async with self.lock:
             cid=ch.id
             if self.done(cid) or not self.kb.discovery.available():
@@ -115,10 +115,18 @@ class Archive:
             try:
                 rows=[t async for t in ch.archived_threads(limit=100,before=cursor)]
             except ERRORS as exc:
+                if strict: raise
                 self.kb.history.failed(exc)
                 return []
             last=getattr(rows[-1],"archive_timestamp",None) if rows else None
             end=len(rows)<100 or not isinstance(last,datetime) or bool(cursor and last>=cursor)
+            # A complete walk already indexed all earlier pages. Stop the next incremental
+            # walk at a fully known page, but never truncate an interrupted first walk.
+            if self.ready and strict and not end and cursor is None and self.walk.get(cid,(None,False))[1]:
+                ids=[t.id for t in rows]
+                existing=await self.o.pool.fetchval("""SELECT count(*) FROM academy_events.archive_titles
+                  WHERE guild=$1 AND parent=$2 AND thread=ANY($3::bigint[])""",self.o.gid,cid,ids)
+                if existing==len(ids):end=True
             good=[t for t in rows if eligible(self.kb,ch,t)]
             if ch.id in self.kb.deleted or ch.id in self.o.cfg.get("source_removed",[]) or (
                     self.o.cfg.get("sources",{}).get(str(ch.id),{}).get("scope")=="admin"):

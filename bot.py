@@ -20,50 +20,58 @@ from discord import app_commands
 APP_ROOT = Path(__file__).resolve().parent
 BUILD_MODE = "모듈형"
 # ACADEMY_READY
-# R24 호환 경로. 정상적인 패키지 폴더의 수정본에는 손대지 않는다.
-# 값은 배포한 R24 파일 지문과 교체 가능한 이전 기본 파일 지문이다.
+# R25 호환 경로. 정상적인 패키지 폴더의 수정본에는 손대지 않는다.
+# 값은 배포한 R25 파일 지문과 교체 가능한 이전 기본 파일 지문이다.
 _MODULES = {
-    "actions.py": ('8113a89dd189f85de19f4c10f6ba0c4b87be9a097f6150b44edf9c901dec1fb3', ('10ff480f17ee39cf4bd1d7ce1c3538a812102389426feb9319c419ba9141c9d5', '8849c79dd64feb5e0d5b32aadd40dbfd5169de1c7f02ac5969514268aad67965', '89bff2cfe25dc772d2a30f41ea5a5546801f64f07a1328a609451d3d1de57a3f', 'bd28d857af4a9250706378a0e16c66cf24b1b31c716894239a725e9d95537f2b')),
-    "answer_sources.py": ('987963939e0edbe590da85767629ad198726862d0dc31b6ed37490ce8d6cc03b', ('d0cfab980de298a337c85ea1cd5ab65ffede0497fc31a669fe9d09bcf01b272d', 'f21b278cd5e31337b51b87db92eb3dbc1df81ee6dc29bec7fde5c4ab87caf110', 'feed70e3e53b950b426eef623549eccc908d1c707a8141094ff3285c8f726a8f')),
-    "archive.py": ('b79cee8750dc8cadcf7933d505f998b3671dd151976ea63e5fceba471c6441ff', ()),
+    "actions.py": ('ee03e842e5dbbbe7abcd3b11c4e22787509fa85c3cf231ea7727203e3f9906d8', ('10ff480f17ee39cf4bd1d7ce1c3538a812102389426feb9319c419ba9141c9d5', '8113a89dd189f85de19f4c10f6ba0c4b87be9a097f6150b44edf9c901dec1fb3', '8849c79dd64feb5e0d5b32aadd40dbfd5169de1c7f02ac5969514268aad67965', '89bff2cfe25dc772d2a30f41ea5a5546801f64f07a1328a609451d3d1de57a3f', 'bd28d857af4a9250706378a0e16c66cf24b1b31c716894239a725e9d95537f2b')),
+    "answer_sources.py": ('3d6ddd816c81d822e40ed64d66aad551278d02762887599dfbd5776c1977392e', ('987963939e0edbe590da85767629ad198726862d0dc31b6ed37490ce8d6cc03b', 'd0cfab980de298a337c85ea1cd5ab65ffede0497fc31a669fe9d09bcf01b272d', 'f21b278cd5e31337b51b87db92eb3dbc1df81ee6dc29bec7fde5c4ab87caf110', 'feed70e3e53b950b426eef623549eccc908d1c707a8141094ff3285c8f726a8f')),
+    "archive.py": ('3f0a2b7cf58eb24b175160434c0d6f3785ffe59274b1575c4601c167f528b2c8', ('b79cee8750dc8cadcf7933d505f998b3671dd151976ea63e5fceba471c6441ff',)),
     "audience.py": ('dfab11cf5d92f2affc8e32c93698bddfc6b5ca69503c588006a97fcb4785da10', ('b3e859d6c9886089acd74e0187f0336f7e5842183c3a0666cb5ff7375a0ab449', 'bf310a79a7f6ccf6dce3a594bfc3fdd0e656660f0921e44518131606362f50c0')),
-    "autonomy.py": ('7eb4ad57fef33e42163b34dc3e54663844ccfa901d3dee2cc2cd1a400204910a', ('6ae011f93304c201da1befe0e9983a1064abfb8f04464e124725e02729c5cd26',)),
-    "blueprint.py": ('817d495c674f9583ecad6894c559d47165004fd50d90346a9fbc9d7fc55afcc7', ()),
+    "autonomy.py": ('cf70aab143b8c4403098fa37b79166acfa00fa5c8b6f4f39d6892740cdd10350', ('6ae011f93304c201da1befe0e9983a1064abfb8f04464e124725e02729c5cd26', '7eb4ad57fef33e42163b34dc3e54663844ccfa901d3dee2cc2cd1a400204910a')),
+    "blueprint.py": ('94206a3c3de2712b4df64b685391ddf659ee65a9126d0ef0036f1485d0fc40b4', ('817d495c674f9583ecad6894c559d47165004fd50d90346a9fbc9d7fc55afcc7',)),
     "budget.py": ('a47c58fd5eacfacc03b56e9a60cef9bc790349f032312de89b7ac0d597c3fc5e', ()),
-    "center.py": ('aba402515bbb624e5ee2f51d91bc4425a372405d302638774a59793ce1c74f5c', ('375b1d7fef9b838164ba10f9a0f2f7d78c29ab5da1aaed4a974921b7ac3cfbfd', '48a58003e7d58e8f60d2bef4af08185b366fb00f8c5981ce74e66d5870c960fb', '69d1e98d5581bb495c0243e7cd9ddee88201f0b32825fa60bdac8affe78bdafd', '94e11d800579343bc80037a88450412af635050dd4fda796b5714146ce676eae', 'b51de817de9e98561d48fa4a510cbb94ac25a775c26463c2df8c7e8a4522d3ef')),
-    "commands.py": ('d357958f8fda897bea2b587c64e0e6ae5a9e799864fc02b08da841ca9aac23c8', ('b87bfe9d5e915cbf0f2522b86fdb8e645816996fc581d9e1359a92b228598fb3', 'd0460c25a01e12f5eb99833e439a9840b8ac84505530935bb82c97ad7fa4e85f', 'eae7eedc45425f811b020fbc582bcb524f10dbae8f59a07f87c02c1ae4056295', 'f8c9d893a2332b60a0d01ee99dfd448e5dc9b446a0927b6c89105b5ea9b64d5b')),
+    "center.py": ('53733ef4c249a1954c9e5368b25687852a28a1bbc3c7c5de1ba397605758f3f0', ('375b1d7fef9b838164ba10f9a0f2f7d78c29ab5da1aaed4a974921b7ac3cfbfd', '48a58003e7d58e8f60d2bef4af08185b366fb00f8c5981ce74e66d5870c960fb', '69d1e98d5581bb495c0243e7cd9ddee88201f0b32825fa60bdac8affe78bdafd', '94e11d800579343bc80037a88450412af635050dd4fda796b5714146ce676eae', 'aba402515bbb624e5ee2f51d91bc4425a372405d302638774a59793ce1c74f5c', 'b51de817de9e98561d48fa4a510cbb94ac25a775c26463c2df8c7e8a4522d3ef')),
+    "commands.py": ('39e6730d57f3d014a211dbb5e737ce077d417f8b0cb58fedf3bc37fe8c79d30d', ('b87bfe9d5e915cbf0f2522b86fdb8e645816996fc581d9e1359a92b228598fb3', 'd0460c25a01e12f5eb99833e439a9840b8ac84505530935bb82c97ad7fa4e85f', 'd357958f8fda897bea2b587c64e0e6ae5a9e799864fc02b08da841ca9aac23c8', 'eae7eedc45425f811b020fbc582bcb524f10dbae8f59a07f87c02c1ae4056295', 'f8c9d893a2332b60a0d01ee99dfd448e5dc9b446a0927b6c89105b5ea9b64d5b')),
     "community.py": ('e68db42cee461d174622f1a6c82ed2cb2f580e322f1006b8223a7ad99d335149', ('47af33c7dead18c6563f784f1f1bb9113024f37494e57e7809ff949c4326e85d', '8af744645537abe011f73ea504c8516c5a3a59ebba5d69ea7662904c32fe1b21')),
-    "daily.py": ('452bb2b452af49090fd2aaa9d4257953ad2391a7b3ff38c9ee76596ec9c5b80c', ('068885142c642822cef3e85f36b32f32f285ecaa7f78687a3bcd797d8928e700', '2ae91272a2bb9e72fe725b335efdecf74b0d29d2fd8bd78eb50e86d6b87fe1fe', 'e1e79f8138a8e0ef1eaf577a0f5975d080e39c3e5e22e8b40d1b8e7b4cbe4f13')),
-    "discovery.py": ('a1170bc126e2a0166cf0db7dcdcd0701c4dafb0567ac40ad72db26b0a95fcee4', ('4482d12cd779a1d069f1cc6f10a863cf136ee47775e75bb6dbd7bae75c701394', '8161f8cc1d26de597fd1a6a744ee5ffe4d6475c2dd0a0fa8b48c70d6404d1c87', '8850d19faf55887b365c237085ae8f1fdbba5f39694d6421583e090034f5d7bc', 'b5b52e6433547b9c8ab6a16a91641b45b41e8675ca2d65b890c40618533b3455')),
+    "console.py": ('8aa0ac4911aaedfe4bc12aa110dd3064e7d7ba4098afc05d80115f623e1e8e07', ()),
+    "daily.py": ('c0e67429e765af6184d30d2fc84b1039bbdfd016bbcd99cbae23a9219ec67e41', ('068885142c642822cef3e85f36b32f32f285ecaa7f78687a3bcd797d8928e700', '2ae91272a2bb9e72fe725b335efdecf74b0d29d2fd8bd78eb50e86d6b87fe1fe', '452bb2b452af49090fd2aaa9d4257953ad2391a7b3ff38c9ee76596ec9c5b80c', 'e1e79f8138a8e0ef1eaf577a0f5975d080e39c3e5e22e8b40d1b8e7b4cbe4f13')),
+    "discovery.py": ('f1e99edf5c8e5a266722011c46da7231559b05720ce572bc48ab9e826ccf074f', ('4482d12cd779a1d069f1cc6f10a863cf136ee47775e75bb6dbd7bae75c701394', '8161f8cc1d26de597fd1a6a744ee5ffe4d6475c2dd0a0fa8b48c70d6404d1c87', '8850d19faf55887b365c237085ae8f1fdbba5f39694d6421583e090034f5d7bc', 'a1170bc126e2a0166cf0db7dcdcd0701c4dafb0567ac40ad72db26b0a95fcee4', 'b5b52e6433547b9c8ab6a16a91641b45b41e8675ca2d65b890c40618533b3455')),
+    "executor.py": ('23d7e291cd9281a632a683df54d26670d5b20a030b614f1656bbc67d28764278', ()),
     "forums.py": ('c797880f0b4e7e85b8b03df8e8a4989a2415c26aad575299f58310e9a7843453', ('1dcb4ad92457085359505f976d8846198c7990341d32ab864168be965dab7a30', '3e40e6b633f2f2340168f9bdf474ce16074d9084794a67127b412f0c2564368f', '6f95a4f168d7cc524533ad075a8c52c6fb8af6284ba7da72c6447709eb40af8a', 'baa7a6e651c117f2bfefaf411d269cfed84260354a187fe1ea0fbfdfbb5fadb4')),
     "handbook.py": ('52f41fd847aa108604fe31f017e42e316c4012cc3955d6811a01e3d58b007cc4', ('23a7690b9cd0b3274a2a82d1ae1be858989571900994480f7e4a4110a25fa497', '492cb5641dc8cc6b5a0d967bdc080354f18dfc2eb01237902f6647b02959a02a', '74026711571f6ac1ff3dd6756eb04e2b7bdf9de804e940ff1d5cec22fa62b993', 'a0f04fbdb849151d00a1bd1b6fe3d45f7c154633d8b5aefcd9e68d6ae2b1120d', 'f0fd13fde73702248d926511a12d1c1b8632d3d694d8331030d979faf3420bdc')),
     "history.py": ('9473f9c48c685f811d08f70884eef66dfe2a4d4c753b094b18e87d2e4ea91d46', ('3f298cfaae50352a8b2a33bf649edcd226b2d349e8af4c0884d8967f4da960f1', '61afedbcd2a3190149f0dd4db63c22b96fe486543bb706651fcbf787c5540912', '8a0031291d2c32daec4dc10ba946a4a91331d61876598787930d04e14e327dec', 'd9889020327304f15d3b0b2108db62708bf302fc3277449c19399d702d4f5a11', 'e77955aee9efacf8928bc8d64206d0cd148eb603e81d0c215ce716a53b4a5961')),
-    "knowledge.py": ('ff492d1c9d96b30d7490bd8388cd4cc56b75b551653d2938f84ae70dd144971b', ('7b329cadcf93023ee5933154a70adf89b90684e1909627bbeaceae9b7e86b7ff', 'a2a65e067225e2c92ce165565eb5e0a25176eae8b0aa524bb3157ebd30ba3d32', 'ac3cbd6b7f008ad36e9c95958ac4e97bfb7af87dfe402ac89cd5dddaaf1f270e', 'c05377d8deec326ad0751106f5fce6641863238282617513c0ed9fa9c4055c74', 'c410a043c683ca3d3fe6a7aa9e23897fecb4c44593647c2ae58993198253d0c4', 'ec4684b8f6aeeb1a364cd96dd85ff1c14b5ef8e8669d48abea33e038fdb62248')),
-    "models.py": ('35af9455fd19a0aa845d573fad84466441ff912f3ab616929761d9ad4e163597', ('2840f33cbab77270a4db6be0a464406f0df2c980528a0e4077b9c7931fa72ed7', '32d2bea1210dc1f6879520a537ce83e8b2ad06822c999f5a449b8d44d0f15d84', '4373d0208da60114ca8720cd0a7270769f2cb0a569f54f176358ee7bdec99366', '62e76a9642805ae67f24a63f54b2336de3ac3f9d1f0785cee69bc50f3c426960', 'ff00c63e07cdc44fefa85bc820cf0f1b73e5fa6cb2141186ea474646029bf971')),
-    "outreach.py": ('02346d2647278ceedfa0ef487652d7ba7eb1190e443b55d75b4133f60a1a4cf4', ()),
+    "indexer.py": ('b63cf07335cc072a5dda7335690eaafb050a2fdebfd2b4c572ed9fe13ddada82', ()),
+    "intent.py": ('df6229cdb8535d5d288c9884c536059c807f4f0290d32ce482899d3083db6257', ()),
+    "investigate.py": ('16d21033785b9ad7cebc14a37e5f88b2674dd042267dac2e4b2b1582a2afb164', ()),
+    "knowledge.py": ('3c680834631c71edd0b5a147a93a02ce037224ecbe351025634aed182616c739', ('7b329cadcf93023ee5933154a70adf89b90684e1909627bbeaceae9b7e86b7ff', 'a2a65e067225e2c92ce165565eb5e0a25176eae8b0aa524bb3157ebd30ba3d32', 'ac3cbd6b7f008ad36e9c95958ac4e97bfb7af87dfe402ac89cd5dddaaf1f270e', 'c05377d8deec326ad0751106f5fce6641863238282617513c0ed9fa9c4055c74', 'c410a043c683ca3d3fe6a7aa9e23897fecb4c44593647c2ae58993198253d0c4', 'ec4684b8f6aeeb1a364cd96dd85ff1c14b5ef8e8669d48abea33e038fdb62248', 'ff492d1c9d96b30d7490bd8388cd4cc56b75b551653d2938f84ae70dd144971b')),
+    "ledger.py": ('3eb9717dc885fca1a653077d9b0801d18528d465359d293229ff31f8070a9967', ()),
+    "membership.py": ('1a837b4fe5d1529554778a0eb4c67d69d880cb2cb2ed6a9ecdb2161b81d424e9', ()),
+    "models.py": ('e4efadad45e9c9c1da29f524aae3af90e84f11b965aa5f03d8f0cd2345138049', ('2840f33cbab77270a4db6be0a464406f0df2c980528a0e4077b9c7931fa72ed7', '32d2bea1210dc1f6879520a537ce83e8b2ad06822c999f5a449b8d44d0f15d84', '35af9455fd19a0aa845d573fad84466441ff912f3ab616929761d9ad4e163597', '4373d0208da60114ca8720cd0a7270769f2cb0a569f54f176358ee7bdec99366', '62e76a9642805ae67f24a63f54b2336de3ac3f9d1f0785cee69bc50f3c426960', 'ff00c63e07cdc44fefa85bc820cf0f1b73e5fa6cb2141186ea474646029bf971')),
+    "moderation.py": ('5c9fe45b39cf154e84dc1e530adb5e3d355df6ef8c49a8ae6ea0b020a5516798', ('c771c69284a68697c108d8d556532495fb8c21352780e50334a68c10d51b212f',)),
+    "outreach.py": ('8930de63678448dc0e39f7f83e26a333cac9106b7a0e510cf2efb7783e9554fe', ('02346d2647278ceedfa0ef487652d7ba7eb1190e443b55d75b4133f60a1a4cf4',)),
     "policy.py": ('cb28f5cf777c8b4c0780a360f1fedeac91175fcffb157237221ac5d74003608e', ()),
-    "proposals.py": ('6f791d70bca735a6cd1888e49ae39f5df5765e5889a270ef6fc3475ebccfdd6c', ('7c765ba3c5a9c51ddef708a74b227946e776e96b394f0fc47ca1ca0c066ee5d2', 'e3d162986f3b2308dfcb83564114cf2dda85ba85ebe2745627ff35cdadd85395')),
-    "publishing.py": ('b72b99e3617c11b9b5a3e59e22f2b9528fc5c077b939d7bcb6e999632eded894', ('2134fef6b2ef30adc198d4d8d1a6edde9f62a50b477ce187f71c37c12281993a', 'c997dac6e0f65c131ea37e2aa82df24fcdc331ca5d1225752817ba7d97430698', 'd49de2669a99ce3c8b02ee7e6da65bfb801a5132411373462a3fbe5993a68df8')),
-    "quarantine.py": ('802c5bf67ead30f00994554f436289e44bb1696b7ed56f59d7c71b2354f01fbc', ()),
+    "proposals.py": ('531a8a22e31c76fe41d42be1750ce0f7afa44a30d0e47d2e7bfc706ce199ca3b', ('6f791d70bca735a6cd1888e49ae39f5df5765e5889a270ef6fc3475ebccfdd6c', '7c765ba3c5a9c51ddef708a74b227946e776e96b394f0fc47ca1ca0c066ee5d2', 'e3d162986f3b2308dfcb83564114cf2dda85ba85ebe2745627ff35cdadd85395')),
+    "publishing.py": ('ce07c8fb2a89eaf17a658fab6e83f59bc33e8dd4989f508ff3e480ece1ed6314', ('2134fef6b2ef30adc198d4d8d1a6edde9f62a50b477ce187f71c37c12281993a', 'b72b99e3617c11b9b5a3e59e22f2b9528fc5c077b939d7bcb6e999632eded894', 'c997dac6e0f65c131ea37e2aa82df24fcdc331ca5d1225752817ba7d97430698', 'd49de2669a99ce3c8b02ee7e6da65bfb801a5132411373462a3fbe5993a68df8')),
+    "quarantine.py": ('aa82271aeba5c319ad6e528a03cd03fdb9e49519b793477a8575cdef9f7efa9d', ('802c5bf67ead30f00994554f436289e44bb1696b7ed56f59d7c71b2354f01fbc',)),
     "relevance.py": ('9920d63ccc60218d5ebf4ed999babf0a018da230942535a17118c5288e5512fb', ('28314e69606daa40278d88ce63ec98392fb52339dd188edb8943d7d80fea3ef7', 'cbba9013537a3e3312b91dcb49a9aaefdff22e68a254552f42ede5f915fbbc56', 'de81dc913f70c5f84cf6b2dc667c0aad8c093c5456e65c2cf8dfcd4861774147')),
-    "replies.py": ('b0583fb8b0670304171ea733b63a5975c11a19b6fe77c3c5fb6955b581fabb89', ('7afd8009abb6bafe50d97edea8cbbe59bb234d46b591acc17badbe74eb036780',)),
+    "replies.py": ('85d1eeede6cb72e88eb0d789af91076e6191ef68bdbec4e2d86631f3ddbaf399', ('7afd8009abb6bafe50d97edea8cbbe59bb234d46b591acc17badbe74eb036780', 'b0583fb8b0670304171ea733b63a5975c11a19b6fe77c3c5fb6955b581fabb89')),
     "research.py": ('0c09d8dd86335247dcd45a19f779ed7e5d006d56a2ca7db55ff2d57979d29864', ('f87eeca0aa3b9c4196235fb9def887289bdcd161415360c540255d11b4ed95d3',)),
-    "runtime.py": ('204bb6d18221e8af813a0dcaf1830c5dd4ae95b98886bcb4cb02fc7c5f039a0a', ('13ec63e9b2d68d62313616a1e5dd6e48d11276f78be0a54c2933d49d4f9114b6', '539b664ec435a1071972ba694f5af768b34278974b8bf324855c49fa53562a27', '604d168560f35142d63738f8bce754d60122eed73af56818d30aca296266cd5a', '6fcc78de8919d836b0133971200d3d3ced2bb83fb7be80b566b864c5e6825e5e')),
-    "support.py": ('0da4355a48c0465cd8eb0568572e62b205bfd1fad057147a47fe2ed518f2cb87', ('1663ae02d4305c36df009250275aba45cb3d5e7d7735e0d1788e750ae756a58e', '2aa3e286a02591a9f73b47afef26ac34ddae544215ca77e0bf9f8c050b6c8335', '6c9b566b635d7be00d609f59e7f1b6f646f556c0f6935b6b811975bbebe20ee4', 'dbc729dd09b9208ab3a2a2769925b14793d6df651cb6a8a285a54fbb3b6d7cba')),
+    "runtime.py": ('e4842850e6d138a7953bb9a15dc1285958aedb64516630a1785cb4f94bea353f', ('13ec63e9b2d68d62313616a1e5dd6e48d11276f78be0a54c2933d49d4f9114b6', '204bb6d18221e8af813a0dcaf1830c5dd4ae95b98886bcb4cb02fc7c5f039a0a', '539b664ec435a1071972ba694f5af768b34278974b8bf324855c49fa53562a27', '604d168560f35142d63738f8bce754d60122eed73af56818d30aca296266cd5a', '6fcc78de8919d836b0133971200d3d3ced2bb83fb7be80b566b864c5e6825e5e')),
+    "support.py": ('83be5cf0e176353009fcbe3ed3ce0ee182436e2c60a8c8a2bc8bfb2c71423b32', ('0da4355a48c0465cd8eb0568572e62b205bfd1fad057147a47fe2ed518f2cb87', '1663ae02d4305c36df009250275aba45cb3d5e7d7735e0d1788e750ae756a58e', '2aa3e286a02591a9f73b47afef26ac34ddae544215ca77e0bf9f8c050b6c8335', '6c9b566b635d7be00d609f59e7f1b6f646f556c0f6935b6b811975bbebe20ee4', 'dbc729dd09b9208ab3a2a2769925b14793d6df651cb6a8a285a54fbb3b6d7cba')),
     "thread_search.py": ('6e11fd8aeb2cb1a066b2b18bdc27bbd0e572f556c5564490ab919871e7246edd', ('33f2ae771eefe659826f9909b628bea27c1c7fc2e7c25024135e70fa6d26f410', '7d5490a6b5ed19035853ac9cb6eaffbd14255dfd21bce26834dfd3dbf814cfb3', '80269116db6f83ca6797ff0ddaec03a01545461d8499253483b0214144c34d2e')),
-    "tickets.py": ('26dce45bb32c88c2e909e00bf6bc37572c4b4cf883482303f38bacf2b59af4d3', ('040729bbf1df8faf0e7401baa36843bde174a937c413837322d911a4a6a98c63', 'd5253ac6c2db65a437f72ef2179aee5f40be11c123779469038eb1a8d22a9524')),
+    "tickets.py": ('4367e2ed91cdaf82510c54d6560e1c1af4864859732821849d27be254ff90e19', ('040729bbf1df8faf0e7401baa36843bde174a937c413837322d911a4a6a98c63', '26dce45bb32c88c2e909e00bf6bc37572c4b4cf883482303f38bacf2b59af4d3', 'd5253ac6c2db65a437f72ef2179aee5f40be11c123779469038eb1a8d22a9524')),
     "topics.py": ('bc108acb819da8e16274053e91c8750a703f6e3bf2388dac8b20577cc193e987', ('5192aa65aaf49d00833cb5ae8daa3c4662ae8e879d4d6765877adf8a44262211', '95af30b2d14b0bd1b087243ab454ee095129b79d79bd42b175ba3f1a6d56bb95', '9a01657626b308318684236243fbce17cdeb26a6f8ba82ae1ace1930b74012a1', '9c07ada87edefeceb841f58ee6c34f65048b03d012fc828d2f33ed9158e5de1c')),
-    "trends.py": ('f476e21901f7e0f93516f8680683524815136f7b69f8120d8f68ce5b0a4bd359', ('abb18eb07a1dd484aaf0055e5b9e212a708eebcbb00499ae947b559dd347e784',)),
+    "trends.py": ('031d05e5f935e162ad7997c76f41b39a1ef71ab65c64cbe7df7b0f1c73d13f61', ('abb18eb07a1dd484aaf0055e5b9e212a708eebcbb00499ae947b559dd347e784', 'f476e21901f7e0f93516f8680683524815136f7b69f8120d8f68ce5b0a4bd359')),
     "ui.py": ('3b416e7b3138ab4bf9b201c274adb01238b9c591ab6c89969ccb2c00d2ada830', ('4f51b3cee4da7915d4b9f0edad440702331b7f4674bb48b89af8c9c7432855f1',)),
 }
 
 _ROLEPLAY = {
     "artwork.py": ('a0ff0e0bd749d773e19bac158b9d1e6684f15fa3ff903425985b1e1d7aa3908d', ('aef42fe2b0ff6c6d39c125579d55d9f7cd3dcb6af1600cfd62dc9775c88fa9c8',)),
     "bulletin.py": ('41e58df24eb9ca99f59942aa3f2befdd84081eec155d57cfac4970f12b69910e', ('286d9d22f0922a4c70039c0e41ab5175497a22850c10ea0fef5d88b4b4e39d15', '9c3098a3249d9a53ae855aabf5f04306e28ba4e07eda8188e2b5169cfdb697e9', 'bad48d47945cdbbad7cb5a7d6f42013675fe73919e7c4df4649ae9cec2bf404b', 'd6c685fba160f866a44fb25a95a83167cae121d76f32e0b7159e4a8a9e0345f5')),
-    "event_ai.py": ('9a5946c2b82d620faa382c8a7416d1050ed7f46949c17e3df4cc9f4b88f130dd', ('f4dbe75119e105ee2efcab114146af45305fc2a80b51332ca89a5fde8dad60aa', 'fc1f11a80716de9eba5c336f55152534581c0b29347590f1a59eb2883270e043')),
+    "event_ai.py": ('238a5c2bd260cb8d8a631dbf57937ab796e0548a18cda44e256811a8c29495de', ('9a5946c2b82d620faa382c8a7416d1050ed7f46949c17e3df4cc9f4b88f130dd', 'f4dbe75119e105ee2efcab114146af45305fc2a80b51332ca89a5fde8dad60aa', 'fc1f11a80716de9eba5c336f55152534581c0b29347590f1a59eb2883270e043')),
     "event_engine.py": ('31d88ceb377bc5d97e926746be8c389b9544b997d0a9ff99e195e3ef9fd68318', ('eebf06ab25547d740e29f73dbb5ac34906f54ff59db1c1669e3999a6ccaaf67f',)),
     "event_store.py": ('ae22797c9b528a15a5eb1dca2a620750e25ee26bf67777f3d71c9aa331055fdc', ('7714a0374e0a0e66dae673546452af7bdbfb51e17a9b74b850cd876506df6dec', 'e26d9f9dbe155fd1a12ca8df97303f48c531ff5b2eb4927c73ab947c4a8345fb')),
-    "play.py": ('538c83a3c284b8110d624b503cd3e4681e9910c8039976added5c5ae178c01a8', ('b71e01806328ee73332a43ddd24c58408dc3b1d32b01225226ae4df401bc4f5f', 'b93af446e46747bd50fe14426ecb88d4e2e7103144c61fe48fe08765600f1cf3')),
+    "play.py": ('d345c30dad3144ea704c7b1df4aa135886dac2cf62749aca748bff2e3eea4afd', ('538c83a3c284b8110d624b503cd3e4681e9910c8039976added5c5ae178c01a8', 'b71e01806328ee73332a43ddd24c58408dc3b1d32b01225226ae4df401bc4f5f', 'b93af446e46747bd50fe14426ecb88d4e2e7103144c61fe48fe08765600f1cf3')),
     "providers.py": ('ac364ed22a14e5069a54fc5bf1383d0309066a191d2a5ebcaea7cb992c8fc057', ('86e7e9cb5895dce1332757a5aa9a84a95e7071e25269835af4458418f9114e9d', 'a2925f919aedb132c884c307a53ee5ac32b6517278332cff6808de33ffbf8e1f', 'b5e6eeccdb706a94d4275a7d3ef78250b91c1acd12fc07f95514900dcef4b299')),
     "scene_fx.py": ('99fdf4396c453da49654b1fd9abaae73ca9d8a6a46aa392b1c4feb9e443e509a', ('32d568531ab98545a6aee43c2fe31b83ef1be8b809c40a8246e10c9458e214a4',)),
     "story_hooks.py": ('86e92950061482b921c3911f1a7e897dfd54e825bdd33791b102f6cc7d315329', ()),
@@ -107,7 +115,7 @@ def _prepare_package(package, manifest):
         for item in sorted(directory.iterdir()):
             if item.is_symlink() or not item.is_dir():
                 continue
-            if item.name.casefold().startswith((package, "academy_r24", "r24", "src")):
+            if item.name.casefold().startswith((package, "academy_r25", "r25", "src")):
                 yield from directories(item, depth+1)
 
     import re
@@ -121,7 +129,7 @@ def _prepare_package(package, manifest):
             local = re.sub(r"\s*\(\d+\)(?=\.py$)", "", item.name.casefold())
             if local in need and item.stat().st_size <= 128*1024:
                 consider(local, item.read_bytes(), item.relative_to(APP_ROOT))
-            elif local.startswith("academy_r24") and local.endswith(".zip"):
+            elif local.startswith("academy_r25") and local.endswith(".zip"):
                 archives.append(item)
 
     # ZIP이 풀리지 않은 채 올라간 경우에도 지정된 파이썬 파일만 읽는다.
@@ -155,7 +163,7 @@ def _prepare_package(package, manifest):
 if __name__ == "__main__":
     commit = os.getenv("RENDER_GIT_COMMIT", "")
     suffix = f" · 커밋 {commit[:8]}" if commit and all(c in "0123456789abcdefABCDEF" for c in commit) else ""
-    print(f"INFO academy Academy R24 · {BUILD_MODE} 시작{suffix}", flush=True)
+    print(f"INFO academy Academy R25 · {BUILD_MODE} 시작{suffix}", flush=True)
 
 _module_dir, _recovered = _prepare_package("operations",_MODULES)
 _rp_dir, _rp_recovered = _prepare_package("roleplay",_ROLEPLAY)
@@ -169,7 +177,7 @@ if __name__ == "__main__":
             if not path.is_file() or not path.stat().st_size:
                 missing.append(package + "/" + name)
     if missing:
-        sys.exit("Academy R24 · 파일 없음 또는 대체본 불일치 · " + ", ".join(sorted(missing)) +
+        sys.exit("Academy R25 · 파일 없음 또는 대체본 불일치 · " + ", ".join(sorted(missing)) +
                  " · 현재 실행 중인 bot.py 옆에 패치의 operations 및 roleplay 폴더를 합쳐 주세요.")
     if not _recovered and not _rp_recovered:
         print("INFO academy 운영 모듈 · 기본 경로 확인 완료", flush=True)
@@ -338,10 +346,12 @@ class AcademyBot(discord.Client):
         # 캐시 밖의 보관 포스트는 on_thread_delete가 따로 오지 않는다.
         if payload.guild_id != self.server.id or payload.thread is not None:
             return
+        await self.ops.index.remove_room(payload.thread_id)
         self.ops.kb.forums.forget(payload.thread_id, True)
         await self.ops.changed(payload.parent_id, mids={payload.thread_id})
 
     async def on_thread_delete(self, thread):
+        await self.ops.index.remove_room(thread.id)
         self.ops.kb.forums.forget(thread.id,True)
         await self.ops.changed(thread.parent_id, mids={thread.id})
         if (
@@ -355,6 +365,7 @@ class AcademyBot(discord.Client):
             await self.rp.engine.end(scene)
 
     async def on_thread_update(self, before, after):
+        await self.ops.index.metadata(after)
         if before.name != after.name or before.applied_tags != after.applied_tags:
             self.ops.kb.forums.forget(after.id)
             await self.ops.changed(after.parent_id, mids={after.id})
@@ -379,7 +390,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R24 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R25 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -452,6 +463,7 @@ class AcademyBot(discord.Client):
                 await self.ops.center.dm(message)
             return
         if message.guild and message.guild.id == self.server.id:
+            self.ops.index.observe(message)
             # 자기 메시지, 자신이 게시한 앱·웹훅 응답을 다시 역극에 넣지 않는다.
             me = self.user.id if self.user else None
             if me and me in (
@@ -484,6 +496,7 @@ class AcademyBot(discord.Client):
     async def on_guild_channel_delete(self, channel):
         if channel.guild.id != self.server.id:
             return
+        await self.ops.index.remove_room(channel.id)
         await self.ops.kb.channel_deleted(channel.id)
         if getattr(channel, "category_id", None) == 1480156101122199754:
             await self.ops.center.bin.forget(channel.id)
@@ -496,6 +509,7 @@ class AcademyBot(discord.Client):
         await self.ops.tickets.new(channel)
 
     async def on_guild_channel_update(self, before, after):
+        await self.ops.index.metadata(after)
         self.ops.kb.discovery.reset()
         if getattr(before,"category_id",None)==1480156101122199754 and after.category_id!=1480156101122199754:
             await self.ops.center.bin.forget(after.id)
@@ -555,6 +569,8 @@ class AcademyBot(discord.Client):
         return channel_id
 
     async def on_raw_message_edit(self, payload):
+        if payload.guild_id==self.server.id and any(k in payload.data for k in ("content","attachments","embeds")):
+            await self.ops.index.remove([payload.message_id],payload.channel_id)
         if payload.guild_id != self.server.id:
             return
         self.ops.kb.history.thread_change(payload.channel_id, modified=True)
@@ -610,9 +626,11 @@ class AcademyBot(discord.Client):
             await self.check_post_change(thread)
 
     async def on_raw_message_delete(self, payload):
+        if payload.guild_id==self.server.id: await self.ops.index.remove([payload.message_id])
         await self.check_post_deletion(payload, {payload.message_id})
 
     async def on_raw_bulk_message_delete(self, payload):
+        if payload.guild_id==self.server.id: await self.ops.index.remove(payload.message_ids)
         await self.check_post_deletion(payload, payload.message_ids)
 
     async def inspect_post(self, interaction: discord.Interaction):
@@ -767,7 +785,7 @@ async def run_discord(bot, token):
                 log.error("Discord 로그인 중단 · 웹 상태만 유지 · 기존 만료 연장 없음")
                 await asyncio.Event().wait()
                 return
-            log.info("Discord R24 · 로그인 시작 · 예약 없이 1회")
+            log.info("Discord R25 · 로그인 시작 · 예약 없이 1회")
             await bot.start(token)
         except (discord.HTTPException, discord.RateLimited):
             if not getattr(getattr(bot, "traffic", None), "login_limited", False):
@@ -807,14 +825,14 @@ async def offline_check():
                 if not BOOK or not RULES or not isinstance(bot.ops.center.bin, Quarantine):
                     raise ValueError("운영 규정·삭제 대기 모듈 확인 실패")
                 if not _notice_schema(commands) or not _source_schema(commands) or not {"운영", "자동화", "질문", "엘라시온"} <= {cmd["name"] for cmd in commands}:
-                    raise ValueError("명령어 버전이 일치하지 않아요. R24 파일 구성을 확인하세요.")
+                    raise ValueError("명령어 버전이 일치하지 않아요. R25 파일 구성을 확인하세요.")
                 if not any(opt["name"]=="자율운영" for cmd in commands if cmd["name"]=="자동화" for opt in cmd["options"]):
                     raise ValueError("자율운영 명령어가 없어요. operations/center.py를 확인하세요.")
                 from operations import archive,blueprint,outreach
                 if not any(sub["name"]=="범위" for cmd in commands if cmd["name"]=="자동화" for opt in cmd["options"] if opt["name"]=="자율운영" for sub in opt["options"]):
                     raise ValueError("자율운영 범위 옵션을 찾을 수 없어요.")
                 make_web(bot)
-                log.info("Academy R24 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
+                log.info("Academy R25 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
         finally:
             await rp.close()
 

@@ -330,7 +330,8 @@ class Discovery:
             )
         ):
             return False
-        if not member and not public(parent):
+        from .membership import admit
+        if not admit(o,parent,base=base) or (not member and not public(parent)):
             return False
         p = parent.permissions_for(o.guild.me)
         return bool(p.view_channel and p.read_message_history)

@@ -60,7 +60,7 @@ def trusted(out, docs, q):
     return bool(
         len(quote) >= 6
         and quote in docs[n - 1]["body"]
-        and tokens(q) & tokens(quote)
+        and (tokens(q) & tokens(quote) or src.get("indexed") and src.get("primary"))
         and sanitized(out["answer"])
     )
 
@@ -663,7 +663,7 @@ class Tickets:
             repeat = similar >= 2 and topic != "직접 확인"
             policy = mode(o.cfg,"ticket")
             auto = not incident and policy=="자동"
-            readable = all(o.kb.usable(r, audience=audience) for r in docs)
+            readable = await o.index.confirm(docs,audience) and all(o.kb.usable(r, audience=audience) for r in docs)
             if not readable:
                 out,docs = None,[]
             direct = auto or bool(not incident and policy=="부분 자동" and out
@@ -753,6 +753,8 @@ class Tickets:
                     text, allowed_mentions=NO_PINGS, suppress_embeds=True
                 )
                 self.bot_tail[ch.id] = sent.id
+                from .executor import verify_post
+                await verify_post(o,ch,sent,text)
             except discord.Forbidden:
                 # 403은 미전송이 확실하다. 권한 복구 후에도 같은 검토판을 사용한다.
                 await o.pool.execute(

@@ -21,27 +21,8 @@ PROTECTED_NAMES=re.compile(r"관리(?:진|자|실)|운영진|처벌|신고|티�
 
 
 def member_space(o,parent):
-    if not isinstance(parent,(discord.TextChannel,discord.ForumChannel)) or not o.kb.allowed(parent,"public"):
-        return False
-    cfg=o.cfg
-    src=cfg.get("sources",{}).get(str(parent.id),{})
-    if (src.get("scope")=="admin" or src.get("label") in {"회의","제외","사례"}
-            or parent.id in cfg.get("source_removed",[]) or parent.id==1382567987080331314
-            or cfg.get("discovery_channels",{}).get(str(parent.id))=="제외"
-            or getattr(parent,"nsfw",False) is True or parent.is_nsfw() is True
-            or parent.category_id==1488088248608620616 or PROTECTED_NAMES.search(parent.name)):
-        return False
-    if public(parent):
-        return True
-    # 인증제 서버에서는 일반 회원 역할에 공개된 곳도 참여 공간이다.
-    for role,perm in parent.overwrites.items():
-        if (not isinstance(role,discord.Role) or role.managed or role.permissions.administrator
-                or role.permissions.manage_guild or PROTECTED_NAMES.search(role.name) or perm.view_channel is not True):
-            continue
-        p=parent.permissions_for(role)
-        if p.view_channel and p.read_message_history:
-            return True
-    return False
+    from .membership import admit
+    return admit(o,parent)
 
 
 def allowed(o,ch):

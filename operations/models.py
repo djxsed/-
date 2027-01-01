@@ -109,7 +109,7 @@ class School(AI):
             # 무료 텍스트 질문에서만 새 원문이 실제로 발견된 경우 답변을 한 번 보완한다.
             if ((FINDINGS.search(value) or difficult(question,value,docs)) and not photo and bill is None
                     and self.router.default("qa") in (FREE_MODEL, *FREE_MODELS)
-                    and self.router.ops.cfg.get("sources") and
+                    and not any(d.get("indexed") for d in docs) and self.router.ops.cfg.get("sources") and
                     (docs or self.router.ops.kb.history.positions)
                     and self.router.ops.kb.discovery.room()):
                 try:
@@ -131,6 +131,8 @@ class School(AI):
                         _question_docs.set(docs)
                     finally:
                         _research_docs.reset(forced)
+            if not await self.router.ops.index.confirm(docs,current.get()):
+                raise Notice("답변을 준비하는 동안 출처가 수정·삭제되거나 권한이 바뀌었어요.")
             if not all(self.router.ops.kb.usable(d, audience=current.get()) for d in docs):
                 raise Notice(
                     "답변을 준비하는 동안 자료가 변경됐어요. 한 번 더 질문해 주세요."
@@ -167,6 +169,8 @@ class School(AI):
                 current.get().links = references(self.router.ops.gid, docs, data["question"])
                 current.get().evidence = descriptors(docs)
             _question_docs.set(docs)
+            if current.get() and hasattr(self.router.ops,"index"):
+                self.router.ops.index.remember(current.get().member.id,docs)
         elif kind == "review":
             # 승인된 심사 기준을 채팅 발췌가 변경하지 않도록 한다.
             docs = [d for d in docs if not d.get("live") or d["label"] == "운영진 설명"]
@@ -436,11 +440,11 @@ class Router:
 
         if (
             isinstance(data, dict)
-            and (data.get("지시") or data.get("summary"))
+            and (data.get("지시") or data.get("summary") or data.get("개선목표") or data.get("주제"))
             and f in ("meeting", "ticket")
             and not data.get("자료")
         ):
-            q = data.get("지시") or data.get("summary")
+            q = str(data.get("지시") or data.get("summary") or data.get("개선목표") or data.get("주제"))
             refs = await self.ops.kb.search(q, "public", local=False, n=3)
             if refs:
                 from .history import passage

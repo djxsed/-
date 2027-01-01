@@ -27,6 +27,7 @@ INFO = {
 }
 REVERSIBLE = {"역할지급", "역할회수", "저속모드", "채널주제", "자동미니", "규정", "FAQ"}
 OPS = {
+    "queued":"실행 대기","partial":"부분 성공","blocked":"실행 불가","cancelled":"취소","verifying":"결과 검증 중",
     "pending": "승인 대기",
     "approved": "승인 · 실행 전",
     "hold": "보류",
@@ -61,7 +62,7 @@ def available(j):
     state, b = j["state"], j["body"]
     if state in ("pending","approved","hold") and j["kind"]=="meeting":
         if b["action"]=="실행계획":
-            return ["fast","retry","hold","reject"]
+            return ["fast","hold","reject"] if b.get("frozen") else ["fast","retry","hold","reject"]
         if b["action"]=="개발":
             return ["setup","retry","hold","reject"]
     if state in ("pending", "approved", "hold") and b.get("qa"):
@@ -202,12 +203,15 @@ def card(j):
             )
     a = b["action"]
     desc = f"{a} · {INFO[a][0]} · {INFO[a][1]}"
-    if a=="실행계획":
+    if b.get("frozen"):
+        from .executor import preview
+        desc=preview(b["steps"])
+    elif a=="실행계획":
         for i,step in enumerate(b["steps"],1):
             desc+=f"\n{i}. {step['op']} · "+clip((step.get("trigger") or "")+" "+step["value"],175)
     if b.get("label") and a in ("규정", "FAQ"):
         desc += f"\n문서 {b['label']}"
-    if b.get("target"):
+    if b.get("target") and not b.get("frozen"):
         desc += f"\n대상 <#{b['target']}>"
     if b.get("dest"):
         desc += f" · 게시 <#{b['dest']}>"
@@ -236,7 +240,7 @@ def card(j):
         elif j["kind"] == "ticket" and a == "답변":
             tip = "수락·답변은 위 문안만 보냅니다. 서버 변경이 필요하면 조치안 작성 또는 조치·대상 설정을 누르세요."
         elif a=="실행계획":
-            tip="계획 실행을 누르면 작업을 순서대로 진행하고 같은 방의 반응을 확인해요."
+            tip="승인한 단계만 적용하고 다시 조회해요. /실행 상태에서 결과를 확인할 수 있어요."
         elif a=="개발":
             tip="대안 생성으로 실행 가능한 작업을 고르거나 조치·대상 설정에서 직접 정해 주세요."
         elif b.get("needs"):
@@ -338,6 +342,9 @@ async def change(o, j, actor, state, op, detail=None):
             raise Notice(
                 "이미 처리했거나 다른 관리자가 변경했어요. 최신 카드에서 확인하세요."
             )
+        if state=="running" and (j["body"].get("frozen") or j["body"].get("ledger_apply")) and op in (BUTTONS["run"]+" 시작",BUTTONS["fast"]+" 시작"):
+            if not await o.runs.submit(f"job:{j['id']}",j["body"]["steps"],actor,c):
+                raise Notice("이미 승인한 실행안이에요.")
         await o.audit(
             actor,
             op,
@@ -527,9 +534,16 @@ async def apply(o, b, undo=False):
                     new,
                 )
         o.kb.invalidate()
+    if a in ("저속모드","채널주제"):
+        fresh=await o.guild.fetch_channel(b["target"])
+        actual=fresh.slowmode_delay if a=="저속모드" else (fresh.topic or "")
+    else:
+        actual=await current(o,b)
+    if actual!=new: raise Notice(f"{a} · 결과 불일치 · 요청 {str(new)[:130]} · 실제 {str(actual)[:130]}")
 
 
-async def send_text(o, b, key):
+async def send_text(o, b, key,*,readback=True):
+    from .executor import verify_post
     if not b.get("ticket") and not b.get("qa"):
         from .outreach import publishable
         if not publishable(b.get(key,"")):
@@ -543,6 +557,7 @@ async def send_text(o, b, key):
             from service import plain
             text = f"**질문**  {plain(b['question'],380)}\n\n**답변**  {clip(b[key],900)}"
             msg = await ch.send(attach_links(text,b.get("links",())),allowed_mentions=NO_PINGS,suppress_embeds=True)
+            await verify_post(o,ch,msg,attach_links(text,b.get("links",())))
             return msg.id
         if ch.id != o.bot.service.cfg.qa:
             raise Notice("질의응답방에서만 답할 수 있어요.")
@@ -554,6 +569,7 @@ async def send_text(o, b, key):
             allowed_mentions=NO_PINGS,
             suppress_embeds=True,
         )
+        await verify_post(o,ch,msg,attach_links(clip(b[key],1500),b.get("links",())))
         return msg.id
     if b.get("ticket"):
         if not o.tickets.valid(ch) or ch.id != b["ticket"]:
@@ -566,6 +582,7 @@ async def send_text(o, b, key):
         msg = await ch.send(
             clip(b[key], 1650), allowed_mentions=NO_PINGS, suppress_embeds=True
         )
+        if readback: await verify_post(o,ch,msg,clip(b[key],1650))
     return msg.id
 
 
@@ -647,8 +664,27 @@ async def execute(o, j, user, op):
     if op not in ("fast", "notice", "run", "update", "undo"):
         raise Notice("작업을 확인하세요.")
     # 서버 작업 전에 처리권을 커밋한다. 네트워크 결과가 불확실하면 자동 재전송하지 않는다.
+    if b["action"]=="실행계획" and not b.get("frozen"):
+        from .blueprint import reviewed
+        from .executor import compile_request
+        j["body"]=await compile_request(o,b["summary"]) or await reviewed(o,b)
+        return await change(o,j,user.id,"pending","이전 계획 세부 대상 확인")
+    if op in ("run","fast") and o.runs.ready and b["action"] in REVERSIBLE:
+        from .ledger import adapt
+        steps=[adapt(b)]
+        if op=="fast":
+            if not b.get("dest") or not b.get("text"): raise Notice("답변 문안과 대상 채널을 확인해 주세요.")
+            dest=channel(o,b["dest"])
+            perms=dest.permissions_for(o.guild.me)
+            if not perms.send_messages or not perms.read_message_history: raise Notice("게시 및 기록 보기 권한이 필요해요.")
+            steps.append(dict(op="메시지",value=clip(b["text"],1650),before=None,target=dest.id,
+                              ticket=b.get("ticket"),delivery=j["id"],depends=True))
+        b.update(steps=steps,ledger_apply=True)
     claim = await change(o, j, user.id, "running", BUTTONS[op] + " 시작")
     b = claim["body"]
+    if op in ("run","fast") and (b.get("frozen") or b.get("ledger_apply")):
+        await o.runs.run(f"job:{j['id']}")
+        return unpack(await o.pool.fetchrow("SELECT * FROM academy_events.jobs WHERE guild=$1 AND id=$2",o.gid,j["id"]))
     state = "done"
     changed = False
     sending = False
@@ -664,12 +700,6 @@ async def execute(o, j, user, op):
             elif op == "undo":
                 await apply(o, b, True)
                 state = "reverted"
-            elif op in ("run","fast") and b["action"]=="실행계획":
-                origin=j.get("origin") or f"job:{j['id']}"
-                jid=await o.steward.watch("실행계획",b["summary"],b["target"],origin=origin,queue=b["steps"])
-                if not jid:
-                    raise Notice("이미 등록되었거나 대상 방의 권한 또는 자율운영 설정이 바뀌었어요.")
-                b["initiative"]=jid
             elif op in ("run", "fast"):
                 deliver = op == "fast" or b["action"] not in REVERSIBLE
                 if deliver:
@@ -703,7 +733,7 @@ async def execute(o, j, user, op):
         )
         if changed and sending:
             # 이미 반영한 조치는 반복하지 않는다. 전송 여부가 불명확할 땐 수동 확인만 허용한다.
-            state = "done"
+            state = "partial"
             b["uncertain_send"] = not isinstance(
                 exc, (discord.Forbidden, discord.NotFound, Notice)
             )

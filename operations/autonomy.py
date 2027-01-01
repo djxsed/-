@@ -157,6 +157,7 @@ class Steward:
                     return
                 method=m.author.add_roles if join else m.author.remove_roles
                 await method(role,reason=f"자율운영 #{jid} · 본인 신청")
+                if (role in (await o.guild.fetch_member(m.author.id)).roles)!=join:raise Notice("활동 표식 검증 실패")
                 await o.audit(m.author.id,"활동 표식 신청" if join else "활동 표식 해제",{"번호":jid,"역할":role.id})
 
     async def watch(self,kind,value,cid=0,mid=0,*,origin=None,delay=0,queue=None,signal=None):
@@ -385,8 +386,9 @@ class Steward:
                       review="설정한 질문에 답변",trigger="",minutes=5)
             d["answered"]=True
         else:
-            if d.pop("queue",None):
-                d["next"]="권한 또는 상태 변경으로 기존 단계가 불가능해짐. 대안을 다시 선택한다."
+            if d.get("queue"):
+                d["review"]="실행 불가 · 허용 범위 또는 권한이 달라져 승인된 계획을 중단했어요."
+                return await self.save(r,d,"stopped")
             stats,_=await signals(o,audience=audience)
             extra=[]
             if d.get("pending"):
@@ -483,6 +485,9 @@ class Steward:
                 await self.apply(ch,d,op,value,r["id"])
             except (Notice,discord.Forbidden,discord.NotFound) as exc:
                 # 확실히 거부된 경우만 다른 도구로 전환한다. 결과 불명은 기존 uncertain 처리.
+                if d.get("kind")=="실행계획":
+                    d["review"]=f"{op} 적용 중단 · {type(exc).__name__}"
+                    return await self.save(r,d,"stopped")
                 d.setdefault("rejected",[]).append(op)
                 d.pop("queue",None)
                 d["review"]=f"{op} 적용 불가 · {type(exc).__name__}"
@@ -577,3 +582,14 @@ class Steward:
                 raise Notice("중복 구조 변경이에요.")
         else:
             raise Notice("현재 실행할 수 없는 조치예요.")
+        if op in {"메시지","캠페인","글수정","투표"}:
+            actual=await ch.fetch_message(msg.id)
+            if actual.author.id!=self.o.bot.user.id or (actual.poll.question if op=="투표" and actual.poll else actual.content)!=value:
+                raise Notice("게시 결과를 검증하지 못했어요.")
+        elif op in {"채널주제","저속모드","채널생성","토론개설"}:
+            actual=await self.o.guild.fetch_channel(thread.id if op=="토론개설" else created.id if op=="채널생성" else ch.id)
+            attr={"채널주제":"topic","저속모드":"slowmode_delay"}.get(op,"name")
+            if str(getattr(actual,attr))!=(name if op=="채널생성" else value): raise Notice("변경 결과가 달라요.")
+        elif op in {"역할생성","역할이름"}:
+            if (await self.o.guild.fetch_role(d["role"])).name!=name: raise Notice("역할 변경 검증 실패")
+        d["verified"]=op
