@@ -394,11 +394,11 @@ class History:
             self.kb.discovery.pause = time.monotonic() + max(1,retry_seconds(exc))
             self.kb.forums.pause = self.kb.discovery.pause
 
-    async def message(self, ev, ch, cfg, m):
+    async def message(self, ev, ch, cfg, m, members=None):
         if (getattr(m,"channel",ch).id != ch.id or m.webhook_id or m.id in ev.excluded
                 or m.id in self.o.center.deleted or (unusable(ev.q,m.content or "") and not getattr(m,"embeds",None))):
             return
-        text = await self.kb.message_text(m, ch, cfg["label"], {})
+        text = await self.kb.message_text(m, ch, cfg["label"], members if members is not None else {})
         if text and match_score(ev.words,text):
             ev.add(dict(source=ch.id, mid=m.id, scope=cfg["scope"], label=cfg["label"],
                         body=text, author_id=m.author.id, historical=True), older=True)
@@ -467,6 +467,7 @@ class History:
             yield
             return
         verified = False
+        members = {}
         parts = [part for word in ev.words for part in word.split() if len(part)>=2]
         phrase = " ".join(ev.words)
         words = list(dict.fromkeys(([phrase] if len(phrase)<=48 else []) + ev.words + parts))
@@ -527,7 +528,7 @@ class History:
                         attempted.add((cid,mid))
                         ch,cfg = sources[cid]
                         try:
-                            await self.message(ev,ch,cfg,await ch.fetch_message(mid))
+                            await self.message(ev,ch,cfg,await ch.fetch_message(mid),members)
                         except discord.NotFound:
                             continue
                         if found():

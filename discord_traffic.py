@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 import math
 import time
-from collections import Counter
+from collections import Counter, deque
 from email.utils import parsedate_to_datetime
 
 import aiohttp
@@ -122,7 +125,8 @@ async def _describe_limit(response):
             pass
     provider = (
         "Cloudflare 1015"
-        if b"cloudflare" in body.lower() and b"1015" in body
+        if ((b"cloudflare" in body.lower() or response.headers.get("CF-Ray"))
+            and re.search(rb"\b(?:error(?: code)?[:\s]*)?1015\b", body.lower()) and not isinstance(data,dict))
         else "HTTP 429"
     )
     return provider, _hint(response, data)
@@ -137,11 +141,92 @@ class DiscordTraffic:
         self.logging_in = False
         self.login_limited = False
         self.background_until = 0.0
+        self.edge_until = 0.0
+        self.render_id = os.environ.get("RENDER_SERVICE_ID","").strip()
+        self.read_slots = deque()
+        self.read_lock = asyncio.Lock()
+        self.invalid = deque()
         self.gateway_pending = False
         self.created = time.monotonic()
         self.trace = aiohttp.TraceConfig()
         self.trace.on_request_start.append(self.before)
         self.trace.on_request_end.append(self.after)
+
+    async def in_effect(self):
+        """실제 1015에서 수신한 절대 만료만 읽는다. 과거 버전의 예약·전역 상태는 읽지 않는다."""
+        if not self.db or not self.render_id:
+            return False
+        try:
+            async with self.db.tx() as c:
+                if not await c.fetchval("SELECT to_regclass('academy_private.cf1015_response_v1') IS NOT NULL"):
+                    return False
+                deadline = await c.fetchval(
+                    """SELECT expires FROM academy_private.cf1015_response_v1
+                       WHERE guild=$1 AND service=$2 AND expires>clock_timestamp()""",
+                    self.guild,self.render_id)
+            if isinstance(deadline,datetime):
+                remaining=(deadline-datetime.now(timezone.utc)).total_seconds()
+                if remaining>0:
+                    self.edge_until=time.monotonic()+remaining
+                    self.login_limited=True
+                    log.warning("같은 Render 서비스에서 받은 Cloudflare 1015 유효 · 인증 요청 생략 · 만료 기준 %s",
+                                deadline.astimezone(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S KST"))
+                    return True
+        except Exception as exc:
+            log.warning("1015 응답 기록 조회 생략 · %s",type(exc).__name__)
+        return False
+
+    async def record_edge(self, seconds):
+        # 기존 만료를 재시작 시각 기준으로 다시 계산하지 않는다. 새 서버 응답만 기록 가능.
+        if seconds<=0:
+            return
+        try:
+            deadline=datetime.now(timezone.utc)+timedelta(seconds=seconds)
+            kst=deadline.astimezone(timezone(timedelta(hours=9))).strftime("%Y-%m-%d %H:%M:%S KST")
+        except OverflowError:
+            return
+        self.edge_until=max(self.edge_until,time.monotonic()+seconds)
+        log.warning("Cloudflare 1015 · 서버 응답 만료 기준 %s",kst)
+        if not self.db or not self.render_id:
+            return
+        try:
+            async with self.db.tx() as c:
+                await c.execute("""CREATE TABLE IF NOT EXISTS academy_private.cf1015_response_v1 (
+                      guild bigint NOT NULL, service text NOT NULL, expires timestamptz NOT NULL,
+                      PRIMARY KEY (guild,service));
+                    REVOKE ALL ON academy_private.cf1015_response_v1 FROM PUBLIC;""")
+                await c.execute("""INSERT INTO academy_private.cf1015_response_v1 AS existing
+                    (guild,service,expires) VALUES ($1,$2,$3)
+                    ON CONFLICT(guild,service) DO UPDATE SET expires=greatest(existing.expires,excluded.expires)""",
+                    self.guild,self.render_id,deadline)
+        except Exception as exc:
+            log.warning("1015 응답 기록은 이번 실행에서만 유지 · %s",type(exc).__name__)
+
+    def check_edge(self):
+        left=self.edge_until-time.monotonic()
+        if left>0:
+            self.counts["차단 중 생략"]+=1
+            raise discord.RateLimited(left)
+
+    async def pace_reads(self):
+        # 자료 검색·일일 집계·티켓 등이 동시에 시작해도 대량 읽기만 분산한다.
+        async with self.read_lock:
+            self.check_edge()
+            while True:
+                now=time.monotonic()
+                while self.read_slots and now-self.read_slots[0]>=1:
+                    self.read_slots.popleft()
+                if len(self.read_slots)<4:
+                    self.read_slots.append(now)
+                    return
+                await asyncio.sleep(max(0,1-(now-self.read_slots[0])))
+                self.check_edge()
+
+    def invalid_count(self):
+        cutoff=time.monotonic()-600
+        while self.invalid and self.invalid[0] <= cutoff:
+            self.invalid.popleft()
+        return len(self.invalid)
 
     def report(self, stage):
         # URL·ID·토큰·본문은 남기지 않는다.
@@ -163,6 +248,7 @@ class DiscordTraffic:
             if "/interactions/" in path and path.endswith("/callback"):
                 ctx.callback_at = time.monotonic()
             return
+        self.check_edge()
         path = params.url.path
         ctx.kind = (
             "인증"
@@ -179,8 +265,12 @@ class DiscordTraffic:
             if "/messages/" in path
             else "명령 등록"
             if "/commands" in path
+            else "보관 포스트"
+            if "/threads/archived/" in path
             else "기타"
         )
+        if params.method=="GET" and ctx.kind in ("검색","기록","회원","메시지","보관 포스트"):
+            await self.pace_reads()
         self.counts[ctx.kind] += 1
         self.calls += 1
         if params.method != "GET":
@@ -197,7 +287,17 @@ class DiscordTraffic:
             if status >= 400 or elapsed >= 2:
                 log.warning("Discord 최초 응답 · HTTP %d · %.2f초", status, elapsed)
             return
-        if getattr(ctx, "authenticated", False) and params.response.status in (
+        if not getattr(ctx,"authenticated",False):
+            return
+        headers=getattr(params.response,"headers",{}) or {}
+        status=params.response.status
+        if status in (401,403) or (status==429 and headers.get("X-RateLimit-Scope")!="shared"):
+            self.invalid.append(time.monotonic())
+            recent=self.invalid_count()
+            if recent in (1,10,50) or recent%100==0:
+                log.warning("인증 REST · 최근 10분 401/403/429(shared 제외) %d회 · 이번 HTTP %s · %s",
+                            recent,status,getattr(ctx,"kind","미분류"))
+        if status in (
             401,
             403,
             404,
@@ -212,8 +312,14 @@ class DiscordTraffic:
             finish = (
                 self.logging_in and kind in ("인증", "앱 정보")
             ) or kind == "명령 등록"
-            if finish:
+            # JSON 버킷 응답은 라이브러리에서 처리한다. HTML/텍스트 차단만 별도 판정한다.
+            edge_response=bool(headers.get("CF-Ray") and "json" not in headers.get("Content-Type","").lower()
+                               and hasattr(params.response,"content"))
+            if finish or edge_response:
                 provider, (hint, label) = await _describe_limit(params.response)
+                finish=True
+                if provider=="Cloudflare 1015" and label=="Retry-After" and hint:
+                    await self.record_edge(hint)
             else:
                 provider = "Cloudflare 경유" if headers.get("CF-Ray") else "일반 응답"
                 hint, label = _hint(params.response)
@@ -241,11 +347,12 @@ class DiscordTraffic:
             f"**Discord 인증 요청** · 이번 실행 {total}회 · 분당 평균 {total / mins:.1f}회\n"
             f"로그인 {n['인증']} · 앱 정보 {n['앱 정보']} · 검색 {n['검색']} · 기록 {n['기록']} · 회원 {n['회원']} · 명령 등록 {n['명령 등록']}\n"
             f"쓰기 요청 전체 {n['writes']} · HTTP 401 {n['401']} · 403 {n['403']} · 404 {n['404']} · 429 {n['limits']}\n"
+            f"최근 10분 401·403·429(shared 제외) {self.invalid_count()}회 · 1015 중 생략 {n['차단 중 생략']}회\n"
             "봇 인증이 붙은 Discord REST만 집계해요. 상태 확인·게이트웨이·일부 웹훅·AI·DB 요청은 제외돼요."
         )
 
     def paused(self):
-        return self.background_until > time.monotonic()
+        return max(self.background_until,self.edge_until) > time.monotonic()
 
     def ready(self, bot):
         self.gateway_pending = False
@@ -276,20 +383,22 @@ class DiscordTraffic:
         if not patched:
             log.warning("자료 등록 패치 누락 · operations/commands.py 경로를 확인하세요.")
         else:
-            log.info("자료등록 R23 로드 · /운영 자료 검색어 · /자료등록 채널id")
+            log.info("자료등록 R23.1 로드 · /운영 자료 검색어 · /자료등록 채널id")
         signature = digest(str(bot.application_id), json.dumps(payload, sort_keys=True))
         db = self.db
         previous = None
+        recent = False
         if db:
             try:
                 # R4.1의 같은 테이블과 호환한다. 예전 차단 시각은 조회하지 않는다.
                 async with db.tx() as c:
                     await c.execute("""CREATE TABLE IF NOT EXISTS academy_private.discord_runtime (
                         guild bigint PRIMARY KEY, commands text, synced timestamptz)""")
-                    previous = await c.fetchval(
-                        "SELECT commands FROM academy_private.discord_runtime WHERE guild=$1",
-                        self.guild,
-                    )
+                    saved = await c.fetchrow(
+                        """SELECT commands, synced BETWEEN now()-interval '1 day' AND now() AS recent
+                        FROM academy_private.discord_runtime WHERE guild=$1""", self.guild)
+                    if saved:
+                        previous,recent = saved["commands"],saved["recent"]
             except Exception as exc:  # noqa: BLE001 - 선택적 캐시
                 log.warning("명령어 캐시 읽기 생략 · %s", type(exc).__name__)
                 db = None
@@ -297,10 +406,15 @@ class DiscordTraffic:
             # 재초대나 이전 배포로 인한 불일치를 감지한다. 조회 실패 시 반복 쓰지 않는다.
             if not patched:
                 return
+            if recent and _notice_schema(payload):
+                log.info("변경 없는 서버 명령 · 최근 확인 결과 재사용")
+                return
             live = await tree.fetch_commands(guild=guild)
             remote = [c.to_dict() for c in live]
             if _source_schema(remote) and _notice_schema(remote):
-                log.info("자료등록 R23 서버 확인 완료 · 재등록 생략")
+                await db.pool.execute("""UPDATE academy_private.discord_runtime SET synced=now()
+                    WHERE guild=$1 AND commands=$2""", self.guild,signature)
+                log.info("자료등록 R23.1 서버 확인 완료 · 재등록 생략")
                 return
             log.warning("자료 등록 명령 누락 또는 이전 채널 형식 감지 · 서버 명령 갱신")
         result = await tree.sync(guild=guild)
@@ -309,7 +423,7 @@ class DiscordTraffic:
             if not _source_schema(saved) or not _notice_schema(saved):
                 log.error("자료 등록 또는 역할멘션 형식 불일치 · 캐시 저장 생략")
                 return
-            log.info("자료등록 R23 서버 확인 완료 · 인증 역할 채널 지원")
+            log.info("자료등록 R23.1 서버 확인 완료 · 인증 역할 채널 지원")
         log.info("Discord 명령어 등록 완료")
         if db:
             try:

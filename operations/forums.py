@@ -150,20 +150,20 @@ class Forums:
             and not any(HIDDEN.search(tag.name) for tag in t.applied_tags)
         ]
 
-    async def read(self, t):
+    async def read(self, t, members=None):
         if t.id in self.removed:
             return None
         changed = asyncio.Event()
         running = self.reading.setdefault(t.id, set())
         running.add(changed)
         try:
-            return await self._read(t, changed)
+            return await self._read(t, changed, members)
         finally:
             running.discard(changed)
             if not running:
                 self.reading.pop(t.id, None)
 
-    async def _read(self, t, changed):
+    async def _read(self, t, changed, members=None):
         now = time.monotonic()
         old = self.cache.get(t.id)
         label = self.o.cfg.get("sources", {}).get(str(t.parent_id), {}).get("label")
@@ -219,17 +219,26 @@ class Forums:
             if isinstance(m.author, discord.Member)
             else getattr(t.guild, "get_member", lambda _: None)(m.author.id)
         )
+        if members is None:
+            members = {}
+        if member is None:
+            member = members.get(m.author.id)
         if (
             label
             and label not in MEMBER
+            and m.author.id not in members
             and not member
             and m.author.id != self.o.bot.user.id
             and self.available()
         ):
             try:
                 member = await t.guild.fetch_member(m.author.id)
-            except discord.HTTPException as exc:
+                members[m.author.id] = member
+            except (discord.HTTPException, discord.RateLimited) as exc:
                 self.failed(exc)
+                if isinstance(exc,discord.RateLimited) or getattr(exc,"status",0)==429:
+                    raise
+                members[m.author.id] = None
         staff = bool(
             m.author.id == self.o.bot.user.id
             or (
@@ -251,14 +260,16 @@ class Forums:
             self.cache.popitem(last=False)
         return val
 
-    async def collect(self, forum, cfg):
+    async def collect(self, forum, cfg, members=None):
         rows = []
+        if members is None:
+            members = {}
         if not self.visible(forum, cfg["scope"]):
             return rows
         async with self.lock:
             threads = await self.threads(forum, True)
             for t in threads[:12]:
-                data = await self.read(t)
+                data = await self.read(t,members)
                 if not data:
                     continue
                 body, stamp, staff = data

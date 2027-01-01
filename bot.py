@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import signal
+import time
 import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
@@ -32,10 +33,10 @@ _MODULES = {
     "community.py": ('e68db42cee461d174622f1a6c82ed2cb2f580e322f1006b8223a7ad99d335149', ('47af33c7dead18c6563f784f1f1bb9113024f37494e57e7809ff949c4326e85d', '8af744645537abe011f73ea504c8516c5a3a59ebba5d69ea7662904c32fe1b21')),
     "daily.py": ('e1e79f8138a8e0ef1eaf577a0f5975d080e39c3e5e22e8b40d1b8e7b4cbe4f13', ('068885142c642822cef3e85f36b32f32f285ecaa7f78687a3bcd797d8928e700', '2ae91272a2bb9e72fe725b335efdecf74b0d29d2fd8bd78eb50e86d6b87fe1fe')),
     "discovery.py": ('4482d12cd779a1d069f1cc6f10a863cf136ee47775e75bb6dbd7bae75c701394', ('8161f8cc1d26de597fd1a6a744ee5ffe4d6475c2dd0a0fa8b48c70d6404d1c87', '8850d19faf55887b365c237085ae8f1fdbba5f39694d6421583e090034f5d7bc', 'b5b52e6433547b9c8ab6a16a91641b45b41e8675ca2d65b890c40618533b3455')),
-    "forums.py": ('baa7a6e651c117f2bfefaf411d269cfed84260354a187fe1ea0fbfdfbb5fadb4', ('1dcb4ad92457085359505f976d8846198c7990341d32ab864168be965dab7a30', '3e40e6b633f2f2340168f9bdf474ce16074d9084794a67127b412f0c2564368f', '6f95a4f168d7cc524533ad075a8c52c6fb8af6284ba7da72c6447709eb40af8a')),
+    "forums.py": ('c797880f0b4e7e85b8b03df8e8a4989a2415c26aad575299f58310e9a7843453', ('1dcb4ad92457085359505f976d8846198c7990341d32ab864168be965dab7a30', '3e40e6b633f2f2340168f9bdf474ce16074d9084794a67127b412f0c2564368f', '6f95a4f168d7cc524533ad075a8c52c6fb8af6284ba7da72c6447709eb40af8a', 'baa7a6e651c117f2bfefaf411d269cfed84260354a187fe1ea0fbfdfbb5fadb4')),
     "handbook.py": ('23a7690b9cd0b3274a2a82d1ae1be858989571900994480f7e4a4110a25fa497', ('492cb5641dc8cc6b5a0d967bdc080354f18dfc2eb01237902f6647b02959a02a', '74026711571f6ac1ff3dd6756eb04e2b7bdf9de804e940ff1d5cec22fa62b993', 'a0f04fbdb849151d00a1bd1b6fe3d45f7c154633d8b5aefcd9e68d6ae2b1120d', 'f0fd13fde73702248d926511a12d1c1b8632d3d694d8331030d979faf3420bdc')),
-    "history.py": ('e77955aee9efacf8928bc8d64206d0cd148eb603e81d0c215ce716a53b4a5961', ('3f298cfaae50352a8b2a33bf649edcd226b2d349e8af4c0884d8967f4da960f1', '61afedbcd2a3190149f0dd4db63c22b96fe486543bb706651fcbf787c5540912', '8a0031291d2c32daec4dc10ba946a4a91331d61876598787930d04e14e327dec', 'd9889020327304f15d3b0b2108db62708bf302fc3277449c19399d702d4f5a11')),
-    "knowledge.py": ('c05377d8deec326ad0751106f5fce6641863238282617513c0ed9fa9c4055c74', ('7b329cadcf93023ee5933154a70adf89b90684e1909627bbeaceae9b7e86b7ff', 'a2a65e067225e2c92ce165565eb5e0a25176eae8b0aa524bb3157ebd30ba3d32', 'ac3cbd6b7f008ad36e9c95958ac4e97bfb7af87dfe402ac89cd5dddaaf1f270e', 'ec4684b8f6aeeb1a364cd96dd85ff1c14b5ef8e8669d48abea33e038fdb62248')),
+    "history.py": ('9473f9c48c685f811d08f70884eef66dfe2a4d4c753b094b18e87d2e4ea91d46', ('3f298cfaae50352a8b2a33bf649edcd226b2d349e8af4c0884d8967f4da960f1', '61afedbcd2a3190149f0dd4db63c22b96fe486543bb706651fcbf787c5540912', '8a0031291d2c32daec4dc10ba946a4a91331d61876598787930d04e14e327dec', 'd9889020327304f15d3b0b2108db62708bf302fc3277449c19399d702d4f5a11', 'e77955aee9efacf8928bc8d64206d0cd148eb603e81d0c215ce716a53b4a5961')),
+    "knowledge.py": ('c410a043c683ca3d3fe6a7aa9e23897fecb4c44593647c2ae58993198253d0c4', ('7b329cadcf93023ee5933154a70adf89b90684e1909627bbeaceae9b7e86b7ff', 'a2a65e067225e2c92ce165565eb5e0a25176eae8b0aa524bb3157ebd30ba3d32', 'ac3cbd6b7f008ad36e9c95958ac4e97bfb7af87dfe402ac89cd5dddaaf1f270e', 'c05377d8deec326ad0751106f5fce6641863238282617513c0ed9fa9c4055c74', 'ec4684b8f6aeeb1a364cd96dd85ff1c14b5ef8e8669d48abea33e038fdb62248')),
     "models.py": ('2840f33cbab77270a4db6be0a464406f0df2c980528a0e4077b9c7931fa72ed7', ('32d2bea1210dc1f6879520a537ce83e8b2ad06822c999f5a449b8d44d0f15d84', '4373d0208da60114ca8720cd0a7270769f2cb0a569f54f176358ee7bdec99366', '62e76a9642805ae67f24a63f54b2336de3ac3f9d1f0785cee69bc50f3c426960', 'ff00c63e07cdc44fefa85bc820cf0f1b73e5fa6cb2141186ea474646029bf971')),
     "policy.py": ('cb28f5cf777c8b4c0780a360f1fedeac91175fcffb157237221ac5d74003608e', ()),
     "proposals.py": ('e3d162986f3b2308dfcb83564114cf2dda85ba85ebe2745627ff35cdadd85395', ('7c765ba3c5a9c51ddef708a74b227946e776e96b394f0fc47ca1ca0c066ee5d2',)),
@@ -151,7 +152,7 @@ def _prepare_package(package, manifest):
 if __name__ == "__main__":
     commit = os.getenv("RENDER_GIT_COMMIT", "")
     suffix = f" · 커밋 {commit[:8]}" if commit and all(c in "0123456789abcdefABCDEF" for c in commit) else ""
-    print(f"INFO academy Academy R23 · {BUILD_MODE} 시작{suffix}", flush=True)
+    print(f"INFO academy Academy R23.1 · {BUILD_MODE} 시작{suffix}", flush=True)
 
 _module_dir, _recovered = _prepare_package("operations",_MODULES)
 _rp_dir, _rp_recovered = _prepare_package("roleplay",_ROLEPLAY)
@@ -165,7 +166,7 @@ if __name__ == "__main__":
             if not path.is_file() or not path.stat().st_size:
                 missing.append(package + "/" + name)
     if missing:
-        sys.exit("Academy R23 · 파일 없음 또는 대체본 불일치 · " + ", ".join(sorted(missing)) +
+        sys.exit("Academy R23.1 · 파일 없음 또는 대체본 불일치 · " + ", ".join(sorted(missing)) +
                  " · 현재 실행 중인 bot.py 옆에 패치의 operations 및 roleplay 폴더를 합쳐 주세요.")
     if not _recovered and not _rp_recovered:
         print("INFO academy 운영 모듈 · 기본 경로 확인 완료", flush=True)
@@ -375,7 +376,7 @@ class AcademyBot(discord.Client):
         self.ops.ready()
         self.traffic.ready(self)
         log.info(
-            "디스코드 연결 완료 · Academy R23 · 자동화 DB %s · /무료진단 사용 가능",
+            "디스코드 연결 완료 · Academy R23.1 · 자동화 DB %s · /무료진단 사용 가능",
             "연결" if self.ops.pool else "미연결",
         )
         cfg = self.service.cfg
@@ -700,7 +701,10 @@ def make_web(bot):
         ok = bot.connected and bot.is_ready() and not bot.is_closed()
         # 상태 URL은 메모리만 확인한다. Render의 재시작과 게이트웨이 재연결을 분리한다.
         traffic = getattr(bot, "traffic", None)
-        limited = not ok and getattr(traffic, "login_limited", False)
+        edge = getattr(traffic, "edge_until", 0.0) > time.monotonic()
+        limited = edge or (not ok and getattr(traffic, "login_limited", False))
+        if edge:
+            ok = False
         connecting = (
             not ok
             and not bot.is_closed()
@@ -711,6 +715,8 @@ def make_web(bot):
         )
         healthy = ok or ((limited or connecting) and request.path != "/readyz")
         headers = {"Cache-Control": "no-store"}
+        if edge and request.path == "/readyz":
+            headers["Retry-After"]=str(max(1,int(traffic.edge_until-time.monotonic()+0.999)))
         return web.Response(
             status=200 if healthy else 503,
             text="ready"
@@ -753,6 +759,12 @@ async def run_discord(bot, token):
         pass
     try:
         try:
+            traffic = getattr(bot,"traffic",None)
+            if isinstance(traffic,DiscordTraffic) and await traffic.in_effect():
+                log.error("Discord 로그인 중단 · 웹 상태만 유지 · 기존 만료 연장 없음")
+                await asyncio.Event().wait()
+                return
+            log.info("Discord R23.1 · 로그인 시작 · 예약 없이 1회")
             await bot.start(token)
         except (discord.HTTPException, discord.RateLimited):
             if not getattr(getattr(bot, "traffic", None), "login_limited", False):
@@ -792,11 +804,11 @@ async def offline_check():
                 if not BOOK or not RULES or not isinstance(bot.ops.center.bin, Quarantine):
                     raise ValueError("운영 규정·삭제 대기 모듈 확인 실패")
                 if not _notice_schema(commands) or not _source_schema(commands) or not {"운영", "자동화", "질문", "엘라시온"} <= {cmd["name"] for cmd in commands}:
-                    raise ValueError("명령어 버전이 일치하지 않아요. R23 파일 구성을 확인하세요.")
+                    raise ValueError("명령어 버전이 일치하지 않아요. R23.1 파일 구성을 확인하세요.")
                 if not any(opt["name"]=="자율운영" for cmd in commands if cmd["name"]=="자동화" for opt in cmd["options"]):
                     raise ValueError("자율운영 명령어가 없어요. operations/center.py를 확인하세요.")
                 make_web(bot)
-                log.info("Academy R23 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
+                log.info("Academy R23.1 · 오프라인 점검 통과 · 명령어 %d개 · Discord 접속 없음", len(commands))
         finally:
             await rp.close()
 
@@ -825,7 +837,6 @@ async def main():
             stack.push_async_callback(bot.events.close)
             await runner.setup()
             await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-            log.info("Discord R23 · 로그인 시작 · 예약 없이 1회")
             await run_discord(bot, cfg.token)
 
 

@@ -161,7 +161,7 @@ class Knowledge:
             uid = author.id
             if uid not in members:
                 try:
-                    members[uid] = await ch.guild.fetch_member(uid)
+                    members[uid] = ch.guild.get_member(uid) or await ch.guild.fetch_member(uid)
                 except discord.HTTPException as exc:
                     if exc.status == 429:
                         raise
@@ -180,7 +180,7 @@ class Knowledge:
 
     async def _collect(self, ch, config, members):
         if isinstance(ch, discord.ForumChannel):
-            return await self.forums.collect(ch, config)
+            return await self.forums.collect(ch, config, members)
         rows = []
         label = config["label"]
         # 최근 화면용 색인이다. 오래된 글은 질문이 들어오면 별도로 찾는다.
@@ -223,8 +223,11 @@ class Knowledge:
                         continue
                 rows = []
                 tail = getattr(ch, "last_message_id", None)
+                forum = isinstance(ch, discord.ForumChannel)
+                # 포럼의 last_message_id는 비어 있을 수 있어 활성 글의 변동도 확인한다.
+                active = tuple((t.id, getattr(t, "last_message_id", None), t.name) for t in ch.threads) if forum else ()
                 marker = (
-                    tail,
+                    tail, active,
                     config.get("scope"),
                     config.get("label"),
                     config.get("latest"),
@@ -239,7 +242,8 @@ class Knowledge:
                         and previous
                         and previous[0] == marker
                         and not dirty
-                        and type(tail) is int
+                        and ((not forum and type(tail) is int)
+                             or (forum and time.monotonic()-previous[1]<600))
                     ):
                         count += previous[2]
                         continue
